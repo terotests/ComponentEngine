@@ -1354,3 +1354,18 @@ r.push(s, t);
 r.join()
 ----
 true,13504500,s00s2500s11000s01500s22000s12500
+
+==== js charCodeAt and codePointAt of a long non-ASCII text read from str_cache units in compiled code (two texts in turn, a surrogate pair, odd indexes) and Math.imul of two numbers in callx
+var a = "é😀x".repeat(1200) + "tail", b = "ascii text ".repeat(300), c = "ö" + "zz".repeat(900);
+a = JSON.parse(JSON.stringify(a)); c = JSON.parse(JSON.stringify(c));
+function sum(t, n) { var s = 0; for (var i = 0; i < n; i++) s += t.charCodeAt(i) | 0; return s; }
+function cps(t, n) { var s = 0; for (var i = 0; i < n; i++) s += t.codePointAt(i) || 0; return s; }
+function odd(t) { return [t.charCodeAt(1.5), t.charCodeAt(-1), t.charCodeAt(t.length), t.codePointAt(t.length), t.charCodeAt("2"), t.codePointAt(1)].join(" "); }
+var r = [];
+for (var k = 0; k < 3; k++) r.push(sum(a, a.length + 2), cps(a, a.length), sum(c, c.length), sum(b, b.length + 1), cps(b, b.length), cps(c, 5));
+r.push(odd(a), odd(b), odd(c));
+function mix(n) { var x = 0x811c9dc5; for (var i = 0; i < n; i++) x = Math.imul(x ^ i, 16777619) ^ Math.imul(x, 0x9E3779B9) ^ Math.imul(-2.5, i); return x; }
+r.push(mix(500), Math.imul(2147483648, 3), Math.imul(1e20, 3), Math.imul(NaN, 2), Math.imul(-1.9, 5), Math.imul(4294967295, 4294967295), Math.imul(3));
+r.join(",")
+----
+135050826,222836826,219846,311400,311400,734,135050826,222836826,219846,311400,311400,734,135050826,222836826,219846,311400,311400,734,55357 NaN NaN  56832 128512,115 NaN NaN  99 115,122 NaN NaN  122 122,-1351826613,-2147483648,691011584,0,-5,1,0

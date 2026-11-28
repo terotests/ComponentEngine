@@ -138,6 +138,11 @@ pub struct Layout {
     pub str_data: u32,
     /// the String's byte length there, beside str_data
     pub str_blen: u32,
+    /// Vm.sc_s (the Rc's pointer), sc_ascii and sc_units (str_cache)
+    pub vm_sc_s: u32,
+    pub vm_sc_ascii: u32,
+    pub vm_sc_units_ptr: u32,
+    pub vm_sc_units_len: u32,
     pub off_pos: u32,
     pub off_cold: u32,
     /// Cold.elems2's buffer word (hole marks)
@@ -251,6 +256,10 @@ pub fn probe() -> Layout {
         vm_jit_calls_len: 0,
         str_data: 0,
         str_blen: 0,
+        vm_sc_s: 0,
+        vm_sc_ascii: 0,
+        vm_sc_units_ptr: 0,
+        vm_sc_units_len: 0,
         off_pos: 0,
         off_cold: 0,
         cold_e2_ptr: 0,
@@ -402,6 +411,10 @@ pub fn probe() -> Layout {
             ];
         }
         l.str_blen = 8 + vl;
+        l.vm_sc_s = std::mem::offset_of!(crate::vm::Vm, sc_s) as u32;
+        l.vm_sc_ascii = std::mem::offset_of!(crate::vm::Vm, sc_ascii) as u32;
+        l.vm_sc_units_ptr = std::mem::offset_of!(crate::vm::Vm, sc_units) as u32 + vp;
+        l.vm_sc_units_len = std::mem::offset_of!(crate::vm::Vm, sc_units) as u32 + vl;
         l.off_pos = std::mem::offset_of!(JsObj, pos) as u32;
         l.off_cold = std::mem::offset_of!(JsObj, cold) as u32;
         l.vm_shapes_ptr = std::mem::offset_of!(crate::vm::Vm, shapes) as u32 + vp;
@@ -4056,9 +4069,16 @@ impl<'a> Cg<'a> {
     /// R_CALL: H_CALL, and when it pushed a compiled callee's frame (6) the
     /// call of its code from here and H_RET for what it returned
     fn call_op(&mut self, pc: i64, next: i64, plain: bool, dst: i32, f: i32, argc: i32, sub: int) {
-        let cca = CCA.with(|c| {
+        let (cca, cid) = CCA.with(|c| {
             let c = c.borrow();
-            if (pc as usize) < c.1.len() && c.1[pc as usize] { c.0 } else { 0 }
+            let k = if (pc as usize) < c.2.len() { c.2[pc as usize] } else { 0 };
+            if k == 1 {
+                (c.0, crate::builtins::NF_SP_CHARCODEAT)
+            } else if k == 2 {
+                (c.1, crate::builtins::NF_SP_CODEPOINTAT)
+            } else {
+                (0, 0)
+            }
         });
         if cca != 0 && !self.inlining && plain && sub == 0 && argc == 1 && dst >= 0 && f >= 0 && self.lay.str_data != 0 && MASK.with(|m| m.get()) & (1u64 << 41) == 0 {
             // a site that called String.prototype.charCodeAt: an ASCII
@@ -4071,7 +4091,7 @@ impl<'a> Cg<'a> {
             self.extra += 1;
             let saved = self.slow_at;
             self.slow_at = Some(self.extra);
-            self.char_code(dst as u32, f as u32, cca, pc);
+            self.char_code(dst as u32, f as u32, cca, cid, pc);
             self.slow_at = saved;
             self.op(BR);
             self.w.u(1);
@@ -4084,16 +4104,22 @@ impl<'a> Cg<'a> {
         }
         self.call_op_any(pc, next, plain, dst, f, argc, sub);
     }
-    /// charCodeAt (the native at f, whose Val bits are fbits) of the string
-    /// at f + 1 and the index at f + 2 into dst, when the string is a whole
-    /// buffer (not a view) of ASCII text (its unit length known and equal
-    /// to its bytes) and the index a whole number in range; else fails
-    fn char_code(&mut self, dst: u32, f: u32, fbits: i64, pc: i64) {
+    /// charCodeAt or codePointAt (native id, the one at f, whose Val bits
+    /// are fbits) of the string at f + 1 and the index at f + 2 into dst,
+    /// when the string is a whole buffer (not a view) and the index a whole
+    /// number in range, and the text is ASCII (its unit length known and
+    /// equal to its bytes) or the long one str_cache holds the units of
+    /// (Vm::char_unit); codePointAt not at a lead surrogate. Else fails
+    fn char_code(&mut self, dst: u32, f: u32, fbits: i64, id: int, pc: i64) {
         let l = self.lay;
         let sz = std::mem::size_of::<crate::vm::SEnt>() as i64;
         let o_up = std::mem::offset_of!(crate::vm::SEnt, up) as u32;
         let o_ulen = std::mem::offset_of!(crate::vm::SEnt, ulen) as u32;
         let o_s = std::mem::offset_of!(crate::vm::SEnt, s) as u32;
+        let f64c = |cg: &mut Cg<'a>, x: f64| {
+            cg.op(F64_CONST);
+            cg.w.b.extend_from_slice(&x.to_le_bytes());
+        };
         // the function: the same object, still that native
         self.get(L_SP);
         self.mem(I64_LOAD, 3, f * VS);
@@ -4110,7 +4136,7 @@ impl<'a> Cg<'a> {
         self.op(I32_NE);
         self.get(L_T2);
         self.mem(I32_LOAD, 2, l.off_func);
-        self.i32c(crate::builtins::NF_SP_CHARCODEAT as i64);
+        self.i32c(id as i64);
         self.op(I32_NE);
         self.op(I32_OR);
         self.fail_if(pc);
@@ -4132,30 +4158,23 @@ impl<'a> Cg<'a> {
         self.i32c(0);
         self.op(I32_GE_S);
         self.fail_if(pc);
-        // its unit length (-1 not known yet) is its byte length: ASCII
+        // L_T2 its Rc, L_T4 its unit length (-1 not known yet)
         self.get(L_T3);
         self.mem(I32_LOAD, 2, o_s);
         self.set(L_T2);
         self.get(L_T3);
         self.mem(I32_LOAD, 2, o_ulen);
-        self.w.byte(LOCAL_TEE);
-        self.w.u(L_T4 as u64);
-        self.get(L_T2);
-        self.mem(I32_LOAD, 2, l.str_blen);
-        self.op(I32_NE);
-        self.fail_if(pc);
-        // the index: a whole number 0 <= k < length (anything not a number
-        // is a NaN here)
+        self.set(L_T4);
+        // the index: a whole number 0 <= k (anything not a number is a NaN
+        // here) into L_T3
         self.get(L_SP);
         self.mem(F64_LOAD, 3, (f + 2) * VS);
         self.set(L_A);
         self.get(L_A);
-        self.op(F64_CONST);
-        self.w.b.extend_from_slice(&0f64.to_le_bytes());
+        f64c(self, 0.0);
         self.op(F64_GE);
         self.get(L_A);
-        self.op(F64_CONST);
-        self.w.b.extend_from_slice(&2147483647f64.to_le_bytes());
+        f64c(self, 2147483647.0);
         self.op(F64_LE);
         self.op(I32_AND);
         self.op(I32_EQZ);
@@ -4167,10 +4186,18 @@ impl<'a> Cg<'a> {
         self.op(F64_CONVERT_I32_S);
         self.get(L_A);
         self.op(F64_NE);
+        self.fail_if(pc);
+        // ASCII (unit length = byte length): the byte, k < length
+        self.get(L_T4);
+        self.get(L_T2);
+        self.mem(I32_LOAD, 2, l.str_blen);
+        self.op(I32_EQ);
+        self.op(IF);
+        self.op(T_VOID);
+        self.extra += 1;
         self.get(L_T3);
         self.get(L_T4);
         self.op(I32_GE_U);
-        self.op(I32_OR);
         self.fail_if(pc);
         self.get(L_T2);
         self.mem(I32_LOAD, 2, l.str_data);
@@ -4179,6 +4206,44 @@ impl<'a> Cg<'a> {
         self.mem(I32_LOAD8_U, 0, 0);
         self.op(F64_CONVERT_I32_U);
         self.set(L_A);
+        self.op(ELSE);
+        // the text str_cache holds (the same Rc, not ASCII): its unit k,
+        // k < its units
+        self.get(L_T2);
+        self.get(L_VM);
+        self.mem(I32_LOAD, 2, l.vm_sc_s);
+        self.op(I32_NE);
+        self.get(L_VM);
+        self.mem(I32_LOAD8_U, 0, l.vm_sc_ascii);
+        self.op(I32_OR);
+        self.get(L_T3);
+        self.get(L_VM);
+        self.mem(I32_LOAD, 2, l.vm_sc_units_len);
+        self.op(I32_GE_U);
+        self.op(I32_OR);
+        self.fail_if(pc);
+        self.get(L_VM);
+        self.mem(I32_LOAD, 2, l.vm_sc_units_ptr);
+        self.get(L_T3);
+        self.i32c(8);
+        self.op(I32_MUL);
+        self.op(I32_ADD);
+        self.mem(I32_LOAD, 2, 0);
+        self.w.byte(LOCAL_TEE);
+        self.w.u(L_T4 as u64);
+        if id == crate::builtins::NF_SP_CODEPOINTAT {
+            // a lead surrogate: the call (a pair's code point)
+            self.i32c(0xd800);
+            self.op(I32_SUB);
+            self.i32c(0x400);
+            self.op(I32_LT_U);
+            self.fail_if(pc);
+            self.get(L_T4);
+        }
+        self.op(F64_CONVERT_I32_U);
+        self.set(L_A);
+        self.extra -= 1;
+        self.op(END);
         self.store_num(dst, L_A);
     }
     /// a string's length (an R_GET_PROP site that read one: rrun's c = -6)
@@ -4786,6 +4851,38 @@ impl<'a> Cg<'a> {
                 done(self);
                 self.op(END);
             }
+            // imul: ToInt32 of each (trunc, then its low 32 bits: exact
+            // while |x| < 2^63), their product's low 32 bits
+            is(self, 30);
+            {
+                let lim = 9223372036854775808.0f64;
+                self.get(L_A);
+                self.op(F64_ABS);
+                self.op(F64_CONST);
+                self.w.b.extend_from_slice(&lim.to_le_bytes());
+                self.op(F64_LT);
+                self.get(L_FB);
+                self.mem(F64_LOAD, 3, 3 * VS + on);
+                self.op(F64_ABS);
+                self.op(F64_CONST);
+                self.w.b.extend_from_slice(&lim.to_le_bytes());
+                self.op(F64_LT);
+                self.op(I32_AND);
+                self.op(IF);
+                self.op(T_VOID);
+                self.get(L_A);
+                self.op(I64_TRUNC_F64_S);
+                self.op(I32_WRAP_I64);
+                self.get(L_FB);
+                self.mem(F64_LOAD, 3, 3 * VS + on);
+                self.op(I64_TRUNC_F64_S);
+                self.op(I32_WRAP_I64);
+                self.op(I32_MUL);
+                self.op(F64_CONVERT_I32_S);
+                done(self);
+                self.op(END);
+            }
+            self.op(END);
             self.op(END);
         }
         // __isRegExp, Array.isArray of one argument and hasOwnProperty of a
@@ -7779,49 +7876,60 @@ thread_local! {
     /// typed array sites get the TK_WORDS path (words_get / words_put),
     /// which other code would carry for nothing
     static WORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// String.prototype.charCodeAt's Val bits (0 none) and, by pc, the
-    /// calls of the function being compiled that got it from a method get
-    /// of that name (cca_sites)
-    static CCA: std::cell::RefCell<(i64, Vec<bool>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+    /// String.prototype.charCodeAt's and codePointAt's Val bits (0 none)
+    /// and, by pc, the calls of the function being compiled that got one
+    /// from a method get of its name (1, 2: cca_sites)
+    static CCA: std::cell::RefCell<(i64, i64, Vec<u8>)> = const { std::cell::RefCell::new((0, 0, Vec::new())) };
 }
 
 /// CCA for function pi: its R_CALLs of one argument whose function is an
-/// R_GET_METHOD's of "charCodeAt" (only R_MOVEs between them)
-fn cca_sites(vm: &mut crate::vm::Vm, pi: usize, rb: usize, n: usize) -> (i64, Vec<bool>) {
-    let mut out = vec![false; n];
-    let atom = vm.intern("charCodeAt");
+/// R_GET_METHOD's of "charCodeAt" (1) or "codePointAt" (2), only R_MOVEs
+/// between them; with the Val bits of String.prototype's natives of both
+fn cca_sites(vm: &mut crate::vm::Vm, pi: usize, rb: usize, n: usize) -> (i64, i64, Vec<u8>) {
+    let mut out = vec![0u8; n];
+    let names = ["charCodeAt", "codePointAt"];
+    let ids = [crate::builtins::NF_SP_CHARCODEAT, crate::builtins::NF_SP_CODEPOINTAT];
+    let mut atoms = [-1 as int, -1];
+    let mut bits = [0i64, 0];
     let sp = vm.string_proto;
     if sp < 0 {
-        return (0, out);
+        return (0, 0, out);
     }
-    let slot = vm.find(sp, atom);
-    if slot < 0 {
-        return (0, out);
-    }
-    let fv = crate::rvm::slot_at(&vm.objs[sp as usize], slot as usize);
-    let fo = crate::vm::obj_of(&fv);
-    if fo < 0 || vm.objs[fo as usize].class != C_NATIVE || (vm.objs[fo as usize].func as int) != crate::builtins::NF_SP_CHARCODEAT {
-        return (0, out);
+    for k in 0..2 {
+        let atom = vm.intern(names[k]);
+        let slot = vm.find(sp, atom);
+        if slot < 0 {
+            continue;
+        }
+        let fv = crate::rvm::slot_at(&vm.objs[sp as usize], slot as usize);
+        let fo = crate::vm::obj_of(&fv);
+        if fo >= 0 && vm.objs[fo as usize].class == C_NATIVE && (vm.objs[fo as usize].func as int) == ids[k] {
+            atoms[k] = atom;
+            bits[k] = fv.b as i64;
+        }
     }
     let mut gm: i32 = -1;
-    let mut any = false;
+    let mut gk: u8 = 0;
+    let mut any = [false, false];
     let mut i = 0usize;
     while i < n {
         let op = vm.rcode[rb + i];
         let k = (op.code & 255) as int;
-        if k == R_GET_METHOD && vm.protos[pi].code[i].a as int == atom {
+        let a = vm.protos[pi].code[i].a as int;
+        if k == R_GET_METHOD && a >= 0 && (a == atoms[0] || a == atoms[1]) {
             gm = op.a;
+            gk = if a == atoms[0] { 1 } else { 2 };
         } else if k == R_MOVE && gm >= 0 && op.a != gm && op.a != gm + 1 {
         } else {
             if k == R_CALL && gm >= 0 && op.a == gm && op.b == 1 {
-                out[i] = true;
-                any = true;
+                out[i] = gk;
+                any[(gk - 1) as usize] = true;
             }
             gm = -1;
         }
         i += 1 + ((op.code >> 16) as usize);
     }
-    (if any { fv.b as i64 } else { 0 }, out)
+    (if any[0] { bits[0] } else { 0 }, if any[1] { bits[1] } else { 0 }, out)
 }
 
 /// Counters for a report.
@@ -8252,8 +8360,13 @@ fn evict_as(vm: &mut crate::vm::Vm, m: &Module, counts: &mut Vec<u8>, count: boo
     }
     // a call site's record of a callee that went: its proto no longer
     // matches, so the next call fills it again (the sites with a cache,
-    // not every instruction of the program)
-    for k in 0..vm.jit_caches.len().min(vm.jit_cache_ri.len()) {
+    // not every instruction of the program). Only call_push (debug: mask
+    // bit 56) calls a site's table index; callx reads Vm.jit_calls, which
+    // calls_fill cleared above, and inline_sites takes the proto as a
+    // guess it checks. A walk of every site per module cost typescript-lib
+    // 2 % of its time.
+    let n_sites = if MASK.with(|m| m.get()) & (1u64 << 56) != 0 { vm.jit_caches.len().min(vm.jit_cache_ri.len()) } else { 0 };
+    for k in 0..n_sites {
         let ri = vm.jit_cache_ri[k] as usize;
         if ri < vm.rcode.len() && (vm.rcode[ri].code & 255) as int == R_CALL {
             let b = &mut vm.jit_caches[k];
