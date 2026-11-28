@@ -141,9 +141,31 @@ fn sub_units_of(s: &str, u: &Vec<int>, a: int, b: int) -> String {
 /// The first code point that stands for a lone surrogate (Rust).
 pub const LONE: int = 0x10f800;
 
+/// An ASCII character pushed as one byte, where the target can (C++: no
+/// character string made for it, push_cp's general path); false where not.
+#[ranger::target(rust)]
+fn push_ascii(s: &mut String, cp: int) -> bool {
+    s.push(cp as u8 as char);
+    true
+}
+
+#[ranger::target(cpp)]
+fn push_ascii(s: &mut String, cp: int) -> bool {
+    let r: bool = ranger::native!(rust: { s.push(cp as u8 as char); true }, cpp: "({s}.push_back((char){cp}), true)");
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
+fn push_ascii(_s: &mut String, _cp: int) -> bool {
+    false
+}
+
 /// A character of a Rust string (a stand-in stays itself), or a unit
 /// 0xd800..0xdfff on its own.
 pub fn push_cp(s: &mut String, cp: int) {
+    if cp >= 0 && cp < 0x80 && push_ascii(s, cp) {
+        return;
+    }
     match char::from_u32(cp as u32) {
         Some(c) => s.push(c),
         None => push_lone(s, cp),
