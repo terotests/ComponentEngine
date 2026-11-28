@@ -326,6 +326,16 @@ impl Engine {
         self.error.clone()
     }
 
+    /// Global `name` set to the string `value`, as `name = "..."` would,
+    /// with no source text to lex: a host's long text (a page's 4 MB style
+    /// sheet took the lexer 2 s as a string literal).
+    pub fn set_string(&mut self, name: &str, value: &str) {
+        let a = self.vm.intern(name);
+        let g = self.vm.global;
+        let v = self.vm.str_val(value);
+        self.vm.set_obj(g, a, v);
+    }
+
     /// Calls a global function by name with no arguments; its result as a
     /// string.
     pub fn call(&mut self, name: &str) -> String {

@@ -3409,7 +3409,7 @@ impl Vm {
                 q
             } else {
                 match (a.kind(), b.kind()) {
-                    (VK::Str(x), VK::Str(y)) => if x == y || self.sref(x) == self.sref(y) { 1 } else { 0 },
+                    (VK::Str(x), VK::Str(y)) => if self.hsame(x, y) { 1 } else { 0 },
                     _ => 0,
                 }
             }
@@ -3423,7 +3423,7 @@ impl Vm {
                     0
                 }
             } else if a.is_str() && b.is_str() { let x = a.strh(); let y = b.strh();
-                if x == y || self.sref(x) == self.sref(y) { 1 } else { 0 }
+                if self.hsame(x, y) { 1 } else { 0 }
             } else {
                 -1
             }

@@ -1090,17 +1090,16 @@ impl Vm {
         }
         if !self.sc_ascii && self.sc_units.len() >= 256 {
             // the current one steps back
-            let cur = take_ints(&mut self.sc_units, &mut spare);
             self.sc_ks.clear();
             self.sc_ku.clear();
             self.sc_ks.push(self.sc_s.clone());
-            self.sc_ku.push(cur);
+            self.sc_ku.push(take_ints(&mut self.sc_units, &mut spare));
         }
         self.sc_s = s.clone();
         if hit {
             self.sc_ascii = false;
             self.sc_len = back.len() as int;
-            self.sc_units = back;
+            self.sc_units = take_ints(&mut back, &mut spare);
             return;
         }
         self.sc_ascii = jsstr::is_ascii(s.as_str());
@@ -1279,11 +1278,19 @@ impl Vm {
             return jsstr::unit_byte(self.sref(h), &none, i);
         }
         let e = self.big_index(h, nb);
+        // (a flat text read where it is: sref is a copy in C++)
+        let flat = self.strs[h as usize].up < 0;
         if e < 0 {
             // a text seen once: walked to i (an index of it costs a walk of
             // all of it)
             let none: Vec<int> = Vec::new();
+            if flat {
+                return jsstr::unit_byte(self.strs[h as usize].s.as_str(), &none, i);
+            }
             return jsstr::unit_byte(self.sref(h), &none, i);
+        }
+        if flat {
+            return jsstr::unit_byte(self.strs[h as usize].s.as_str(), &self.bi_cp[e as usize], i);
         }
         jsstr::unit_byte(self.sref(h), &self.bi_cp[e as usize], i)
     }
@@ -1435,6 +1442,12 @@ impl Vm {
         }
         self.sl_copies += 1;
         self.sl_copy_bytes += y - x;
+        if self.strs[h as usize].up < 0 {
+            // (its own text, cut where it is: sref is a copy of all of it
+            // in C++, for every slice of a long text)
+            let t1 = jsstr::byte_slice(self.strs[h as usize].s.as_str(), x, y);
+            return self.string_val(t1);
+        }
         let t = jsstr::byte_slice(self.sref(h), x, y);
         self.string_val(t)
     }
@@ -2308,6 +2321,16 @@ impl Vm {
     /// (the caller's general path then).
     pub fn hunit(&mut self, h: int, i: int) -> int {
         let n = self.hlen(h);
+        if self.strs[h as usize].up < 0 {
+            // (its own text, read where it is: sref is a copy in C++)
+            if (n as usize) != self.strs[h as usize].s.as_bytes().len() {
+                return -2;
+            }
+            if i < 0 || i >= n {
+                return -1;
+            }
+            return jsstr::byte_at(self.strs[h as usize].s.as_str(), i);
+        }
         let s = self.sref(h);
         if (n as usize) != s.as_bytes().len() {
             return -2;
@@ -3526,10 +3549,22 @@ impl Vm {
         }
     }
 
+    /// Whether handles x and y hold the same text; flat texts compared
+    /// where they are (sref is a copy in C++).
+    pub fn hsame(&self, x: int, y: int) -> bool {
+        if x == y {
+            return true;
+        }
+        if self.strs[x as usize].up < 0 && self.strs[y as usize].up < 0 {
+            return same_str(&self.strs[x as usize].s, &self.strs[y as usize].s);
+        }
+        self.sref(x) == self.sref(y)
+    }
+
     pub fn strict_equals(&self, a: &Val, b: &Val) -> bool {
         match (a.kind(), b.kind()) {
             (VK::Num(x), VK::Num(y)) => x == y,
-            (VK::Str(x), VK::Str(y)) => x == y || self.sref(x) == self.sref(y),
+            (VK::Str(x), VK::Str(y)) => self.hsame(x, y),
             (VK::Undef, VK::Undef) => true,
             (VK::Null, VK::Null) => true,
             (VK::Bool(x), VK::Bool(y)) => x == y,
@@ -3567,7 +3602,7 @@ impl Vm {
             (VK::Undef, VK::Undef) | (VK::Null, VK::Null) => return true,
             (VK::Undef, _) | (VK::Null, _) | (_, VK::Undef) | (_, VK::Null) => return false,
             (VK::Num(x), VK::Num(y)) => return x == y,
-            (VK::Str(x), VK::Str(y)) => return x == y || self.sref(x) == self.sref(y),
+            (VK::Str(x), VK::Str(y)) => return self.hsame(x, y),
             (VK::Bool(x), VK::Bool(y)) => return x == y,
             (VK::Big(x), VK::Big(y)) => return x == y,
             (VK::Obj(x), VK::Obj(y)) => {
@@ -10873,9 +10908,18 @@ pub fn take_ints(v: &mut Vec<int>, spare: &mut Vec<int>) -> Vec<int> {
     out
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn take_ints(v: &mut Vec<int>, _spare: &mut Vec<int>) -> Vec<int> {
     let out = v.clone();
+    v.clear();
+    out
+}
+
+/// C++: the buffer moves, so a long text's units are not copied at every
+/// switch of the string caches.
+#[ranger::target(cpp)]
+pub fn take_ints(v: &mut Vec<int>, _spare: &mut Vec<int>) -> Vec<int> {
+    let out: Vec<int> = ranger::native!(rust: { v.clone() }, cpp: "std::move({v})");
     v.clear();
     out
 }
