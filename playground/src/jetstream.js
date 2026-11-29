@@ -25,6 +25,10 @@ const fmtMs = (v) => (v >= 1000 ? (v / 1000).toFixed(1) + " s" : v.toFixed(v >= 
 /**
  * ctx: { chosen() -> engines, runnerFor(e), store, rev, setEngineState }
  */
+/** An engine's WebAssembly memory past which its worker is replaced after a
+ * benchmark (bytes). */
+const MEM_FRESH = 256 * 1048576;
+
 export function setupJetStream(ctx) {
   let manifest = null;
   let stop = false;
@@ -34,6 +38,17 @@ export function setupJetStream(ctx) {
   const save = () => ctx.store.set("js3-results", results);
   const cap = () => Number($("js3-iter").value);
   const current = () => (results.byCap[cap()] ||= { engines: {} });
+  // A cell that was running when the page went away (on a phone: the tab's
+  // process killed, typically for memory, and the page loaded again) is
+  // marked so; Resume goes on with the cells that have no result.
+  for (const r of Object.values(results.byCap)) {
+    const f = r.inflight;
+    if (f && r.engines[f.id]) {
+      r.engines[f.id].b[f.b] = { error: "the page reloaded while this ran (the browser ended the tab, likely out of memory)" };
+      delete r.inflight;
+      save();
+    }
+  }
   let selected = new Set(ctx.store.get("js3-selected", []) || []);
 
   const status = (s) => ($("js3-status").textContent = s);
@@ -88,7 +103,7 @@ export function setupJetStream(ctx) {
     }
   }
 
-  async function run() {
+  async function run(resume) {
     await loadManifest();
     const engines = ctx.chosen();
     const limit = Number($("js3-limit").value);
@@ -96,6 +111,7 @@ export function setupJetStream(ctx) {
     const list = manifest.benchmarks.filter((b) => selected.has(b.name));
     stop = false;
     $("js3-run").disabled = true;
+    $("js3-resume").disabled = true;
     $("js3-stop").disabled = false;
     const res = current();
     for (const e of engines) {
@@ -107,22 +123,27 @@ export function setupJetStream(ctx) {
     for (const b of list) {
       if (stop) break;
       progress(i++, list.length);
+      // Resume: only the engines without a result for it
+      const todo = resume ? engines.filter((e) => !res.engines[e.id].b[b.name]) : engines;
+      if (!todo.length) continue;
       const members = b.subs || [b];
       // the scripts once per benchmark, for every engine
       const built = [];
       try {
         for (const m of members) built.push(await script(m, c, load));
       } catch (err) {
-        for (const e of engines) res.engines[e.id].b[b.name] = { error: String(err.message || err) };
+        for (const e of todo) res.engines[e.id].b[b.name] = { error: String(err.message || err) };
         save();
         render();
         continue;
       }
-      for (const e of engines) {
+      for (const e of todo) {
         if (stop) break;
         const per = [];
         let error = null;
         running = { b: b.name, id: e.id };
+        res.inflight = running;
+        save();
         render();
         for (let k = 0; k < members.length; k++) {
           status(`${b.name}${members.length > 1 ? " · " + members[k].name : ""} · ${e.name} (${i}/${list.length})`);
@@ -153,6 +174,12 @@ export function setupJetStream(ctx) {
           };
         }
         running = null;
+        delete res.inflight;
+        // WebAssembly memory never shrinks: an engine whose memory grew
+        // past MEM_FRESH gets a new worker, so one benchmark's peak does
+        // not stay and add to the next one's (a phone ends the tab)
+        const rn = ctx.runnerFor(e);
+        if (rn.mem > MEM_FRESH) rn.stop();
         save();
         render();
       }
@@ -165,6 +192,7 @@ export function setupJetStream(ctx) {
     progress(0, 0);
     status(stop ? "stopped" : "done");
     $("js3-run").disabled = false;
+    $("js3-resume").disabled = false;
     $("js3-stop").disabled = true;
   }
 
@@ -338,13 +366,16 @@ export function setupJetStream(ctx) {
       `${manifest.benchmarks.length} JavaScript benchmarks of its default set; ${manifest.skipped.length} left out (below).`;
   }
 
-  $("js3-run").onclick = () => run().catch((err) => {
+  const failed = (err) => {
     running = null;
     render();
     status(String(err.message || err));
     $("js3-run").disabled = false;
+    $("js3-resume").disabled = false;
     $("js3-stop").disabled = true;
-  });
+  };
+  $("js3-resume").onclick = () => run(true).catch(failed);
+  $("js3-run").onclick = () => run().catch(failed);
   $("js3-stop").onclick = () => {
     stop = true;
     for (const e of ctx.chosen()) ctx.runnerFor(e).cancel();
@@ -403,5 +434,6 @@ export function setupJetStream(ctx) {
     .catch((err) => {
       status(String(err.message || err));
       $("js3-run").disabled = true;
+      $("js3-resume").disabled = true;
     });
 }

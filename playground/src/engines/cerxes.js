@@ -91,6 +91,9 @@ export function cerxes({ id, name, about, wasm, flags, jit, slice, move, optiona
         x.cx_set_slice(engine, slice);
       };
       return {
+        memoryBytes() {
+          return x.memory.buffer.byteLength;
+        },
         reset() {
           x.cx_drop(engine);
           engine = make();
