@@ -367,7 +367,67 @@ fn decimal(s: &str) -> double {
 }
 
 /// ToNumber of a string.
+/// Rust: a plain decimal literal (sign, digits, a point, an exponent; no
+/// spaces, no other base, not Infinity) read by Rust's own correctly
+/// rounded parser, without string_to_number's trimmed copy and char
+/// vectors (JSON.parse's numbers, Number("12.5"), parseFloat's common
+/// case). NaN when `s` is anything else (and on the other targets):
+/// string_to_number's own way.
+#[ranger::target(rust)]
+pub fn quick_decimal(s: &str) -> double {
+    let b = s.as_bytes();
+    let n = b.len();
+    if n == 0 || n > 64 {
+        return nan();
+    }
+    let mut i = 0;
+    if b[0] == b'+' || b[0] == b'-' {
+        i = 1;
+    }
+    let mut digits = 0;
+    while i < n && b[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < n && b[i] == b'.' {
+        i += 1;
+        while i < n && b[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return nan();
+    }
+    if i < n && (b[i] == b'e' || b[i] == b'E') {
+        i += 1;
+        if i < n && (b[i] == b'+' || b[i] == b'-') {
+            i += 1;
+        }
+        let e0 = i;
+        while i < n && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == e0 {
+            return nan();
+        }
+    }
+    if i != n {
+        return nan();
+    }
+    s.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn quick_decimal(_s: &str) -> double {
+    nan()
+}
+
 pub fn string_to_number(s: &str) -> double {
+    let q = quick_decimal(s);
+    if !is_nan(q) {
+        return q;
+    }
     let t = js_trim(s);
     if t.is_empty() {
         return 0.0;
@@ -874,94 +934,123 @@ pub fn to_fixed(x: double, d: int) -> String {
 /// other targets): number_to_string's own way.
 #[ranger::target(rust)]
 pub fn quick_num_string(x: double) -> String {
-    if x == 0.0 || !(x - x == 0.0) {
+    let mut b: Vec<u8> = Vec::with_capacity(24);
+    if !write_num(x, &mut b) {
         return String::new();
+    }
+    // SAFETY: write_num writes only ASCII
+    unsafe { String::from_utf8_unchecked(b) }
+}
+
+/// Rust: number_to_string(x) appended to `out` without a string of its
+/// own (JSON.stringify's numbers).
+#[ranger::target(rust)]
+pub fn push_number(out: &mut String, x: double) {
+    // SAFETY: write_num appends only ASCII, so `out` stays UTF-8
+    let v = unsafe { out.as_mut_vec() };
+    if !write_num(x, v) {
+        out.push_str(number_to_string(x).as_str());
+    }
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn push_number(out: &mut String, x: double) {
+    out.push_str(number_to_string(x).as_str());
+}
+
+/// quick_num_string's text appended to `b`; false (nothing written) for
+/// 0, NaN and the infinities.
+#[ranger::target(rust)]
+fn write_num(x: f64, b: &mut Vec<u8>) -> bool {
+    if x == 0.0 || !(x - x == 0.0) {
+        return false;
     }
     let neg = x < 0.0;
     let a = if neg { -x } else { x };
-    // whole numbers up to 2^53 below 1e21: their digits (what few_decimals did)
+    if neg {
+        b.push(b'-');
+    }
+    // whole numbers below 2^53: their digits
     if a < 9007199254740992.0 && a == a.trunc() {
-        let mut s = String::with_capacity(17);
-        if neg {
-            s.push('-');
-        }
-        push_int(&mut s, a as i64);
-        return s;
+        push_u64(b, a as u64);
+        return true;
     }
     let (m, e) = crate::d2s::shortest(a);
-    // m's digits, most significant first
+    // m's digits, most significant first, at the end of dig
     let mut dig = [0u8; 20];
-    let mut k: usize = 0;
+    let mut p = 20;
     let mut v = m;
-    let mut tmp = [0u8; 20];
+    while v >= 100 {
+        let r = (v % 100) as usize;
+        v /= 100;
+        p -= 2;
+        dig[p] = DIGIT_PAIRS[r * 2];
+        dig[p + 1] = DIGIT_PAIRS[r * 2 + 1];
+    }
+    if v >= 10 {
+        p -= 2;
+        dig[p] = DIGIT_PAIRS[v as usize * 2];
+        dig[p + 1] = DIGIT_PAIRS[v as usize * 2 + 1];
+    } else {
+        p -= 1;
+        dig[p] = b'0' + v as u8;
+    }
+    let d = &dig[p..];
+    let k = d.len() as i32;
+    // x = 0.d1…dk × 10^n
+    let n = e + k;
+    if k <= n && n <= 21 {
+        b.extend_from_slice(d);
+        for _ in 0..(n - k) {
+            b.push(b'0');
+        }
+    } else if 0 < n && n <= 21 {
+        b.extend_from_slice(&d[..n as usize]);
+        b.push(b'.');
+        b.extend_from_slice(&d[n as usize..]);
+    } else if -6 < n && n <= 0 {
+        b.push(b'0');
+        b.push(b'.');
+        for _ in 0..(-n) {
+            b.push(b'0');
+        }
+        b.extend_from_slice(d);
+    } else {
+        b.push(d[0]);
+        if k > 1 {
+            b.push(b'.');
+            b.extend_from_slice(&d[1..]);
+        }
+        b.push(b'e');
+        let ex = n - 1;
+        b.push(if ex >= 0 { b'+' } else { b'-' });
+        push_u64(b, if ex < 0 { -ex } else { ex } as u64);
+    }
+    true
+}
+
+#[ranger::target(rust)]
+fn push_u64(b: &mut Vec<u8>, v: u64) {
+    let mut buf = [0u8; 20];
+    let mut p = 20;
+    let mut v = v;
     loop {
-        tmp[k] = b'0' + (v % 10) as u8;
-        k += 1;
+        p -= 1;
+        buf[p] = b'0' + (v % 10) as u8;
         v /= 10;
         if v == 0 {
             break;
         }
     }
-    let mut i = 0;
-    while i < k {
-        dig[i] = tmp[k - 1 - i];
-        i += 1;
-    }
-    // x = 0.d1…dk × 10^n
-    let kk = k as i32;
-    let n = e + kk;
-    let mut b: Vec<u8> = Vec::with_capacity(32);
-    if neg {
-        b.push(b'-');
-    }
-    if kk <= n && n <= 21 {
-        b.extend_from_slice(&dig[..k]);
-        let mut z = 0;
-        while z < n - kk {
-            b.push(b'0');
-            z += 1;
-        }
-    } else if 0 < n && n <= 21 {
-        b.extend_from_slice(&dig[..n as usize]);
-        b.push(b'.');
-        b.extend_from_slice(&dig[n as usize..k]);
-    } else if -6 < n && n <= 0 {
-        b.push(b'0');
-        b.push(b'.');
-        let mut z = 0;
-        while z < -n {
-            b.push(b'0');
-            z += 1;
-        }
-        b.extend_from_slice(&dig[..k]);
-    } else {
-        b.push(dig[0]);
-        if k > 1 {
-            b.push(b'.');
-            b.extend_from_slice(&dig[1..k]);
-        }
-        b.push(b'e');
-        let ex = n - 1;
-        b.push(if ex >= 0 { b'+' } else { b'-' });
-        let mut ev = if ex < 0 { -ex } else { ex } as u32;
-        let mut t = [0u8; 4];
-        let mut tk = 0;
-        loop {
-            t[tk] = b'0' + (ev % 10) as u8;
-            tk += 1;
-            ev /= 10;
-            if ev == 0 {
-                break;
-            }
-        }
-        while tk > 0 {
-            tk -= 1;
-            b.push(t[tk]);
-        }
-    }
-    // SAFETY: only ASCII digits, '-', '.', 'e' and '+' were written
-    unsafe { String::from_utf8_unchecked(b) }
+    b.extend_from_slice(&buf[p..]);
 }
+
+#[ranger::target(rust)]
+const DIGIT_PAIRS: &[u8; 200] = b"0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
 
 /// The decimal digits of `n` (>= 0) appended to `s`, no temporary string.
 #[ranger::target(rust)]
