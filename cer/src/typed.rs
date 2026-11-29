@@ -40,6 +40,10 @@ pub const TK_FLOAT16: int = 11;
 /// a slot, a little-endian 32-bit word each.
 pub const TK_WORDS: int = 12;
 
+/// An ArrayBuffer made on its own (new ArrayBuffer(n), not a typed
+/// array's) of at least this many bytes holds words from the start.
+pub const BUF_WORDS_MIN: int = 1048576;
+
 /// A BigInt64 / BigUint64 kind.
 pub fn is_big(kind: int) -> bool {
     kind == TK_BIGINT64 || kind == TK_BIGUINT64
@@ -1780,6 +1784,23 @@ impl Vm {
                 copy_nums(&mut self.colds, sbc, s0 as usize, tbc, d0 as usize, n as usize);
                 return Val::Bool(true);
             }
+            if sb != tb {
+                // other buffers: element by element, no copy of them all
+                // first (a heap's 8 MB as values took 128 MB and more)
+                let mut i: int = 0;
+                while i < n {
+                    let v = self.ta_get_fast(src, i);
+                    let done = if let Some(x) = v.as_num() { self.ta_put_num(t, off + i, x) } else { false };
+                    if !done {
+                        self.ta_set(t, off + i, &v);
+                        if self.throwing {
+                            return Val::Undef();
+                        }
+                    }
+                    i += 1;
+                }
+                return Val::Bool(true);
+            }
             let mut i: int = 0;
             while i < n {
                 vals.push(self.ta_get_fast(src, i));
@@ -1841,7 +1862,15 @@ impl Vm {
                     home = kind;
                 }
             }
-            let slots = if home >= 0 { n / kind_size(home) } else { n };
+            // a large buffer made on its own (a heap that views of several
+            // kinds will share, as compiled C keeps one) holds words from
+            // the start: a slot a byte would take 8 bytes of memory per
+            // byte (a 64 MB heap 512 MB) before the second view packed it
+            if home < 0 && n >= BUF_WORDS_MIN && n % 4 == 0 && !(&a[3]).is_num() && !(&a[4]).is_num() {
+                home = TK_WORDS;
+                self.words_seen = true;
+            }
+            let slots = if home == TK_WORDS { n / 4 } else if home >= 0 { n / kind_size(home) } else { n };
             if self.alloc_refused((slots as double) * 8.0) {
                 return Val::Undef();
             }
@@ -1977,17 +2006,10 @@ impl Vm {
                     md = ms;
                 }
                 if md == ms && fs % size == 0 && ts % size == 0 && n % size == 0 {
-                    let mut tmp: Vec<double> = Vec::new();
-                    let mut i = 0;
-                    while i < n / size {
-                        tmp.push(self.colds[self.objs[s as usize].cold as usize].nums[(fs / size + i) as usize]);
-                        i += 1;
-                    }
-                    i = 0;
-                    while i < n / size {
-                        { let c = self.cold_id(d) as usize; self.colds[c].nums[(ts / size + i) as usize] = tmp[i as usize]; }
-                        i += 1;
-                    }
+                    // one memmove (copy_nums: overlap safe)
+                    let sc = self.objs[s as usize].cold as usize;
+                    let dc = self.objs[d as usize].cold as usize;
+                    copy_nums(&mut self.colds, sc, (fs / size) as usize, dc, (ts / size) as usize, (n / size) as usize);
                     return Val::Undef();
                 }
             }
@@ -1996,18 +2018,22 @@ impl Vm {
             let mut tmp: Vec<double> = Vec::new();
             let mut i = 0;
             if self.colds[self.objs[s as usize].cold as usize].home == TK_UINT8 && self.colds[self.objs[d as usize].cold as usize].home == TK_UINT8 {
+                let sc = self.objs[s as usize].cold as usize;
+                let dc = self.objs[d as usize].cold as usize;
+                copy_nums(&mut self.colds, sc, fs as usize, dc, ts as usize, n as usize);
+                return Val::Undef();
+            }
+            if s != d {
+                // words on either side, two buffers: byte by byte, no copy
+                // of them all first
                 while i < n {
-                    tmp.push(self.colds[self.objs[s as usize].cold as usize].nums[(fs + i) as usize]);
-                    i += 1;
-                }
-                i = 0;
-                while i < n {
-                    { let c = self.cold_id(d) as usize; self.colds[c].nums[(ts + i) as usize] = tmp[i as usize]; }
+                    let x = self.bytes_read(s, fs + i, TK_UINT8, true);
+                    self.bytes_write(d, ts + i, TK_UINT8, x, true);
                     i += 1;
                 }
                 return Val::Undef();
             }
-            // words on either side: byte by byte through them
+            // one buffer, words: byte by byte through a copy (overlap)
             while i < n {
                 tmp.push(self.bytes_read(s, fs + i, TK_UINT8, true));
                 i += 1;
