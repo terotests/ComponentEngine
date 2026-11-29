@@ -3037,6 +3037,185 @@ impl Vm {
         if v.is_undef() { true } else if let Some(o) = v.as_obj() { self.is_callable(v) || self.objs[o as usize].class == C_SYMBOL } else { false }
     }
 
+    /// What JSON.stringify(v) writes, as tokens for a host that would read
+    /// the text back into its own tree (a game engine's per-frame reply):
+    /// no numbers written and read again, no strings quoted and unquoted.
+    /// The same values as JSON.stringify without a replacer or a gap
+    /// (toJSON is called, undefined and functions are left out of objects
+    /// and are null in arrays). false when it threw (a cycle, a BigInt, a
+    /// toJSON that threw) or v itself is left out; `out` then holds what
+    /// was made so far.
+    pub fn json_tokens(&mut self, v: Val, out: &mut JsonTokens) -> bool {
+        let none = Val::Undef();
+        let v1 = self.json_val(&none, &none, -1, v, &none);
+        if self.throwing || self.json_skip(&v1) {
+            return false;
+        }
+        let mut stack: Vec<int> = Vec::new();
+        self.json_tok(v1, out, &mut stack)
+    }
+
+    fn json_tok(&mut self, v: Val, out: &mut JsonTokens, stack: &mut Vec<int>) -> bool {
+        if self.poll(16) {
+            return false;
+        }
+        match (&v).kind() {
+            VK::Null => {
+                out.push(JT_NULL, 0.0, 0);
+                return true;
+            }
+            VK::Bool(b) => {
+                out.push(if b { JT_TRUE } else { JT_FALSE }, 0.0, 0);
+                return true;
+            }
+            VK::Num(n) => {
+                if is_finite(n) {
+                    out.push(JT_NUM, n, 0);
+                } else {
+                    out.push(JT_NULL, 0.0, 0);
+                }
+                return true;
+            }
+            VK::Str(h) => {
+                let t = self.sget(h);
+                let i = out.text.len() as int;
+                out.text.push(t.to_string());
+                out.push(JT_STR, 0.0, i);
+                return true;
+            }
+            VK::Undef => return false,
+            VK::Big(_) => {
+                self.throw_type("Do not know how to serialize a BigInt");
+                return false;
+            }
+            VK::Obj(o) => {
+                if self.is_callable(&v) || self.objs[o as usize].class == C_SYMBOL {
+                    return false;
+                }
+                if (stack.len() & 31) == 31 && self.stack_exhausted() {
+                    self.throw_range("Maximum call stack size exceeded");
+                    return false;
+                }
+                if self.objs[o as usize].class == C_BIGINT {
+                    self.throw_type("Do not know how to serialize a BigInt");
+                    return false;
+                }
+                for s in stack.iter() {
+                    if *s == o {
+                        self.throw_type("Converting circular structure to JSON");
+                        return false;
+                    }
+                }
+                stack.push(o);
+                let none = Val::Undef();
+                let class = self.objs[o as usize].class;
+                let plan = if class == C_OBJECT { self.json_plan(o) } else { -1 };
+                if plan >= 0 {
+                    let sh = self.js_plan[plan as usize] as int;
+                    let start = self.js_plan[plan as usize + 1] as usize;
+                    let len = self.js_plan[plan as usize + 2] as usize;
+                    out.push(JT_OBJ, 0.0, 0);
+                    let mut j: usize = start;
+                    while j < start + len {
+                        let a = self.js_atoms[j] as int;
+                        let item = if (self.objs[o as usize].shape as int) == sh {
+                            self.objs[o as usize].get_slot(self.js_slots[j] as usize).clone()
+                        } else {
+                            self.get(&v, a)
+                        };
+                        if self.throwing {
+                            return false;
+                        }
+                        let iv = if is_obj(&item) || item.is_big() {
+                            let kv = self.atom_val(a);
+                            self.json_val(&v, &kv, -1, item, &none)
+                        } else {
+                            item
+                        };
+                        if self.throwing {
+                            return false;
+                        }
+                        j += 1;
+                        if self.json_skip(&iv) {
+                            continue;
+                        }
+                        out.push(JT_KEY, 0.0, a);
+                        if !self.json_tok(iv, out, stack) {
+                            return false;
+                        }
+                    }
+                    out.push(JT_END, 0.0, 0);
+                } else if class == C_ARRAY || (class == C_PROXY && self.is_array_val(&v)) {
+                    let n = self.len_of(&v);
+                    out.push(JT_ARR, 0.0, 0);
+                    let mut i: int = 0;
+                    while i < n {
+                        let item = self.get_index(&v, i);
+                        let iv = self.json_val(&v, &none, i, item, &none);
+                        if self.throwing {
+                            return false;
+                        }
+                        if self.json_skip(&iv) {
+                            out.push(JT_NULL, 0.0, 0);
+                        } else if !self.json_tok(iv, out, stack) {
+                            return false;
+                        }
+                        i += 1;
+                    }
+                    out.push(JT_END, 0.0, 0);
+                } else if class == C_OBJECT && self.objs[o as usize].elems == 0 {
+                    let atoms = self.own_string_atoms(o);
+                    out.push(JT_OBJ, 0.0, 0);
+                    for a in atoms {
+                        let item = self.get(&v, a);
+                        if self.throwing {
+                            return false;
+                        }
+                        let kv = if is_obj(&item) { self.atom_val(a) } else { Val::Undef() };
+                        let iv = self.json_val(&v, &kv, -1, item, &none);
+                        if self.throwing {
+                            return false;
+                        }
+                        if self.json_skip(&iv) {
+                            continue;
+                        }
+                        out.push(JT_KEY, 0.0, a);
+                        if !self.json_tok(iv, out, stack) {
+                            return false;
+                        }
+                    }
+                    out.push(JT_END, 0.0, 0);
+                } else {
+                    let keys = self.own_keys(o, false, false);
+                    out.push(JT_OBJ, 0.0, 0);
+                    for k in keys {
+                        let item = self.get_elem(&v, &k);
+                        if self.throwing {
+                            return false;
+                        }
+                        let iv = self.json_val(&v, &k, -1, item, &none);
+                        if self.throwing {
+                            return false;
+                        }
+                        if self.json_skip(&iv) {
+                            continue;
+                        }
+                        let ks = self.to_string(&k);
+                        let ti = out.text.len() as int;
+                        out.text.push(ks);
+                        out.push(JT_KEY, 0.0, -1 - ti);
+                        if !self.json_tok(iv, out, stack) {
+                            return false;
+                        }
+                    }
+                    out.push(JT_END, 0.0, 0);
+                }
+                stack.pop();
+                true
+            }
+        }
+    }
+
     pub fn json_str(&mut self, holder: &Val, key0: &Val, kidx: int, v0: Val, replacer: &Val, allow: &Vec<String>, gap: &str, indent: &str, stack: &mut Vec<int>, out: &mut String) -> bool {
         let v = self.json_val(holder, key0, kidx, v0, replacer);
         if self.throwing || self.json_skip(&v) {
@@ -3074,7 +3253,7 @@ impl Vm {
                     return true;
                 }
                 if is_finite(n) {
-                    out.push_str(number_to_string(n).as_str());
+                    push_number(out, n);
                 } else {
                     out.push_str("null");
                 }
@@ -6548,4 +6727,49 @@ pub fn no_f4(t: &str) -> bool {
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn no_f4(_t: &str) -> bool {
     false
+}
+
+/// Vm::json_tokens's kinds of token
+pub const JT_NULL: int = 0;
+pub const JT_FALSE: int = 1;
+pub const JT_TRUE: int = 2;
+/// a number: JsonTokens.num
+pub const JT_NUM: int = 3;
+/// a string: JsonTokens.text[arg]
+pub const JT_STR: int = 4;
+/// an object's start; its members are a JT_KEY and a value each, up to JT_END
+pub const JT_OBJ: int = 5;
+/// a member's name: arg >= 0 the atom (Vm.atom_names[arg]), else
+/// JsonTokens.text[-1 - arg]
+pub const JT_KEY: int = 6;
+/// an array's start; its items up to JT_END
+pub const JT_ARR: int = 7;
+pub const JT_END: int = 8;
+
+/// What Vm::json_tokens makes: one entry per token in kind, num and arg
+/// (the token kinds JT_*), strings in text.
+pub struct JsonTokens {
+    pub kind: Vec<int>,
+    pub num: Vec<double>,
+    pub arg: Vec<int>,
+    pub text: Vec<String>,
+}
+
+impl JsonTokens {
+    pub fn new() -> JsonTokens {
+        JsonTokens { kind: Vec::new(), num: Vec::new(), arg: Vec::new(), text: Vec::new() }
+    }
+
+    pub fn clear(&mut self) {
+        self.kind.clear();
+        self.num.clear();
+        self.arg.clear();
+        self.text.clear();
+    }
+
+    pub fn push(&mut self, k: int, n: double, a: int) {
+        self.kind.push(k);
+        self.num.push(n);
+        self.arg.push(a);
+    }
 }
