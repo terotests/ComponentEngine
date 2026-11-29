@@ -9383,6 +9383,30 @@ fn h_call(vm: i32, bp: i32, _pi: i32, pc: i32, ri: i32) -> i32 {
     if (w0 & 255) as int == R_NEW {
         return h_new(vm, bp, fo, fpos, nf, pc, w0, w2, w3, want);
     }
+    if fo >= 0 && vm.objs[fo as usize].class == C_NATIVE && crate::vm::native_fast_id(vm.objs[fo as usize].func as int) && MASK.with(|m| m.get()) & (1u64 << 54) == 0 {
+        // a hot native (Map get/set/has, Set add/has, Math, push...): its
+        // in-place answer first, as r_call_slow tries it, without the
+        // rest of the call's work
+        let id = vm.objs[fo as usize].func as int;
+        if ((w0 >> 8) & 255) == 1 {
+            vm.stack[(fpos + 1) as usize] = Val::Undef();
+        }
+        vm.frames[fi].pc = pc + 1 + (w0 >> 16);
+        if vm.native_fast(id, fpos, w2) {
+            if vm.throwing {
+                return 4;
+            }
+            let v = vm.stack[fpos as usize];
+            let mut i = fpos;
+            while i < fpos + w2 + 2 {
+                vm.stack[i as usize] = Val::Undef();
+                i += 1;
+            }
+            let dst = if w3 > 0 { bp + w3 - 1 } else { fpos };
+            vm.stack[dst as usize] = v;
+            return after(vm);
+        }
+    }
     let tp = if fo >= 0 && vm.objs[fo as usize].class == C_FUNCTION { vm.objs[fo as usize].func as usize } else { usize::MAX };
     let plain = tp != usize::MAX && {
         let p = &vm.protos[tp];

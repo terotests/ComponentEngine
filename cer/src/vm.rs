@@ -7934,6 +7934,9 @@ impl Vm {
         if !native_fast_id(id) {
             return false;
         }
+        if native_coll_id(id) {
+            return self.native_fast_coll(id, fpos, argc);
+        }
         let bp = fpos + 2;
         // a prelude method with a native body for its plain cases
         if id == crate::typed::NF_FAST_WRAP {
@@ -8095,8 +8098,15 @@ impl Vm {
                 return true;
             }
         }
-        // The hottest natives, straight off the stack: no argument
-        // vector, same checks as their builtins.
+        false
+    }
+
+    /// native_fast of the hottest natives (hasOwnProperty, push, Map and
+    /// Set get/has/set/add, the weak ones), straight off the stack: no
+    /// argument vector, same checks as their builtins.
+    #[inline(never)]
+    fn native_fast_coll(&mut self, id: int, fpos: int, argc: int) -> bool {
+        let bp = fpos + 2;
         if argc >= 1 {
             let tobj = obj_of(&self.stack[(fpos + 1) as usize]);
             if tobj >= 0 {
@@ -11447,6 +11457,21 @@ pub fn str_hash(s: &str) -> int {
 /// Whether native_fast has a path for native `id`: the others are rejected
 /// at once (its checks one by one cost a native call ~150 instructions).
 /// A new path in native_fast needs its id here.
+/// The natives native_fast_coll answers.
+pub fn native_coll_id(id: int) -> bool {
+    id == crate::builtins::NF_OP_HASOWN
+        || id == crate::builtins::NF_AP_PUSH
+        || id == crate::builtins::NF_MP_GET
+        || id == crate::builtins::NF_MP_HAS
+        || id == crate::builtins::NF_MP_SET
+        || id == crate::builtins::NF_SP_HAS
+        || id == crate::builtins::NF_SETP_ADD
+        || id == crate::builtins::NF_WM_GET
+        || id == crate::builtins::NF_WM_HAS
+        || id == crate::builtins::NF_WM_SET
+        || id == crate::builtins::NF_WS_HAS
+}
+
 pub fn native_fast_id(id: int) -> bool {
     let m = id - crate::builtins::NF_MATH;
     (m >= 0 && m <= 32)
