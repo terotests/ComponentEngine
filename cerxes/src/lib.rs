@@ -83,6 +83,13 @@ pub mod svec {
     include!("svec.rs");
 }
 
+/// the shortest digits of a double (Ryu: d2s.rs) for Number::toString:
+/// Rust only, the other targets keep their printers
+#[ranger::target(rust)]
+pub mod d2s {
+    include!("d2s.rs");
+}
+
 /// the baseline JIT (wjit.rs): Rust only
 #[ranger::target(rust)]
 pub mod wjit {

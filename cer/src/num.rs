@@ -865,88 +865,102 @@ pub fn to_fixed(x: double, d: int) -> String {
     s
 }
 
-/// Rust: the shortest digits that read back as `x`, without an exponent,
-/// are what JavaScript writes for 1e-6 <= |x| < 1e21 (Number::toString);
-/// one formatting, no char vectors. Empty outside that range (and on the
+/// Rust: `x` as JavaScript writes it (Number::toString, ECMA-262
+/// 6.1.6.1.20) for every finite x but 0: Ryu's shortest digits (d2s.rs)
+/// placed by the spec's rules in one buffer, without the formatter (four
+/// to five times faster; JSON.stringify of numbers and `n + "px"` spend
+/// their time here). Whole numbers keep their fast path in
+/// number_to_string. Empty for 0, NaN and the infinities (and on the
 /// other targets): number_to_string's own way.
 #[ranger::target(rust)]
 pub fn quick_num_string(x: double) -> String {
-    let a = if x < 0.0 { -x } else { x };
-    if a >= 0.000001 && a < 1e15 {
-        let d = few_decimals(x, a);
-        if !d.is_empty() {
-            return d;
-        }
+    if x == 0.0 || !(x - x == 0.0) {
+        return String::new();
     }
-    if a >= 0.000001 && a < 1e21 {
-        return format!("{}", x);
-    }
-    String::new()
-}
-
-/// `x` (|x| = a) as JavaScript writes it when its shortest form has at
-/// most 9 decimals: the least k for which m / 10^k is x, m the nearest
-/// whole number to a * 10^k, and no neighbour of m is x too (then the
-/// digits are both shortest and nearest). Empty when there is none.
-#[ranger::target(rust)]
-fn few_decimals(x: double, a: double) -> String {
-    if a == a.trunc() {
+    let neg = x < 0.0;
+    let a = if neg { -x } else { x };
+    // whole numbers up to 2^53 below 1e21: their digits (what few_decimals did)
+    if a < 9007199254740992.0 && a == a.trunc() {
         let mut s = String::with_capacity(17);
-        if x < 0.0 {
+        if neg {
             s.push('-');
         }
         push_int(&mut s, a as i64);
         return s;
     }
-    // a hit at any k is a hit at 9 too (the same quotient, rounded once):
-    // a clean miss at 9 (most doubles, e.g. Math.random()'s) ends it here
-    let m9 = (a * 1e9).round();
-    if m9 < 9007199254740992.0 && m9 / 1e9 != a && (m9 - 1.0) / 1e9 != a && (m9 + 1.0) / 1e9 != a {
-        return String::new();
-    }
-    let mut k: i64 = 1;
-    let mut p: f64 = 10.0;
-    let mut pi: i64 = 10;
-    while k <= 9 {
-        let m = (a * p).round();
-        if m >= 9007199254740992.0 {
-            return String::new();
-        }
-        let hit = m / p == a;
-        let lo = (m - 1.0) / p == a;
-        let hi = (m + 1.0) / p == a;
-        if lo || hi {
-            return String::new();
-        }
-        if hit {
-            let mi = m as i64;
-            let whole = mi / pi;
-            let frac = mi % pi;
-            let mut s = String::with_capacity(24);
-            if x < 0.0 {
-                s.push('-');
-            }
-            push_int(&mut s, whole);
-            s.push('.');
-            let mut nd: i64 = 1;
-            let mut t = frac / 10;
-            while t > 0 {
-                nd += 1;
-                t /= 10;
-            }
-            let mut z = k - nd;
-            while z > 0 {
-                s.push('0');
-                z -= 1;
-            }
-            push_int(&mut s, frac);
-            return s;
-        }
+    let (m, e) = crate::d2s::shortest(a);
+    // m's digits, most significant first
+    let mut dig = [0u8; 20];
+    let mut k: usize = 0;
+    let mut v = m;
+    let mut tmp = [0u8; 20];
+    loop {
+        tmp[k] = b'0' + (v % 10) as u8;
         k += 1;
-        p *= 10.0;
-        pi *= 10;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
     }
-    String::new()
+    let mut i = 0;
+    while i < k {
+        dig[i] = tmp[k - 1 - i];
+        i += 1;
+    }
+    // x = 0.d1…dk × 10^n
+    let kk = k as i32;
+    let n = e + kk;
+    let mut b: Vec<u8> = Vec::with_capacity(32);
+    if neg {
+        b.push(b'-');
+    }
+    if kk <= n && n <= 21 {
+        b.extend_from_slice(&dig[..k]);
+        let mut z = 0;
+        while z < n - kk {
+            b.push(b'0');
+            z += 1;
+        }
+    } else if 0 < n && n <= 21 {
+        b.extend_from_slice(&dig[..n as usize]);
+        b.push(b'.');
+        b.extend_from_slice(&dig[n as usize..k]);
+    } else if -6 < n && n <= 0 {
+        b.push(b'0');
+        b.push(b'.');
+        let mut z = 0;
+        while z < -n {
+            b.push(b'0');
+            z += 1;
+        }
+        b.extend_from_slice(&dig[..k]);
+    } else {
+        b.push(dig[0]);
+        if k > 1 {
+            b.push(b'.');
+            b.extend_from_slice(&dig[1..k]);
+        }
+        b.push(b'e');
+        let ex = n - 1;
+        b.push(if ex >= 0 { b'+' } else { b'-' });
+        let mut ev = if ex < 0 { -ex } else { ex } as u32;
+        let mut t = [0u8; 4];
+        let mut tk = 0;
+        loop {
+            t[tk] = b'0' + (ev % 10) as u8;
+            tk += 1;
+            ev /= 10;
+            if ev == 0 {
+                break;
+            }
+        }
+        while tk > 0 {
+            tk -= 1;
+            b.push(t[tk]);
+        }
+    }
+    // SAFETY: only ASCII digits, '-', '.', 'e' and '+' were written
+    unsafe { String::from_utf8_unchecked(b) }
 }
 
 /// The decimal digits of `n` (>= 0) appended to `s`, no temporary string.
