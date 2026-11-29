@@ -835,48 +835,13 @@ impl Lexer {
                 x.cooked_ok.push(ok);
                 ok = true;
                 cur = String::new();
-                // the substitution's source, braces and strings balanced
-                let mut depth = 1;
+                // the substitution's source: braces balanced, strings,
+                // templates, regular expressions and comments in it copied
+                // whole (a `/'/g` in it read as a string start had the
+                // template run to the end of the file: nuqs's
+                // `${n.replace(/"/g,"%22").replace(/'/g,"%27")}`)
                 let mut e = String::new();
-                while self.pos < n {
-                    let d = self.cur();
-                    if d == '{' {
-                        depth += 1;
-                    } else if d == '}' {
-                        depth -= 1;
-                        if depth == 0 {
-                            self.pos += 1;
-                            break;
-                        }
-                    } else if d == '"' || d == '\'' || d == '`' {
-                        // copy a nested literal whole
-                        e.push(d);
-                        self.pos += 1;
-                        let mut inner = 0;
-                        while self.pos < n {
-                            let x = self.cur();
-                            e.push(x);
-                            self.pos += 1;
-                            if x == '\\' {
-                                e.push(self.cur());
-                                self.pos += 1;
-                                continue;
-                            }
-                            if d == '`' && x == '$' && self.cur() == '{' {
-                                inner += 1;
-                            } else if d == '`' && x == '}' && inner > 0 {
-                                inner -= 1;
-                            } else if x == d && inner == 0 {
-                                break;
-                            }
-                        }
-                        continue;
-                    } else if d == '\n' {
-                        self.line += 1;
-                    }
-                    e.push(d);
-                    self.pos += 1;
-                }
+                self.copy_sub(&mut e);
                 x.exprs.push(e);
                 start = self.pos;
                 continue;
@@ -904,6 +869,159 @@ impl Lexer {
         }
         t.x = self.xs.len() as int;
         self.xs.push(x);
+    }
+
+    /// After a template's `${`: its source into e up to the matching `}`
+    /// (passed, not copied); false at the end of the source.
+    fn copy_sub(&mut self, e: &mut String) -> bool {
+        let n = self.src.len() as int;
+        let mut depth = 1;
+        let mut prev = '\0';
+        let mut word = String::new();
+        while self.pos < n {
+            let d = self.cur();
+            if d == '{' {
+                depth += 1;
+            } else if d == '}' {
+                depth -= 1;
+                if depth == 0 {
+                    self.pos += 1;
+                    return true;
+                }
+            } else if d == '"' || d == '\'' {
+                e.push(d);
+                self.pos += 1;
+                while self.pos < n {
+                    let x = self.cur();
+                    e.push(x);
+                    self.pos += 1;
+                    if x == '\\' {
+                        e.push(self.cur());
+                        self.pos += 1;
+                        continue;
+                    }
+                    if x == d || x == '\n' {
+                        break;
+                    }
+                }
+                prev = d;
+                word = String::new();
+                continue;
+            } else if d == '`' {
+                self.copy_nested_template(e);
+                prev = d;
+                word = String::new();
+                continue;
+            } else if d == '/' && self.at(self.pos + 1) == '/' {
+                while self.pos < n && self.cur() != '\n' {
+                    e.push(self.cur());
+                    self.pos += 1;
+                }
+                continue;
+            } else if d == '/' && self.at(self.pos + 1) == '*' {
+                e.push_str("/*");
+                self.pos += 2;
+                while self.pos < n && !(self.cur() == '*' && self.at(self.pos + 1) == '/') {
+                    if self.cur() == '\n' {
+                        self.line += 1;
+                    }
+                    e.push(self.cur());
+                    self.pos += 1;
+                }
+                e.push_str("*/");
+                self.pos += 2;
+                continue;
+            } else if d == '/' && Lexer::regex_may_follow(prev, &word) {
+                e.push(d);
+                self.pos += 1;
+                let mut class = false;
+                while self.pos < n {
+                    let x = self.cur();
+                    if x == '\n' {
+                        break;
+                    }
+                    e.push(x);
+                    self.pos += 1;
+                    if x == '\\' {
+                        e.push(self.cur());
+                        self.pos += 1;
+                        continue;
+                    }
+                    if x == '[' {
+                        class = true;
+                    } else if x == ']' {
+                        class = false;
+                    } else if x == '/' && !class {
+                        break;
+                    }
+                }
+                prev = 'a';
+                word = String::new();
+                continue;
+            } else if d == '\n' {
+                self.line += 1;
+            }
+            if is_id_part(d) {
+                word.push(d);
+                prev = d;
+            } else if d != ' ' && d != '\t' && d != '\n' && d != '\r' {
+                word = String::new();
+                prev = d;
+            }
+            e.push(d);
+            self.pos += 1;
+        }
+        false
+    }
+
+    /// A template inside a substitution copied whole into e, its own
+    /// substitutions as copy_sub reads them.
+    fn copy_nested_template(&mut self, e: &mut String) {
+        let n = self.src.len() as int;
+        e.push('`');
+        self.pos += 1;
+        while self.pos < n {
+            let x = self.cur();
+            if x == '\\' {
+                e.push(x);
+                e.push(self.at(self.pos + 1));
+                self.pos += 2;
+                continue;
+            }
+            if x == '`' {
+                e.push(x);
+                self.pos += 1;
+                return;
+            }
+            if x == '$' && self.at(self.pos + 1) == '{' {
+                e.push_str("${");
+                self.pos += 2;
+                self.copy_sub(e);
+                e.push('}');
+                continue;
+            }
+            if x == '\n' {
+                self.line += 1;
+            }
+            e.push(x);
+            self.pos += 1;
+        }
+    }
+
+    /// In a substitution's source: a `/` after prev (the last character
+    /// that is not a space) and word (the name it ends, if any) starts a
+    /// regular expression, not a division
+    fn regex_may_follow(prev: char, word: &String) -> bool {
+        if prev == '\0' {
+            return true;
+        }
+        if prev == ')' || prev == ']' || prev == '}' {
+            return false;
+        }
+        if is_id_part(prev) {
+            return regex_after_word(word.as_str());
+        }
+        true
     }
 
     fn read_regex(&mut self, t: &mut Tok) {

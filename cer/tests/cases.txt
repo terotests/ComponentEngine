@@ -200,6 +200,11 @@ var s = ''; for (var i = 0; i < 1000; i++) s += i % 10; s.length + ':' + s.slice
 ----
 1000:012345678901
 
+==== js template substitutions with regular expressions, comments and nested templates
+var n = "a\"b'c"; `x${n.replace(/"/g, "%22").replace(/'/g, "%27")}y${`in${ {a: 1}.a }`}z${1 / 2}/${/\}/.source}${ /* } */ 1 }`
+----
+xa%22b%27cyin1z0.5/\}1
+
 ==== js tagged templates
 function t(s, ...v) { return s.raw.join('|') + v.join(','); } t`a${1}b${2}c`
 ----
