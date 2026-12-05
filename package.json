@@ -28,5 +28,8 @@
     "playwright-core": "^1.62.1",
     "quickjs-emscripten-core": "^0.32.0",
     "ranger-compiler": "^4.0.1"
+  },
+  "dependencies": {
+    "quickjs-wasi": "^3.7.1"
   }
 }

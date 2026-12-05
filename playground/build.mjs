@@ -33,6 +33,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { REPO, rgrc } from "../scripts/compiler.mjs";
 
@@ -43,10 +44,10 @@ const args = process.argv.slice(2);
 const strict = args.includes("--strict");
 const skip = new Set((args.find((a) => a.startsWith("--skip=")) || "--skip=").slice(7).split(",").filter(Boolean));
 
-const ENGINES = ["native", "cer-wasm", "cerxes-wasm", "cerxes-stack", "cerxes-small", "cerxes-jit", "cerxes-slices", "cerxes-moving", "quickjs", "hermes", "spidermonkey", "cer-js"];
+const ENGINES = ["native", "cer-wasm", "cerxes-wasm", "cerxes-stack", "cerxes-small", "cerxes-jit", "cerxes-slices", "cerxes-moving", "quickjs", "quickjs-wasi", "hermes", "spidermonkey", "cer-js"];
 // the WebAssembly file each engine loads, for its size; the CErXes variants
 // stand on the step that builds their file
-const WASM = { "cer-wasm": "cer.wasm", "cerxes-wasm": "cerxes.wasm", "cerxes-stack": "cerxes.wasm", "cerxes-small": "cerxes-small.wasm", "cerxes-jit": "cerxes-jit.wasm", "cerxes-slices": "cerxes.wasm", "cerxes-moving": "cerxes.wasm", hermes: "hermes.wasm", spidermonkey: "spidermonkey.wasm" };
+const WASM = { "cer-wasm": "cer.wasm", "cerxes-wasm": "cerxes.wasm", "cerxes-stack": "cerxes.wasm", "cerxes-small": "cerxes-small.wasm", "cerxes-jit": "cerxes-jit.wasm", "cerxes-slices": "cerxes.wasm", "cerxes-moving": "cerxes.wasm", "quickjs-wasi": "quickjs-wasi.wasm", hermes: "hermes.wasm", spidermonkey: "spidermonkey.wasm" };
 const STEP = { "cerxes-stack": "cerxes-wasm", "cerxes-slices": "cerxes-wasm", "cerxes-moving": "cerxes-wasm" };
 const status = {}; // id -> { available, reason, size }
 
@@ -204,6 +205,15 @@ if (skip.has("spidermonkey")) {
     fs.copyFileSync(path.join(SM_DIST, "spidermonkey.wasm"), path.join(DIST, "wasm", "spidermonkey.wasm"));
   });
 }
+
+// ---- QuickJS-NG for WASI ----------------------------------------------------
+// The quickjs-wasi npm package ships its wasm32-wasi binary; the adapter
+// fetches it next to the others.
+
+step("quickjs-wasi", () => {
+  const pkg = path.dirname(createRequire(import.meta.url).resolve("quickjs-wasi/package.json"));
+  fs.copyFileSync(path.join(pkg, "quickjs.wasm"), path.join(DIST, "wasm", "quickjs-wasi.wasm"));
+});
 
 // ---- the page and one worker per engine -----------------------------------
 
