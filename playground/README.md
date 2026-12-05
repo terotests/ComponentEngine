@@ -20,6 +20,7 @@ your own script in all of them.
 | CErXes · JIT | `cerxes-wasm/` with the `wjit` feature: hot register code (64 runs) is compiled to WebAssembly modules the page instantiates; the engine falls back to the interpreter wherever the JIT exits |
 | QuickJS · C → WASM | Fabrice Bellard's QuickJS, from `quickjs-emscripten` (MIT) |
 | QuickJS-NG · C → WASI | QuickJS-NG (the community fork of QuickJS, newer than the one above) built for `wasm32-wasi` with wasi-sdk, from Vercel Labs' `quickjs-wasi` package (MIT): the VM can be snapshotted and restored, like CErXes |
+| Porffor · JS → WASM (AOT) | Porffor 0.61 (MIT), an ahead-of-time JavaScript → WebAssembly compiler written in JS, run in the worker: a script's first run compiles it, later runs reuse that module (the median is the compiled code's). A subset of JS: closures, classes and Map/Set fail |
 | CEr · Rust → Ranger → JS | a curiosity: the same `cer/src/lib.rs` read by the Ranger compiler as a strict Rust module and written out as JavaScript |
 
 The CErXes engines also run TypeScript and JSX in the editor (the other

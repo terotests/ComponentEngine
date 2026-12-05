@@ -48,7 +48,10 @@ async function child() {
     };
   } else {
     const real = globalThis.fetch;
-    globalThis.fetch = async (u) => (String(u).startsWith("file:") ? new Response(fs.readFileSync(fileURLToPath(u))) : real(u));
+    globalThis.fetch = async (u) =>
+      String(u).startsWith("file:")
+        ? new Response(fs.readFileSync(fileURLToPath(u)), String(u).endsWith(".wasm") ? { headers: { "content-type": "application/wasm" } } : {})
+        : real(u);
     const mod = await import(pathToFileURL(path.join(HERE, "../src/engines", engine + ".js")).href);
     inst = await mod.default.load(pathToFileURL(DIST + "/").href);
   }
@@ -58,7 +61,7 @@ async function child() {
   for (const b of parts) {
     if (inst.reset) inst.reset();
     const sc = await core.script(b, cap, load);
-    const r = inst.run(sc.src);
+    const r = await inst.run(sc.src);
     if (sc.async && inst.settle) await inst.settle();
     let got = core.parse(r.out);
     const last = r.out;
