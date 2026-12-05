@@ -27,9 +27,7 @@
     "esbuild": "^0.28.2",
     "playwright-core": "^1.62.1",
     "quickjs-emscripten-core": "^0.32.0",
+    "quickjs-wasi": "^3.7.1",
     "ranger-compiler": "^4.0.1"
-  },
-  "dependencies": {
-    "quickjs-wasi": "^3.7.1"
   }
 }
