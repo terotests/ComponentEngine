@@ -37,7 +37,9 @@ import { fileURLToPath } from "node:url";
 
 const DIST = path.join(path.dirname(fileURLToPath(import.meta.url)), "dist");
 const shot = (process.argv.find((a) => a.startsWith("--shot=")) || "").slice(7);
-const EXPECTED_GAPS = {};
+// Porffor compiles only a subset of JS: no writes to a captured variable, no
+// super getters (0.61)
+const EXPECTED_GAPS = { porffor: ["closures", "classes", "Map/Set"] };
 const zoo = (process.argv.find((a) => a.startsWith("--zoo=")) || "").slice(6);
 const evgDemo = process.argv.includes("--evg");
 const sandboxDemo = process.argv.includes("--sandbox");

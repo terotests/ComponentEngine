@@ -44,7 +44,7 @@ const args = process.argv.slice(2);
 const strict = args.includes("--strict");
 const skip = new Set((args.find((a) => a.startsWith("--skip=")) || "--skip=").slice(7).split(",").filter(Boolean));
 
-const ENGINES = ["native", "cer-wasm", "cerxes-wasm", "cerxes-stack", "cerxes-small", "cerxes-jit", "cerxes-slices", "cerxes-moving", "quickjs", "quickjs-wasi", "hermes", "spidermonkey", "cer-js"];
+const ENGINES = ["native", "cer-wasm", "cerxes-wasm", "cerxes-stack", "cerxes-small", "cerxes-jit", "cerxes-slices", "cerxes-moving", "quickjs", "quickjs-wasi", "porffor", "hermes", "spidermonkey", "cer-js"];
 // the WebAssembly file each engine loads, for its size; the CErXes variants
 // stand on the step that builds their file
 const WASM = { "cer-wasm": "cer.wasm", "cerxes-wasm": "cerxes.wasm", "cerxes-stack": "cerxes.wasm", "cerxes-small": "cerxes-small.wasm", "cerxes-jit": "cerxes-jit.wasm", "cerxes-slices": "cerxes.wasm", "cerxes-moving": "cerxes.wasm", "quickjs-wasi": "quickjs-wasi.wasm", hermes: "hermes.wasm", spidermonkey: "spidermonkey.wasm" };
@@ -74,6 +74,24 @@ function step(id, fn) {
   const t = Date.now();
   try {
     fn();
+    log(`ok ${id} (${((Date.now() - t) / 1000).toFixed(1)} s)`);
+  } catch (e) {
+    const reason = String(e.message || e).split("\n")[0];
+    status[id] = { available: false, reason };
+    log(`!! ${id}: ${e.message || e}`);
+    if (strict) process.exit(1);
+  }
+}
+
+async function stepAsync(id, fn) {
+  if (skip.has(id)) {
+    status[id] = { available: false, reason: "skipped in this build" };
+    log(`-- ${id}: skipped`);
+    return;
+  }
+  const t = Date.now();
+  try {
+    await fn();
     log(`ok ${id} (${((Date.now() - t) / 1000).toFixed(1)} s)`);
   } catch (e) {
     const reason = String(e.message || e).split("\n")[0];
@@ -222,11 +240,25 @@ const stub = path.join(SRC, "stubs/node.js");
 fs.mkdirSync(path.dirname(stub), { recursive: true });
 fs.writeFileSync(stub, "// The Node modules the JS builds mention; nothing calls them in a page.\nexport default {};\n");
 
+// Porffor's compiler imports its parser by a computed name (acorn, or one
+// picked by an option, from esm.sh on a page); a worker bundle takes acorn.
+const porfforParser = {
+  name: "porffor-parser",
+  setup(b) {
+    b.onLoad({ filter: /porffor[\\/]compiler[\\/]parse\.js$/ }, (args) => {
+      const text = fs.readFileSync(args.path, "utf8");
+      const call = "(await import((globalThis.document ? 'https://esm.sh/' : '') + parser))";
+      if (!text.includes(call)) throw new Error("porffor parse.js: parser import not found");
+      return { contents: text.replace(call, '(await import("acorn"))'), loader: "js" };
+    });
+  },
+};
+
 for (const id of ENGINES) {
   if (STEP[id] && status[STEP[id]]) status[id] = status[STEP[id]];
   if (status[id] && !status[id].available) continue;
-  step("bundle " + id, () => {
-    const r = esbuild.buildSync({
+  await stepAsync("bundle " + id, async () => {
+    const r = await esbuild.build({
       stdin: {
         contents: `import engine from "./engines/${id}.js";\nimport { serve } from "./worker.js";\nserve(engine);\n`,
         resolveDir: SRC,
@@ -236,9 +268,14 @@ for (const id of ENGINES) {
       format: "esm",
       platform: "browser",
       target: "es2022",
-      minify: true,
+      minifyWhitespace: true,
+      minifySyntax: true,
+      // Porffor's precompiled builtins are strings it evals, naming the
+      // module's own bindings: those names have to stay
+      minifyIdentifiers: id !== "porffor",
       legalComments: "eof",
-      alias: { fs: stub, path: stub, child_process: stub, os: stub, crypto: stub },
+      alias: { fs: stub, path: stub, child_process: stub, os: stub, crypto: stub, "node:fs": stub, "node:child_process": stub },
+      plugins: [porfforParser],
       outfile: path.join(DIST, "workers", id + ".js"),
       logLevel: "silent",
     });
