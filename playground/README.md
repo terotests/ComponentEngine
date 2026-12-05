@@ -19,6 +19,7 @@ your own script in all of them.
 | CErXes · moving | as detachable, and every 100 ms of a run the engine is written out (`cx_snapshot`) and replaced by a new engine made from that text (`cx_from_snapshot`), mid-script: what moving costs |
 | CErXes · JIT | `cerxes-wasm/` with the `wjit` feature: hot register code (64 runs) is compiled to WebAssembly modules the page instantiates; the engine falls back to the interpreter wherever the JIT exits |
 | QuickJS · C → WASM | Fabrice Bellard's QuickJS, from `quickjs-emscripten` (MIT) |
+| QuickJS-NG · C → WASI | QuickJS-NG (the community fork of QuickJS, newer than the one above) built for `wasm32-wasi` with wasi-sdk, from Vercel Labs' `quickjs-wasi` package (MIT): the VM can be snapshotted and restored, like CErXes |
 | CEr · Rust → Ranger → JS | a curiosity: the same `cer/src/lib.rs` read by the Ranger compiler as a strict Rust module and written out as JavaScript |
 
 The CErXes engines also run TypeScript and JSX in the editor (the other
