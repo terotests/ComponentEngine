@@ -1049,7 +1049,7 @@ fn switch_ok(o: Op, pc: int, tab: &Vec<int>) -> bool {
 
 /// Whether the op kind is one this file writes.
 fn handled(kind: int, sub: int) -> bool {
-    if kind == R_NOP || kind == R_MOVE || kind == R_LOAD2 || kind == R_ADD || kind == R_SUB || kind == R_MUL {
+    if kind == R_NOP || kind == R_CASES || kind == R_MOVE || kind == R_LOAD2 || kind == R_ADD || kind == R_SUB || kind == R_MUL {
         return true;
     }
     if kind == R_ARITH {
@@ -1477,8 +1477,8 @@ pub fn compile(ops: &Vec<Op>, pi: int, rb: int, n: int, arm: bool, lay: &Vec<int
         } else if is_slow(kind, sub) {
             let ex = cg.exit(pc);
             cg.a.slow_call(pi, pc, ex);
-        } else if kind == R_NOP {
-            // nothing
+        } else if kind == R_NOP || kind == R_CASES {
+            // nothing (R_CASES: the tests after it run one by one)
         } else if kind == R_MOVE {
             cg.a.copy_val(B_SP, w1 * VSZ, opnd_base(w2), opnd_disp(w2));
         } else if kind == R_LOAD2 {

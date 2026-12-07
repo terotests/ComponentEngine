@@ -173,6 +173,24 @@ pub const R_DEFINE_FIELD: int = 61;
 /// OP_SWAP / OP_ROT3 / OP_ROT4 on values in their own slots: the top of w1
 /// .. w1 + sub (sub 1, 2, 3) goes to w1 and the others one up
 pub const R_PERM: int = 62;
+/// a switch's run of case tests done in one op (case_runs): w1 the value
+/// switched on, w2 where the run's table is in Vm.rtab: CASES_HEAD ints
+/// (the length n, the cache's size cap, the depth of the scope its consts
+/// are in or -1, the scope the cache was filled in, its entry count), n
+/// tests of CASES_W ints (kind, p1, p2, target, check, register), the pc
+/// after the run, then cap keys (case_key, -1 empty) and cap test
+/// indexes: the cache, only when every case is a fixed value (pcomp
+/// cases_fixed), of which test a value matched last time. Kinds: CK_ENV (p1 depth, p2 slot: R_GET_ENV), CK_OPND
+/// (p1 an operand: a constant or a local), CK_INT (p1 the number:
+/// R_CASE_INT_JT). check: the pc of the test's R_CHECK (-1 none), where
+/// the op goes on with the value in register when the binding is not yet
+/// initialized, so that the check throws as it would have.
+pub const R_CASES: int = 63;
+pub const CASES_W: int = 6;
+pub const CASES_HEAD: int = 5;
+pub const CK_ENV: int = 0;
+pub const CK_OPND: int = 1;
+pub const CK_INT: int = 2;
 
 const BAD: int = 1000000;
 
@@ -372,6 +390,8 @@ pub struct Tr {
     /// switch tables, and where they start in Vm.rtab
     pub tab: Vec<int>,
     pub tbase: int,
+    /// where in tab the R_CASES tables start (finish moves their pcs)
+    pub runs: Vec<int>,
     /// kv index of consts[i] + 1, 0 when not yet in kv
     pub kc: Vec<int>,
     /// the abstract stack: where each value is read from (a register),
@@ -401,6 +421,7 @@ impl Tr {
             kbase: kbase,
             tab: Vec::new(),
             tbase: tbase,
+            runs: Vec::new(),
             kc: Vec::new(),
             es: Vec::new(),
             el: Vec::new(),
@@ -947,6 +968,12 @@ impl Tr {
                 self.popn(1);
                 self.mat_local((op.a as int));
                 self.set(i, R_ADD_LOCAL_POP, 0, (op.a as int), v, 0);
+            } else if (c as int) == OP_NOP && (op.b == 1 || op.b == 2) {
+                // a switch's head (pcomp switch_statement; 2: its cases
+                // are fixed values): the value switched on in its own
+                // slot, for R_CASES (case_runs)
+                self.mat_all();
+                self.set(i, R_NOP, (op.b as int), 0, 0, 0);
             } else if (c as int) == OP_NOP || (c as int) == OP_END_TRY || (c as int) == OP_PUSH_ENV || (c as int) == OP_POP_ENV || (c as int) == OP_COPY_ENV || (c as int) == OP_DECL_GLOBAL || (c as int) == OP_CONST_ERROR {
                 self.set(i, R_STEP0, 0, 0, 0, 0);
                 if (c as int) == OP_CONST_ERROR {
@@ -1123,6 +1150,151 @@ impl Tr {
         }
     }
 
+    /// The first op at or after j that is not an R_NOP.
+    fn next_live(&self, j0: int) -> int {
+        let mut j = j0;
+        while j < self.n && self.rop_at(j) == R_NOP {
+            j += 1;
+        }
+        j
+    }
+
+    /// Each switch head (an R_NOP sub 1, from the OP_NOP pcomp marks)
+    /// followed by at least four case tests that only read (a constant, a
+    /// local, a scope slot, a number) becomes an R_CASES that does them
+    /// all without a dispatch per test. Runs before finish: the NOPs are
+    /// still there and nothing skips over the head yet.
+    fn case_runs(&mut self) {
+        let mut i: int = 0;
+        while i < self.n {
+            let sub = ((self.rc[i as usize].code >> 8) & 255) as int;
+            if self.rop_at(i) == R_NOP && (sub == 1 || sub == 2) {
+                self.case_run(i, sub == 2);
+            }
+            i += 1;
+        }
+    }
+
+    fn case_run(&mut self, h: int, fixed: bool) {
+        let n = self.n;
+        let mut ents: Vec<int> = Vec::new();
+        let mut x: i32 = -1;
+        let mut cnt: int = 0;
+        let mut ints: int = 0;
+        let mut j = self.next_live(h + 1);
+        let mut end = j;
+        while j < n && cnt < 4096 {
+            let o = self.rc[j as usize];
+            let rop = self.rop_at(j);
+            let sub = ((o.code >> 8) & 255) as int;
+            let mut kind: int = -1;
+            let mut p1: int = 0;
+            let mut p2: int = 0;
+            let mut chk: int = -1;
+            let mut reg: int = 0;
+            let mut tst: int = -1;
+            if rop == R_CASE_INT_JT {
+                kind = CK_INT;
+                p1 = o.b as int;
+                tst = j;
+            } else if rop == R_GET_ENV && (sub == 0 || sub == 2) {
+                reg = o.a as int;
+                p1 = o.b as int;
+                p2 = o.c as int;
+                let mut q = self.next_live(j + 1);
+                if q < n && self.rop_at(q) == R_CHECK && ((self.rc[q as usize].code >> 8) & 255) == 0 && (self.rc[q as usize].a as int) == reg {
+                    chk = q;
+                    q = self.next_live(q + 1);
+                }
+                if q < n && self.rop_at(q) == R_CASE_JT && (self.rc[q as usize].b as int) == reg {
+                    kind = CK_ENV;
+                    tst = q;
+                }
+            } else if rop == R_CHECK && sub == 0 {
+                // a local's TDZ check, then the test on it
+                let y = o.a as int;
+                let q = self.next_live(j + 1);
+                if y >= 0 && y < self.nslots && q < n && self.rop_at(q) == R_CASE_JT && (self.rc[q as usize].b as int) == y {
+                    kind = CK_OPND;
+                    p1 = y;
+                    reg = y;
+                    chk = j;
+                    tst = q;
+                }
+            } else if rop == R_CASE_JT {
+                let y = o.b as int;
+                if y < 0 || y < self.nslots {
+                    kind = CK_OPND;
+                    p1 = y;
+                    reg = y;
+                    tst = j;
+                }
+            }
+            if kind < 0 {
+                break;
+            }
+            let xo = self.rc[tst as usize].a;
+            if x < 0 {
+                x = xo;
+            } else if xo != x {
+                break;
+            }
+            ents.push(kind);
+            ents.push(p1);
+            ents.push(p2);
+            ents.push(self.rc[tst as usize].c as int);
+            ents.push(chk);
+            ents.push(reg);
+            if kind == CK_INT {
+                ints += 1;
+            }
+            cnt += 1;
+            j = self.next_live(tst + 1);
+            end = j;
+        }
+        // all numbers: switch_tables' R_SWITCH, when they are close
+        if cnt < 4 || ints == cnt || x < 0 {
+            return;
+        }
+        // fixed values: a table of where each value went (twice as many
+        // slots as tests, a power of two)
+        let mut cap: int = 0;
+        let mut depth: int = -1;
+        if fixed {
+            cap = 8;
+            while cap < 2 * cnt {
+                cap *= 2;
+            }
+            let mut k: usize = 0;
+            while k < ents.len() {
+                if ents[k] == CK_ENV {
+                    depth = ents[k + 1];
+                    break;
+                }
+                k += CASES_W as usize;
+            }
+        }
+        let at = self.tbase + self.tab.len() as int;
+        self.runs.push(self.tab.len() as int);
+        self.tab.push(cnt);
+        self.tab.push(cap);
+        self.tab.push(depth);
+        self.tab.push(-1);
+        self.tab.push(0);
+        let mut k: usize = 0;
+        while k < ents.len() {
+            self.tab.push(ents[k]);
+            k += 1;
+        }
+        self.tab.push(end);
+        let mut m: int = 0;
+        while m < 2 * cap {
+            self.tab.push(if m < cap { -1 } else { 0 });
+            m += 1;
+        }
+        self.rc[h as usize] = Op { code: R_CASES as i32, a: x, b: (at as i32), c: 0 };
+    }
+
     /// A run of at least four R_CASE_INT_JT on one value with keys close
     /// together starts with an R_SWITCH that jumps where the run would.
     /// Close together: the table at most four slots a key, or at most
@@ -1187,6 +1359,7 @@ impl Tr {
         if !self.err.is_empty() {
             return;
         }
+        self.case_runs();
         let n = self.n;
         let mut run: Vec<int> = Vec::new();
         let mut i: int = 0;
@@ -1201,6 +1374,27 @@ impl Tr {
                 run[i as usize] = if r > 32000 { 32000 } else { r };
             }
             i -= 1;
+        }
+        // the R_CASES tables' pcs past the NOPs, as the jumps' below
+        let mut r: usize = 0;
+        while r < self.runs.len() {
+            let b = self.runs[r] as usize;
+            let cnt = self.tab[b] as usize;
+            let mut k: usize = 0;
+            while k < cnt {
+                let q = b + CASES_HEAD as usize + k * (CASES_W as usize);
+                let t = self.tab[q + 3];
+                self.tab[q + 3] = t + run[t as usize];
+                let c = self.tab[q + 4];
+                if c >= 0 {
+                    self.tab[q + 4] = c + run[c as usize];
+                }
+                k += 1;
+            }
+            let e = b + CASES_HEAD as usize + cnt * (CASES_W as usize);
+            let t = self.tab[e];
+            self.tab[e] = t + run[t as usize];
+            r += 1;
         }
         i = 0;
         while i < n {
