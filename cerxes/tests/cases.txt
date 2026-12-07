@@ -1466,6 +1466,20 @@ out.join("|")
 ----
 1:0:|1:1:2|1:3:2,3,4|0|1,2|//0/0|1//0/1|1/2/2/4|7|1|1-2-3|3,:,4,|,5,|,6|2|1|1:0:|1:1:2|1:3:2,3,4|0|1,2|//0/0|1//0/1|1/2/2/4|7|1|1-2-3|3,:,4,|,5,|,6|2|1|1:0:|1:1:2|1:3:2,3,4|0|1,2|//0/0|1//0/1|1/2/2/4|7|1|1-2-3|3,:,4,|,5,|,6|2|1|1,2,3,4|4:1|2|3|4|0:|1,,,1|3:1||3|3|true|13|0,1,2,3,4,1,2,3,4,9|2:5|6|5,6|1:42|42|5|1:patched|patched|4|Hi|3894|5:1,2|0,1,2,3|3:1|2|3
 
+==== js plain function calls entered straight from R_CALL (rstate 2) and method cache hits in R_GET_METHOD: sloppy and strict this, call with a primitive this, missing and extra arguments, recursion, stack overflow, closures with an env
+function sl(){ return typeof this + (this === globalThis); }
+function st(){ "use strict"; return typeof this; }
+var o={sl, st, n:5, m(a,b){ return this.n + (a||0) + (b===undefined); }};
+var out=[];
+for (var i=0;i<3;i++){ out.push(sl(), st(), o.sl(), o.st(), sl.call(5), st.call(5), o.m(), o.m(1,2,3)); }
+function rec(n){ return n ? rec(n-1)+1 : 0; } out.push(rec(500));
+try { (function inf(){ return inf(); })(); } catch(e) { out.push(e instanceof RangeError); }
+function clo(){ var x=1; function g(){ return x++; } return g; } var g=clo(); out.push(g(), g());
+function loc(a){ var u; var w; return [a, u, w].join("-"); } out.push(loc(), loc(1), loc(1,2));
+class K { m(){ return this instanceof K; } } out.push(new K().m());
+out.join(",")
+----
+objecttrue,undefined,objectfalse,object,objectfalse,number,6,6,objecttrue,undefined,objectfalse,object,objectfalse,number,6,6,objecttrue,undefined,objectfalse,object,objectfalse,number,6,6,500,true,1,2,--,1--,1--,true
 ==== js Map and Set string keys with the hash kept per string handle: many keys, deletes, freed handles reused after collections, appended strings, non-ASCII and empty keys
 const out = [];
 const m = new Map(), s = new Set();

@@ -1482,7 +1482,7 @@ pub struct Proto {
     pub src_end: int,
     /// the register code (regs.rs), made when the function first runs on
     /// the register machine, lies in Vm.rcode from rbase; rstate 0 before,
-    /// 1 made
+    /// 1 made, 2 made and plain to enter (translate; R_CALL's own entry)
     pub rbase: int,
     /// the frame's slots: locals, then the stack's depths
     pub fsize: int,

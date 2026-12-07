@@ -9793,7 +9793,7 @@ fn inline_sites(vm: &mut crate::vm::Vm, pi: usize, rb: usize, n: usize) -> Vec<O
             continue;
         }
         let q = &vm.protos[tp as usize];
-        if q.rstate != 1 || q.uses_args || q.rest >= 0 || q.class_ctor || q.generator || q.is_async || q.arrow || q.env_size > 0 {
+        if q.rstate == 0 || q.uses_args || q.rest >= 0 || q.class_ctor || q.generator || q.is_async || q.arrow || q.env_size > 0 {
             continue;
         }
         let qb = q.rbase as usize;
