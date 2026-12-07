@@ -1062,7 +1062,7 @@ impl Vm {
                             let fp = self.ob(fo).func as usize;
                             let plain = {
                                 let p = proto_at(&self.protos, fp);
-                                p.rest < 0 && !p.class_ctor
+                                !p.class_ctor
                             };
                             // the result goes to the slot of f, or to w3 - 1
                             let dst = if w3 > 0 { bp + (w3 as int) - 1 } else { fpos };
@@ -3193,6 +3193,52 @@ impl Vm {
                 return -1;
             }
         }
+        if code == OP_ARRAY_SPREAD && w1 >= 2 {
+            // [arr, iterable] with a plain array to spread: its elements
+            // appended in place (step's first case), no window
+            let t = bp + w1;
+            let a = obj_of(val_at(&self.stack, (t - 2) as usize));
+            let so = obj_of(val_at(&self.stack, (t - 1) as usize));
+            if a >= 0 && so >= 0 && self.array_iter_plain(so) {
+                let total = evec_at(&self.evecs, self.ob(a).elems as usize).v.len() + evec_at(&self.evecs, self.ob(so).elems as usize).v.len();
+                if (total as int) <= MAX_ELEMS {
+                    self.inc_elems(so);
+                    let de = self.elems_id(a);
+                    let se = self.ob(so).elems as usize;
+                    evecs_append(&mut self.evecs, de, se);
+                    self.frames[fi].pc = pc + 1;
+                    return pc + 1;
+                }
+            }
+        }
+        if code == OP_CALL_SPREAD && w1 >= 3 {
+            // [f, this, array] with f a JS function: the array's items as
+            // the arguments of a call as R_CALL makes it (step's way:
+            // the items as they are)
+            let t = bp + w1;
+            let fpos = t - 3;
+            let fo = obj_of(val_at(&self.stack, fpos as usize));
+            let arr = obj_of(val_at(&self.stack, (t - 1) as usize));
+            if fo >= 0 && arr >= 0 && self.ob(fo).class == C_FUNCTION && self.ob(arr).class == C_ARRAY && !proto_at(&self.protos, self.ob(fo).func as usize).class_ctor {
+                let ev = self.ob(arr).elems as usize;
+                let n = evec_at(&self.evecs, ev).v.len();
+                let end = (fpos + 2) as usize + n;
+                if self.stack.len() < end {
+                    grow_stack(&mut self.stack, end);
+                }
+                let mut k: usize = 0;
+                while k < n {
+                    let x = *val_at(&evec_at(&self.evecs, ev).v, k);
+                    self.rset((fpos + 2) as usize + k, x);
+                    k += 1;
+                }
+                self.frames[fi].pc = pc + 1;
+                let fp = self.ob(fo).func as usize;
+                let co = proto_at(&self.protos, fp).generator || proto_at(&self.protos, fp).is_async;
+                self.renter(fo, fpos, n as int, if co { -1 } else { fpos });
+                return -1;
+            }
+        }
         self.stack.truncate((bp + w1) as usize);
         let mut p2 = pc + 1;
         self.frames[fi].pc = p2;
@@ -3259,6 +3305,20 @@ impl Vm {
     /// class constructor's checks, from register code: [f, this, args…] at
     /// fpos. The callee's frame starts after `this` and the stack ends
     /// where the frame does.
+    /// The arguments from `rest` on, as the array of a rest parameter.
+    fn rest_array(&mut self, bp: int, rest: int, argc: int) -> int {
+        let mut items: Vec<Val> = Vec::new();
+        if argc > rest {
+            reserve_vals(&mut items, (argc - rest) as usize);
+        }
+        let mut i = rest;
+        while i < argc {
+            items.push(*val_at(&self.stack, (bp + i) as usize));
+            i += 1;
+        }
+        self.new_array(items)
+    }
+
     pub fn renter(&mut self, fo: int, fpos: int, argc: int, ret: int) -> bool {
         let pi = self.ob(fo).func as usize;
         if proto_at(&self.protos, pi).lazy != 0 && !self.lazy_compile(pi) {
@@ -3275,12 +3335,22 @@ impl Vm {
         // `arguments`: made from the arguments as they came, before the
         // locals past the parameters are cleared
         let args_obj = if uses_args { self.make_args(fo, bp, argc, strict) } else { -1 };
+        // a rest parameter: the arguments from its place on as an array
+        // (enter_function's), written to its slot once the others are
+        // cleared
+        let rest = proto_at(&self.protos, pi).rest;
+        let mut np = nparams;
+        let mut rest_arr: int = -1;
+        if rest >= 0 {
+            np = rest;
+            rest_arr = self.rest_array(bp, rest, argc);
+        }
         let end = (bp + fsize) as usize;
         // the parameters that came stay and the other locals start
         // undefined; the slots after them are written before they are read.
         // What lies past the frame's end is left (a frame's return does not
         // shorten the stack); a collection cuts it first (rgc)
-        let keep = bp + if argc < nparams { argc } else { nparams };
+        let keep = bp + if argc < np { argc } else { np };
         let mut i = keep;
         let have = self.stack.len() as int;
         let upto = if bp + nslots < have { bp + nslots } else { have };
@@ -3295,6 +3365,9 @@ impl Vm {
                 return false;
             }
             grow_stack(&mut self.stack, end);
+        }
+        if rest_arr >= 0 {
+            self.rset((bp + rest) as usize, Val::Obj(rest_arr));
         }
         let mut nt = Val::Undef();
         let this_val = if arrow {
