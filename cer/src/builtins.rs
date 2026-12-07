@@ -2131,7 +2131,7 @@ impl Vm {
 
     pub fn map_find(&mut self, m: int, k: &Val) -> int {
         if let Some(h) = k.as_str() {
-            let hash = jsstr::str_hash(self.sref(h));
+            let hash = self.str_hash_h(h);
             let i = self.stab_slot(m, h, hash);
             if i < 0 {
                 return -1;
@@ -2148,7 +2148,7 @@ impl Vm {
     pub fn map_set(&mut self, m: int, k: Val, v: Val) {
         let is_str = k.is_str();
         let key = if is_str { 0 } else { self.map_key(&k) };
-        let hash = if let Some(h) = (&k).as_str() { jsstr::str_hash(self.sref(h)) } else { 0 };
+        let hash = if let Some(h) = (&k).as_str() { self.str_hash_h(h) } else { 0 };
         let found = if let Some(h) = (&k).as_str() {
             let i = self.stab_slot(m, h, hash);
             if i < 0 { -1 } else { self.colds[self.objs[m as usize].cold as usize].stab[(i * 2) as usize] - 1 }
@@ -2191,7 +2191,7 @@ impl Vm {
         }
         let c = self.cold_id(m) as usize;
         if let Some(h) = k.as_str() {
-            let hash = jsstr::str_hash(self.sref(h));
+            let hash = self.str_hash_h(h);
             let slot = self.stab_slot(m, h, hash);
             if slot >= 0 {
                 self.colds[c].stab[(slot * 2) as usize] = -1;

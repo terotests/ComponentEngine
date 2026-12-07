@@ -1465,3 +1465,21 @@ out.push((function(){ "use strict"; return g(...arguments); })(1,2,3));
 out.join("|")
 ----
 1:0:|1:1:2|1:3:2,3,4|0|1,2|//0/0|1//0/1|1/2/2/4|7|1|1-2-3|3,:,4,|,5,|,6|2|1|1:0:|1:1:2|1:3:2,3,4|0|1,2|//0/0|1//0/1|1/2/2/4|7|1|1-2-3|3,:,4,|,5,|,6|2|1|1:0:|1:1:2|1:3:2,3,4|0|1,2|//0/0|1//0/1|1/2/2/4|7|1|1-2-3|3,:,4,|,5,|,6|2|1|1,2,3,4|4:1|2|3|4|0:|1,,,1|3:1||3|3|true|13|0,1,2,3,4,1,2,3,4,9|2:5|6|5,6|1:42|42|5|1:patched|patched|4|Hi|3894|5:1,2|0,1,2,3|3:1|2|3
+
+==== js Map and Set string keys with the hash kept per string handle: many keys, deletes, freed handles reused after collections, appended strings, non-ASCII and empty keys
+const out = [];
+const m = new Map(), s = new Set();
+for (let r = 0; r < 4; r++) {
+  for (let i = 0; i < 2000; i++) { const k = "k" + (i % 300) + "_" + r; m.set(k, i); s.add(k); }
+  let hits = 0;
+  for (let i = 0; i < 300; i++) { if (m.has("k" + i + "_" + r)) hits++; if (s.has(["k", i, "_", r].join(""))) hits++; }
+  out.push(hits, m.size, s.size);
+  for (let i = 0; i < 300; i += 2) { m.delete("k" + i + "_" + r); s.delete("k" + i + "_" + r); }
+  out.push(m.get("k1_" + r), m.get("k2_" + r), m.size, s.has("k3_" + r), s.has("k4_" + r));
+  let junk = []; for (let i = 0; i < 5000; i++) junk.push("j" + i + "x".repeat(i % 7)); junk = null;
+}
+let a = "ab"; let b = a + "cd"; m.set(b, 1); let c = b + "ef"; m.set(c, 2); out.push(m.get("abcd"), m.get("abcdef"), m.get("ab" + "cd" + "ef"));
+const u = "é" + "ü"; m.set(u, 3); out.push(m.get("éü"), m.get("éü"));
+out.join(",")
+----
+600,300,300,1801,,150,true,false,600,450,450,1801,,300,true,false,600,600,600,1801,,450,true,false,600,750,750,1801,,600,true,false,1,2,2,3,3
