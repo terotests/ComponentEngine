@@ -1516,3 +1516,11 @@ for (let r = 0; r < 3; r++) out.push(run());
 out.join("|")
 ----
 305243,1400,n,true|305243,1400,n,true|305243,1400,n,true
+
+==== js toLowerCase / toUpperCase on the native fast path (native_fast, wjit jit_natf): ASCII, mixed, non-ASCII, empty, a number this, null this, push, Math.max, slice from compiled code
+const out=[];
+for (let r=0;r<300;r++){ out.length=0; for (const s of ["abc","ABC","MiXeD","ÄÖ","ß","İ", "", "a1-B2"]) out.push(s.toLowerCase(), s.toUpperCase(), s.toLocaleLowerCase()); out.push(String.prototype.toLowerCase.call(12), [1,2].push(3), Math.max(2,5), "abcdef".slice(1,3)); }
+try { String.prototype.toLowerCase.call(null); } catch(e) { out.push(e.constructor.name); }
+out.join(",")
+----
+abc,ABC,abc,abc,ABC,abc,mixed,MIXED,mixed,äö,ÄÖ,äö,ß,SS,ß,i̇,İ,i̇,,,,a1-b2,A1-B2,a1-b2,12,3,5,bc,TypeError

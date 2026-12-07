@@ -8055,6 +8055,27 @@ impl Vm {
             }
         }
         // "s".slice(a, b) / substring(a, b) with whole-number (or no) bounds
+        if id == crate::builtins::NF_SP_LOWER || id == crate::builtins::NF_SP_UPPER {
+            // a string's case (call_native2's): an ASCII lower-case string
+            // for toLowerCase is the same string
+            let t = self.stack[(fpos + 1) as usize];
+            if let Some(h) = t.as_str() {
+                let r = if id == crate::builtins::NF_SP_LOWER {
+                    if jsstr::ascii_lower(self.sref(h)) {
+                        t
+                    } else {
+                        let low = jsstr::to_lower(self.sref(h));
+                        self.string_val(low)
+                    }
+                } else {
+                    let up = jsstr::to_upper(self.sref(h));
+                    self.string_val(up)
+                };
+                self.stack[fpos as usize] = r;
+                return true;
+            }
+            return false;
+        }
         if (id == crate::builtins::NF_SP_SLICE || id == crate::builtins::NF_SP_SUBSTRING) && argc <= 2 {
             if let Some(h) = (self.stack[(fpos + 1) as usize]).as_str() {
                 let a0 = if argc >= 1 { self.stack[bp as usize] } else { Val::Undef() };
@@ -11500,6 +11521,8 @@ pub fn native_fast_id(id: int) -> bool {
         || id == crate::builtins::NF_SP_SLICE
         || id == crate::builtins::NF_SP_SUBSTRING
         || id == crate::builtins::NF_SP_CHARCODEAT
+        || id == crate::builtins::NF_SP_LOWER
+        || id == crate::builtins::NF_SP_UPPER
         || id == crate::builtins::NF_NP_TOSTRING
         || id == crate::builtins::NF_OP_HASOWN
         || id == crate::builtins::NF_AP_PUSH
