@@ -882,6 +882,16 @@ fn kn_plan(code: &[Op], rtab: &[int], spec: &[bool], starts: &[bool], skip_to: &
     (fix, inb)
 }
 
+/// A function's register code as the JIT compiles it: an R_CASES (a
+/// switch's tests in one op, regs.rs case_run) as the R_NOP it stands on,
+/// so that compiled code does the tests after it one by one.
+pub fn jit_ops(code: &[Op]) -> std::borrow::Cow<'_, [Op]> {
+    if !code.iter().any(|o| (o.code & 255) as int == R_CASES) {
+        return std::borrow::Cow::Borrowed(code);
+    }
+    std::borrow::Cow::Owned(code.iter().map(|o| if (o.code & 255) as int == R_CASES { Op { code: (R_NOP as i32) | (o.code & !0xFFFF), a: 0, b: 0, c: 0 } } else { *o }).collect())
+}
+
 /// A callee to write in place of its call (call_op): straight register
 /// code with no call, no helper and no write to its parameters, so that a
 /// failed check can still make the call itself.
@@ -8033,7 +8043,8 @@ pub fn compiled_fn(vm: &mut crate::vm::Vm, pi: usize) -> i64 {
             let cs = cca_sites(vm, pi, rb, n);
             CCA.with(|c| *c.borrow_mut() = cs);
             let p = &vm.protos[pi];
-            if let Some(c) = compile(&name, &vm.rcode[rb..rb + n], &vm.kvals, &vm.rtab, lay, pi as u32, rb as u32, p.rentry as usize, &caches, &pics, &atoms, p.fsize as u32, inl, &spec) {
+            let ops = jit_ops(&vm.rcode[rb..rb + n]);
+            if let Some(c) = compile(&name, &ops, &vm.kvals, &vm.rtab, lay, pi as u32, rb as u32, p.rentry as usize, &caches, &pics, &atoms, p.fsize as u32, inl, &spec) {
                 f = PENDING;
                 let full = with_state(vm, |st| {
                     let t = &mut st.batch;
@@ -9755,7 +9766,7 @@ fn inline_sites(vm: &mut crate::vm::Vm, pi: usize, rb: usize, n: usize) -> Vec<O
         let atoms = site_atoms(vm, tp as usize, qb, qn);
         out[i] = Some(Inl {
             tp: tp as u32,
-            code: vm.rcode[qb..qb + qn].to_vec(),
+            code: jit_ops(&vm.rcode[qb..qb + qn]).into_owned(),
             entry,
             nparams,
             nslots,

@@ -816,6 +816,16 @@ impl Vm {
                         }
                         continue;
                     }
+                    R_CASES => {
+                        // a switch's case tests in one go (regs.rs case_run):
+                        // each reads a constant, a local or a scope slot,
+                        // so doing them here is what the ops would do
+                        pc = self.r_cases(fi, bp, (w1 as int), (w2 as usize));
+                        if self.checking && self.brk(fi, pc) {
+                            return;
+                        }
+                        continue;
+                    }
                     R_CASE_JT => {
                         let r = self.rcmp(OP_SEQ, pi, bp, (w1 as int), (w2 as int), fi, pc);
                         if r && !self.throwing {
@@ -3443,6 +3453,134 @@ impl Vm {
     /// A comparison of two registers: strict and null equality here, the
     /// rest by rcompare.
     #[inline(always)]
+    /// R_CASES (regs.rs case_run): the pc the tests at rtab[at] send
+    /// value x to.
+    pub fn r_cases(&mut self, fi: usize, bp: int, x: int, at: usize) -> int {
+        let n = self.rtab[at] as usize;
+        let cap = self.rtab[at + 1];
+        let first = at + CASES_HEAD as usize;
+        let d = *self.rget(bp, x);
+        let mut kd: int = -1;
+        if cap > 0 {
+            kd = case_key(&d);
+            if kd >= 0 {
+                // the cache: the test d matched last time, checked again
+                // (so a stale entry is only a miss); the scope's consts
+                // are the same ones while it is the same scope
+                let dp = self.rtab[at + 2];
+                let env = if dp >= 0 { self.env_of(fi, dp) } else { -1 };
+                let keys = first + n * (CASES_W as usize) + 1;
+                if env != self.rtab[at + 3] {
+                    let mut m: usize = 0;
+                    while m < cap as usize {
+                        self.rtab[keys + m] = -1;
+                        m += 1;
+                    }
+                    self.rtab[at + 3] = env;
+                    self.rtab[at + 4] = 0;
+                }
+                let mask = cap - 1;
+                let mut h = (kd ^ (kd >> 9)) & mask;
+                let mut probes: int = 0;
+                while probes < cap {
+                    let kk = self.rtab[keys + h as usize];
+                    if kk == -1 {
+                        break;
+                    }
+                    if kk == kd {
+                        let k = self.rtab[keys + cap as usize + h as usize] as usize;
+                        let q = first + k * (CASES_W as usize);
+                        if self.case_hit(fi, bp, q, &d) {
+                            return self.rtab[q + 3];
+                        }
+                        break;
+                    }
+                    h = (h + 1) & mask;
+                    probes += 1;
+                }
+            }
+        }
+        let dn = d.as_num();
+        let mut depth: int = -1;
+        let mut env: int = -1;
+        let mut k: usize = 0;
+        while k < n {
+            let q = first + k * (CASES_W as usize);
+            let kind = self.rtab[q];
+            if kind == CK_INT {
+                if let Some(x) = dn {
+                    if x == (self.rtab[q + 1] as double) {
+                        return self.cases_found(at, kd, k, q);
+                    }
+                }
+                k += 1;
+                continue;
+            }
+            let v = if kind == CK_ENV {
+                let dp = self.rtab[q + 1];
+                if dp != depth {
+                    env = self.env_of(fi, dp);
+                    depth = dp;
+                }
+                self.env_slot(env, self.rtab[q + 2])
+            } else {
+                *self.rget(bp, self.rtab[q + 1])
+            };
+            let sq = seq_quick(&d, &v);
+            let hit = if sq == 2 { self.hsame(d.strh(), v.strh()) } else { sq == 1 };
+            if hit {
+                return self.cases_found(at, kd, k, q);
+            }
+            if self.rtab[q + 4] >= 0 {
+                let tdz = if let Some(o) = v.as_obj() { o == self.tdz_obj } else { false };
+                if tdz {
+                    // its check throws, as it would have
+                    if kind == CK_ENV {
+                        self.rset((bp + self.rtab[q + 5]) as usize, v);
+                    }
+                    return self.rtab[q + 4];
+                }
+            }
+            k += 1;
+        }
+        self.rtab[first + n * (CASES_W as usize)]
+    }
+
+    /// Test q (an R_CASES table's) matches d.
+    fn case_hit(&self, fi: usize, bp: int, q: usize, d: &Val) -> bool {
+        let kind = self.rtab[q];
+        if kind == CK_INT {
+            if let Some(x) = d.as_num() {
+                return x == (self.rtab[q + 1] as double);
+            }
+            return false;
+        }
+        let v = if kind == CK_ENV { self.env_slot(self.env_of(fi, self.rtab[q + 1]), self.rtab[q + 2]) } else { *self.rget(bp, self.rtab[q + 1]) };
+        let sq = seq_quick(d, &v);
+        if sq == 2 { self.hsame(d.strh(), v.strh()) } else { sq == 1 }
+    }
+
+    /// Test k (at q) of the R_CASES table at matched the value of key kd:
+    /// remembered while the cache is at most half full; its target.
+    fn cases_found(&mut self, at: usize, kd: int, k: usize, q: usize) -> int {
+        let cap = self.rtab[at + 1];
+        if kd >= 0 && cap > 0 && self.rtab[at + 4] * 2 < cap {
+            let n = self.rtab[at] as usize;
+            let keys = at + CASES_HEAD as usize + n * (CASES_W as usize) + 1;
+            let mask = cap - 1;
+            let mut h = (kd ^ (kd >> 9)) & mask;
+            while self.rtab[keys + h as usize] != -1 && self.rtab[keys + h as usize] != kd {
+                h = (h + 1) & mask;
+            }
+            if self.rtab[keys + h as usize] == -1 {
+                self.rtab[keys + h as usize] = kd;
+                self.rtab[keys + cap as usize + h as usize] = k as int;
+                self.rtab[at + 4] += 1;
+            }
+        }
+        self.rtab[q + 3]
+    }
+
     pub fn rcmp(&mut self, code: int, pi: usize, bp: int, x: int, y: int, fi: usize, pc: int) -> bool {
         let q = self.fast_cmp(code, self.rget(bp, x), self.rget(bp, y));
         if q >= 0 {
@@ -3987,4 +4125,31 @@ pub fn bit_num(code: int, a: double, b: double) -> double {
         OP_SHR => (p >> (q & 31)) as double,
         _ => ((p & 4294967295) >> (q & 31)) as double,
     }
+}
+
+/// An R_CASES cache key of a value (one per object, string handle, whole
+/// number, boolean, null and undefined), -1 for the others.
+pub fn case_key(v: &Val) -> int {
+    if let Some(o) = v.as_obj() {
+        return o * 8 + 1;
+    }
+    if let Some(h) = v.as_str() {
+        return h * 8 + 2;
+    }
+    if let Some(x) = v.as_num() {
+        if x > -1000000000.0 && x < 1000000000.0 && x == ((x as int) as double) {
+            return ((x as int) + 1000000000) * 8 + 3;
+        }
+        return -1;
+    }
+    if v.is_bool() {
+        return if v.boolv() { 4 } else { 12 };
+    }
+    if v.is_null() {
+        return 5;
+    }
+    if v.is_undef() {
+        return 6;
+    }
+    -1
 }

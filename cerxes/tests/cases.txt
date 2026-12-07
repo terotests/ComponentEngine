@@ -1369,3 +1369,63 @@ r.push(mix(500), Math.imul(2147483648, 3), Math.imul(1e20, 3), Math.imul(NaN, 2)
 r.join(",")
 ----
 135050826,222836826,219846,311400,311400,734,135050826,222836826,219846,311400,311400,734,135050826,222836826,219846,311400,311400,734,55357 NaN NaN  56832 128512,115 NaN NaN  99 115,122 NaN NaN  122 122,-1351826613,-2147483648,691011584,0,-5,1,0
+
+==== js switch case tests done in one op (R_CASES) and its cache of fixed cases: symbols, duplicates, -0 and NaN, strings with other handles, fall through and a default in the middle, the consts of a scope made per call, let cases that change, a const case in its TDZ, nested switches in a generator, mixed kinds, more new string handles than the cache keeps, member-expression cases (no R_CASES)
+"use strict";
+const out = [];
+const A = Symbol("A"), B = Symbol("B"), C = Symbol("C"), D = Symbol("D"), E = Symbol("E");
+function f(x) {
+  switch (x) {
+    case A: return "a";
+    case B: return "b";
+    case C: return "c";
+    case D: return "d";
+    case E: return "e";
+    default: return "def";
+  }
+}
+for (let r = 0; r < 3; r++) for (const v of [A, B, C, D, E, Symbol("A"), 1, "A", null, undefined]) out.push(f(v));
+// duplicates: first wins
+const X = 1, Y = 1;
+function g(v) { switch (v) { case 0: return 0; case X: return "X"; case Y: return "Y"; case 2: return 2; case 3: return 3; } return "none"; }
+for (let r = 0; r < 3; r++) out.push(g(1), g(2), g(-0), g(0), g(NaN), g("1"));
+// strings with different handles
+function s(v) { switch (v) { case "alpha": return 1; case "beta": return 2; case "gamma": return 3; case "delta": return 4; case "eps": return 5; default: return 0; } }
+for (let r = 0; r < 4; r++) out.push(s("al" + "pha".slice(0, 3)), s(["be","ta"].join("")), s("gamma"), s("delta"), s("zeta"), s(String.fromCharCode(101,112,115)));
+// fallthrough + default in the middle
+function ft(v) { let a = ""; switch (v) { case 1: a += "1"; case 2: a += "2"; default: a += "d"; case 3: a += "3"; break; case 4: a += "4"; case 5: a+="5"; } return a; }
+for (let r = 0; r < 3; r++) for (const v of [1,2,3,4,5,6]) out.push(ft(v));
+// consts of a function scope: a new scope per call
+function mk(seed) {
+  const P = {n: seed}, Q = {n: seed + 1}, R = {n: seed + 2}, S = {n: seed + 3};
+  const pick = (v) => { switch (v) { case P: return "P" + P.n; case Q: return "Q"; case R: return "R"; case S: return "S"; default: return "-"; } };
+  return { P, Q, R, S, pick };
+}
+const m1 = mk(1), m2 = mk(10);
+for (let r = 0; r < 3; r++) out.push(m1.pick(m1.R), m2.pick(m2.R), m1.pick(m2.R), m2.pick(m1.P), m2.pick(m2.P), m1.pick(m1.S));
+// let cases: values change
+let L1 = 1, L2 = 2, L3 = 3, L4 = 4;
+function lt(v) { switch (v) { case L1: return "L1"; case L2: return "L2"; case L3: return "L3"; case L4: return "L4"; } return "no"; }
+out.push(lt(2), lt(2)); L1 = 2; out.push(lt(2)); L1 = 9; out.push(lt(2), lt(9));
+// TDZ: a const case before its declaration
+function tz(v) { switch (v) { case 1: return 1; case 2: return 2; case T1: return "t1"; case T2: return "t2"; case 5: return 5; } return "none"; }
+try { out.push(tz(1), tz(2)); out.push(tz(5)); } catch (e) { out.push(e.constructor.name); }
+const T1 = 3;
+try { out.push(tz(3)); out.push(tz(5)); } catch (e) { out.push(e.constructor.name); }
+const T2 = 4;
+out.push(tz(4), tz(5), tz(3), tz(9));
+// nested switches and switch in generator
+function* gen(vs) { for (const v of vs) { switch (v) { case A: yield 1; break; case B: yield 2; break; case C: switch (v) { case A: yield 9; break; case B: yield 8; break; case C: yield 7; break; case D: yield 6; break; } break; case D: yield 4; break; } } }
+out.push([...gen([A, B, C, D, E, C])].join(","));
+// mixed int and others
+function mx(v) { switch (v) { case 1: return "i1"; case "1": return "s1"; case true: return "t"; case null: return "n"; case undefined: return "u"; case 2.5: return "f"; default: return "d"; } }
+for (let r = 0; r < 3; r++) for (const v of [1, "1", true, null, undefined, 2.5, false, 0, 1.0, void 0]) out.push(mx(v));
+// many cases (int + const mixed) to fill cache past half
+const K = []; for (let i = 0; i < 40; i++) K.push(Symbol(i));
+const src = "(function(K){ return function(v){ switch(v){" + K.map((_, i) => `case K[${i}]: return ${i};`).join("") + "default: return -1; } } })";
+const big = eval(src)(K);
+let sum = 0; for (let r = 0; r < 5; r++) for (let i = 0; i < 40; i++) sum += big(K[i]);
+out.push(sum);
+out.join("|")
+----
+a|b|c|d|e|def|def|def|def|def|a|b|c|d|e|def|def|def|def|def|a|b|c|d|e|def|def|def|def|def|X|2|0|0|none|none|X|2|0|0|none|none|X|2|0|0|none|none|1|2|3|4|0|5|1|2|3|4|0|5|1|2|3|4|0|5|1|2|3|4|0|5|12d3|2d3|3|45|5|d3|12d3|2d3|3|45|5|d3|12d3|2d3|3|45|5|d3|R|R|-|-|P10|S|R|R|-|-|P10|S|R|R|-|-|P10|S|L2|L2|L1|L2|L1|1|2|ReferenceError|t1|ReferenceError|t2|5|t1|none|1,2,7,4,7|i1|s1|t|n|u|f|d|d|i1|u|i1|s1|t|n|u|f|d|d|i1|u|i1|s1|t|n|u|f|d|d|i1|u|3900

@@ -2636,6 +2636,42 @@ impl PComp {
     }
 
     /// A plain slot of this frame: no scope object, no check, no `with`.
+    /// Whether the case tests from code[j] on (each one op and an
+    /// OP_CASE_JT, up to the default's OP_JUMP) all test a literal or a
+    /// const declared in one scope.
+    fn cases_fixed(&self, code: &Vec<Op>, j0: usize) -> bool {
+        let mut j = j0;
+        let mut scope: int = -1;
+        while j + 1 < code.len() {
+            let c = code[j].code as int;
+            if c == OP_JUMP {
+                return true;
+            }
+            if (code[j + 1].code as int) != OP_CASE_JT {
+                return false;
+            }
+            if c == PH_REF {
+                if (code[j].b as int) != M_LOAD {
+                    return false;
+                }
+                let r = code[j].a as usize;
+                let b = self.refs[r].bind as int;
+                if b < 0 || (self.refs[r].with_list as int) >= 0 {
+                    return false;
+                }
+                let bd = &self.binds[b as usize];
+                if bd.kind != K_CONST || bd.global || (scope >= 0 && bd.scope != scope) {
+                    return false;
+                }
+                scope = bd.scope;
+            } else if !(c == OP_UNDEF || c == OP_NULL || c == OP_TRUE || c == OP_FALSE || c == OP_INT || c == OP_CONST) {
+                return false;
+            }
+            j += 2;
+        }
+        false
+    }
+
     fn ref_local(&self, r: usize) -> bool {
         let b = (self.refs[r].bind as int);
         b >= 0 && !self.binds[b as usize].in_env && !self.binds[b as usize].global && !self.refs[r].tdz && (self.refs[r].with_list as int) < 0 && !self.refs[r].param_tdz
@@ -3027,6 +3063,12 @@ impl PComp {
                 self.xemit(OP_CALL_EVAL, (o.b as int), k);
             } else if (c as int) == OP_POP {
                 self.xop(OP_POP);
+            } else if (c as int) == OP_NOP && o.b == 1 {
+                // a switch's head: 2 when every case is a literal or a
+                // const of one scope (their values never change there,
+                // so R_CASES may remember where a value went)
+                let b = if self.cases_fixed(&code, i + 1) { 2 } else { 1 };
+                self.xemit(OP_NOP, 0, b);
             } else {
                 let at = self.xemit((c as int), (o.a as int), (o.b as int));
                 if (c as int) == OP_TEMPLATE_OBJ || jumps_b((c as int)) {
@@ -4958,6 +5000,9 @@ impl PComp {
         sw.labels = labels;
         self.f().ctl.push(sw);
         self.emit(PH_HOIST, s, 0);
+        // the tests' head (regs.rs case_runs): an OP_NOP marked b 1 when
+        // there are at least four cases, else nothing
+        let head = self.emit(OP_NOP, 0, 1);
         // the tests first, then the statements
         let mut jumps: Vec<int> = Vec::new();
         let mut bodies: Vec<int> = Vec::new();
@@ -4988,6 +5033,11 @@ impl PComp {
             idx += 1;
         }
         let j_default = self.emit(OP_JUMP, 0, 0);
+        let ncases = if default_case >= 0 { idx - 1 } else { idx };
+        if ncases < 4 {
+            let fi = self.fs.len() - 1;
+            self.fs[fi].proto.code[head as usize].code = PH_NOP as i32;
+        }
         let mut i: int = 0;
         while i < idx && self.error.is_empty() {
             if i == default_case {
