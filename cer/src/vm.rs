@@ -8117,7 +8117,7 @@ impl Vm {
     /// Set get/has/set/add, the weak ones), straight off the stack: no
     /// argument vector, same checks as their builtins.
     #[inline(never)]
-    fn native_fast_coll(&mut self, id: int, fpos: int, argc: int) -> bool {
+    pub fn native_fast_coll(&mut self, id: int, fpos: int, argc: int) -> bool {
         let bp = fpos + 2;
         if argc >= 1 {
             let tobj = obj_of(&self.stack[(fpos + 1) as usize]);

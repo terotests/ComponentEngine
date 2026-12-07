@@ -4737,6 +4737,44 @@ impl<'a> Cg<'a> {
             self.extra -= 1;
             self.op(END);
         }
+        // Map get / has, Set has: jit_coll through the table (no H_CALL
+        // and its frame work); 0 answered, else on as before
+        if MASK.with(|m| m.get()) & (1u64 << 54) == 0 {
+            self.op(BLOCK);
+            self.op(T_VOID);
+            self.get(L_FO);
+            self.mem(I32_LOAD, 2, l.off_func);
+            self.set(L_T3);
+            let ids = [crate::builtins::NF_MP_GET, crate::builtins::NF_MP_HAS, crate::builtins::NF_SP_HAS];
+            for (k, id) in ids.iter().enumerate() {
+                self.get(L_T3);
+                self.i32c(*id as i64);
+                self.op(I32_EQ);
+                if k > 0 {
+                    self.op(I32_OR);
+                }
+            }
+            self.op(I32_EQZ);
+            self.op(BR_IF);
+            self.w.u(0);
+            self.get(L_VM);
+            self.get(L_BP);
+            self.get(L_F);
+            self.get(L_ARGC);
+            self.get(L_DST);
+            self.i32c(jit_coll as usize as i64);
+            self.op(CALL_INDIRECT);
+            self.w.u(1);
+            self.w.u(0);
+            self.op(BR_IF);
+            self.w.u(0);
+            self.i32c(cell);
+            self.get(L_SP);
+            self.mem(I32_STORE, 2, 0);
+            self.i32c(0);
+            self.op(RETURN);
+            self.op(END);
+        }
         // Math.abs, floor, ceil, round, sqrt of a number, min and max of
         // two (builtins.rs math1; wasm's min and max order -0 and NaN as
         // JavaScript does): the result into dst, done (0)
@@ -9420,6 +9458,30 @@ fn h_op(vm: i32, bp: i32, pi: i32, pc: i32, ri: i32) -> i32 {
 /// function, a proxy): what r_call_slow does. A JavaScript function goes
 /// back to the interpreter, which pushes its frame; the compiled code is
 /// entered again when it returns (rvm.rs, R_RET).
+/// callx's Map get / has and Set has (vm.native_fast_coll): the result in
+/// register dst, 0; 1 when it does not answer (callx goes on to H_CALL).
+/// Called through the table (its address is the index), not imported.
+extern "C" fn jit_coll(vm: i32, bp: i32, f: i32, argc: i32, dst: i32) -> i32 {
+    let vm = unsafe { vm_of(vm) };
+    let fpos = (bp + f) as int;
+    let fo = crate::vm::obj_of(&vm.stack[fpos as usize]);
+    if fo < 0 || vm.gc_due() {
+        return 1;
+    }
+    let id = vm.objs[fo as usize].func as int;
+    if !vm.native_fast_coll(id, fpos, argc as int) {
+        return 1;
+    }
+    let v = vm.stack[fpos as usize];
+    let mut i = fpos;
+    while i < fpos + (argc as int) + 2 {
+        vm.stack[i as usize] = Val::Undef();
+        i += 1;
+    }
+    vm.stack[(bp + dst) as usize] = v;
+    0
+}
+
 fn h_call(vm: i32, bp: i32, _pi: i32, pc: i32, ri: i32) -> i32 {
     let vm = unsafe { vm_of(vm) };
     let ins = vm.rcode[ri as usize];

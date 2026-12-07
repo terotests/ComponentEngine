@@ -1497,3 +1497,22 @@ const u = "é" + "ü"; m.set(u, 3); out.push(m.get("éü"), m.get("éü"));
 out.join(",")
 ----
 600,300,300,1801,,150,true,false,600,450,450,1801,,300,true,false,600,600,600,1801,,450,true,false,600,750,750,1801,,600,true,false,1,2,2,3,3
+
+==== js Map get / has and Set has called from compiled code (wjit callx jit_coll): hits, misses, non-string keys, WeakMap, Map.prototype.get.call on a Set (throws), a plain object with get / has methods
+const out = [];
+function run() {
+  const m = new Map([["a", 1], [2, "two"], [null, "n"]]); const s = new Set(["x", 3]); const wm = new WeakMap(); const k = {}; wm.set(k, 9);
+  let acc = 0;
+  for (let i = 0; i < 300; i++) {
+    acc += m.get("a") + (m.has(2) ? 1 : 0) + (s.has("x") ? 1 : 0) + (m.get("zz") === undefined ? 1 : 0) + wm.get(k);
+    acc += Map.prototype.get.call(m, "a");
+    try { Map.prototype.get.call(s, "x"); } catch (e) { acc += 1000; }
+    if (i === 150) { m.set("a", 5); s.delete("x"); }
+  }
+  const fake = { get: (x) => 7, has: () => false }; let f2 = 0; for (let i = 0; i < 200; i++) f2 += fake.get(i) + (fake.has(1) ? 1 : 0);
+  return [acc, f2, m.get(null), s.has(3)].join();
+}
+for (let r = 0; r < 3; r++) out.push(run());
+out.join("|")
+----
+305243,1400,n,true|305243,1400,n,true|305243,1400,n,true
