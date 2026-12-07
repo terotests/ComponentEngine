@@ -1045,6 +1045,26 @@ impl Vm {
                                 continue;
                             }
                         }
+                        if w3 <= MC_BASE {
+                            // r_get_method's first case in place: the
+                            // site's mcache entry, a method one prototype up
+                            let v = *self.rget(bp, w2 as int);
+                            if let Some(o) = v.as_obj() {
+                                let k = ((MC_BASE - w3) * 5) as usize;
+                                let osh = self.ob(o).shape;
+                                let p = self.ob(o).proto;
+                                if k + 4 < self.mcache.len() && i32_at(&self.mcache, k) == osh && i32_at(&self.mcache, k + 1) == (self.chain_epoch as i32) && p == i32_at(&self.mcache, k + 2) && self.ob(p as int).shape == i32_at(&self.mcache, k + 3) {
+                                    let f = slot_at(self.ob(p as int), i32_at(&self.mcache, k + 4) as usize);
+                                    let fo = obj_of(&f);
+                                    if fo >= 0 && (self.ob(fo).class == C_FUNCTION || self.ob(fo).class == C_NATIVE) {
+                                        self.rset((bp + (w1 as int)) as usize, f);
+                                        self.rset((bp + (w1 as int) + 1) as usize, v);
+                                        pc = (pc + 1 + ((w0 >> 16) as int));
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         self.r_get_method(bp, (w1 as int), (w2 as int), (w3 as int), rb, fi, pc, (w0 as int));
                     }
                     R_CALL => {
@@ -1072,7 +1092,12 @@ impl Vm {
                                     self.frames[fi].mv_from = fpos;
                                     self.frames[fi].mv_to = dst;
                                 }
-                                if !self.renter(fo, fpos, (argc as int), if co { -1 } else { dst }) {
+                                let fsz = proto_at(&self.protos, fp).fsize;
+                                if proto_at(&self.protos, fp).rstate == 2 && self.stack.len() >= (fpos + 2 + fsz) as usize {
+                                    // renter's work for a plain function whose
+                                    // frame fits the stack as it is
+                                    self.renter_plain(fo, fp, fpos, argc as int, dst);
+                                } else if !self.renter(fo, fpos, (argc as int), if co { -1 } else { dst }) {
                                     continue 'frames;
                                 }
                                 // the callee runs in this loop
@@ -3317,6 +3342,51 @@ impl Vm {
             i += 1;
         }
         self.new_array(items)
+    }
+
+    /// renter for a function of rstate 2 (translated, nothing special to
+    /// set up) whose frame fits the stack: locals past the arguments
+    /// cleared, this, env, the frame pushed.
+    #[inline(always)]
+    fn renter_plain(&mut self, fo: int, pi: usize, fpos: int, argc: int, ret: int) {
+        let (nparams, nslots, env_size, strict, entry) = {
+            let p = proto_at(&self.protos, pi);
+            (p.nparams, p.nslots, p.env_size, p.strict, p.rentry)
+        };
+        let bp = fpos + 2;
+        let mut i = bp + if argc < nparams { argc } else { nparams };
+        let upto = bp + nslots;
+        while i < upto {
+            self.rset(i as usize, Val::Undef());
+            i += 1;
+        }
+        let t = *val_at(&self.stack, (bp - 1) as usize);
+        let this_val = if strict || is_obj(&t) {
+            t
+        } else if t.is_undef() {
+            Val::Obj(self.global)
+        } else {
+            self.sloppy_this(t)
+        };
+        let mut env = self.ob(fo).env as int;
+        if env_size > 0 {
+            env = self.renter_env(env, env_size);
+        }
+        self.frames.push(Frame {
+            proto: pi as int,
+            fobj: fo,
+            pc: entry,
+            bp: bp,
+            env: env,
+            this_val: this_val,
+            new_target: Val::Undef(),
+            args_obj: -1,
+            construct: false,
+            gen: -1,
+            ret: ret,
+            mv_from: -1,
+            mv_to: -1,
+        });
     }
 
     pub fn renter(&mut self, fo: int, fpos: int, argc: int, ret: int) -> bool {
