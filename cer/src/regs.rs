@@ -1475,7 +1475,10 @@ pub fn translate(p: &mut Proto, rcode: &mut Vec<Op>, kvals: &mut Vec<Val>, rtab:
     p.rbase = rb;
     p.fsize = p.nslots + t.maxd + 1;
     p.rentry = t.entry;
-    p.rstate = 1;
+    // 2: a call needs none of renter's special cases (R_CALL enters it
+    // itself): no arguments object, rest parameter, own this or new.target
+    // (arrow), class constructor, generator or async function
+    p.rstate = if !p.uses_args && p.rest < 0 && !p.arrow && !p.class_ctor && !p.generator && !p.is_async && p.lazy == 0 { 2 } else { 1 };
     String::new()
 }
 
@@ -1486,7 +1489,7 @@ pub fn dump(p: &Proto, rcode: &Vec<Op>) -> String {
     let n = p.code.len() as int;
     let mut i: int = 0;
     while i < n {
-        let r = if p.rstate == 1 { rcode[(p.rbase + i) as usize] } else { Op { code: 0, a: 0, b: 0, c: 0 } };
+        let r = if p.rstate != 0 { rcode[(p.rbase + i) as usize] } else { Op { code: 0, a: 0, b: 0, c: 0 } };
         let w0 = r.code;
         out.push_str(format!("{:4} op{:3} {:>3} sub {:3} skip {:3} | {} {} {}  ({} {} {})\n", i, p.code[i as usize].code, w0 % 256, (w0 / 256) % 256, w0 / 65536, r.a, r.b, r.c, p.code[i as usize].a, p.code[i as usize].b, p.code[i as usize].c).as_str());
         i += 1;
