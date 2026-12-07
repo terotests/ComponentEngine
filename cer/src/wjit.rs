@@ -882,9 +882,8 @@ fn kn_plan(code: &[Op], rtab: &[int], spec: &[bool], starts: &[bool], skip_to: &
     (fix, inb)
 }
 
-/// A function's register code as the JIT compiles it: an R_CASES (a
-/// switch's tests in one op, regs.rs case_run) as the R_NOP it stands on,
-/// so that compiled code does the tests after it one by one.
+/// A callee's register code as inline_call sees it: an R_CASES (a
+/// switch's tests in one op, regs.rs case_run) as the R_NOP it stands on.
 pub fn jit_ops(code: &[Op]) -> std::borrow::Cow<'_, [Op]> {
     if !code.iter().any(|o| (o.code & 255) as int == R_CASES) {
         return std::borrow::Cow::Borrowed(code);
@@ -6398,6 +6397,26 @@ impl<'a> Cg<'a> {
                 }
                 true
             }
+            R_CASES => {
+                // the interpreter's R_CASES (H_SLOW), then a jump to the pc
+                // it answers (every target is a block: successors)
+                if self.inlining {
+                    return false;
+                }
+                let at = w2 as usize;
+                if at + CASES_HEAD as usize >= self.rtab.len() {
+                    return false;
+                }
+                self.helper(H_SLOW, p, next);
+                let cell = cell_addr() as i64;
+                self.i32c(cell);
+                self.mem(I32_LOAD, 2, 12);
+                self.set(L_KEY);
+                let d = self.exit_depth() + 1;
+                self.op(BR);
+                self.w.u(d as u64);
+                true
+            }
             R_CASE_JT => {
                 // x === y, the interpreter's rcmp when the fast path fails
                 self.with_slow(p, next, true, &|cg: &mut Cg<'a>| {
@@ -6906,6 +6925,23 @@ fn targets(ins: Op, pc: usize, rtab: &[int], out: &mut Vec<usize>) {
         R_JF | R_JT | R_JF_KEEP | R_JT_KEEP | R_JNN_KEEP => out.push(ins.b as usize),
         R_CMP_JFK | R_CMP_JTK => out.push((ins.a >> 16) as usize),
         R_LOCAL_NULL_JF | R_CASE_INT_JT | R_CASE_JT => out.push(ins.c as usize),
+        R_CASES => {
+            let at = ins.b as usize;
+            if at + (CASES_HEAD as usize) < rtab.len() {
+                let n = rtab[at] as usize;
+                let first = at + CASES_HEAD as usize;
+                if first + n * (CASES_W as usize) < rtab.len() {
+                    for k in 0..n {
+                        let q = first + k * (CASES_W as usize);
+                        out.push(rtab[q + 3] as usize);
+                        if rtab[q + 4] >= 0 {
+                            out.push(rtab[q + 4] as usize);
+                        }
+                    }
+                    out.push(rtab[first + n * (CASES_W as usize)] as usize);
+                }
+            }
+        }
         R_SWITCH => {
             let at = ins.b as usize;
             if at < rtab.len() {
@@ -8043,8 +8079,7 @@ pub fn compiled_fn(vm: &mut crate::vm::Vm, pi: usize) -> i64 {
             let cs = cca_sites(vm, pi, rb, n);
             CCA.with(|c| *c.borrow_mut() = cs);
             let p = &vm.protos[pi];
-            let ops = jit_ops(&vm.rcode[rb..rb + n]);
-            if let Some(c) = compile(&name, &ops, &vm.kvals, &vm.rtab, lay, pi as u32, rb as u32, p.rentry as usize, &caches, &pics, &atoms, p.fsize as u32, inl, &spec) {
+            if let Some(c) = compile(&name, &vm.rcode[rb..rb + n], &vm.kvals, &vm.rtab, lay, pi as u32, rb as u32, p.rentry as usize, &caches, &pics, &atoms, p.fsize as u32, inl, &spec) {
                 f = PENDING;
                 let full = with_state(vm, |st| {
                     let t = &mut st.batch;
@@ -8857,7 +8892,7 @@ fn cell_addr() -> usize {
 /// (a comparison that jumps): it reloads the stack's and constants'
 /// addresses (helper_raw)
 fn goes_on(kind: int) -> bool {
-    matches!(kind, R_CMP_JF | R_CMP_JT | R_LOOP | R_CASE_JT | R_CMP_JFK | R_CMP_JTK)
+    matches!(kind, R_CMP_JF | R_CMP_JT | R_LOOP | R_CASE_JT | R_CMP_JFK | R_CMP_JTK | R_CASES)
 }
 
 thread_local! {
@@ -9059,6 +9094,15 @@ fn h_slow(vm: i32, bp: i32, pi: i32, pc: i32, ri: i32) -> i32 {
             gc_ok = false;
             let r = vm.rcmp(OP_SEQ, pi, bp, w1, w2, fi, pc);
             set_cell_c(r);
+        }
+        R_CASES => {
+            // the pc the tests send the value to, in cell[3]
+            gc_ok = false;
+            let t = vm.r_cases(fi, bp, w1, w2 as usize);
+            unsafe {
+                let c = &mut *std::ptr::addr_of_mut!(CELL);
+                c[3] = t as i32;
+            }
         }
         R_CMP_JFK | R_CMP_JTK => {
             gc_ok = false;
