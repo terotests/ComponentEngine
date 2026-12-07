@@ -2154,6 +2154,7 @@ impl Vm {
             self.strs[i].flag = flag as i32;
             self.strs[i].rc = 0;
             self.strs[i].atom = -1;
+            self.strs[i].hash = -1;
             self.strs[i].suo = -1;
             h
         } else {
@@ -2271,6 +2272,17 @@ impl Vm {
 
     /// The text of string handle `h`.
     #[inline]
+    /// str_hash of string h's text, kept in its entry after the first time.
+    pub fn str_hash_h(&mut self, h: int) -> int {
+        let c = self.strs[h as usize].hash;
+        if c >= 0 {
+            return c as int;
+        }
+        let x = jsstr::str_hash(self.sref(h));
+        self.strs[h as usize].hash = x as i32;
+        x
+    }
+
     pub fn sref(&self, h: int) -> &str {
         if self.strs[h as usize].up < 0 {
             self.strs[h as usize].s.as_str()
@@ -11330,6 +11342,9 @@ pub struct SEnt {
     /// the atom the text interns to, -1 before it is asked (to_key: a
     /// string key looked up once per string, not per use)
     pub atom: i32,
+    /// str_hash of the text, -1 before it is asked (Map / Set string keys:
+    /// hashed once per string, not per lookup)
+    pub hash: i32,
     /// marked by collect() (mark_strs)
     pub mark: bool,
     /// in szct
@@ -11342,7 +11357,7 @@ pub struct SEnt {
 
 impl SEnt {
     pub fn new(s: Rc<String>, flag: i32) -> SEnt {
-        SEnt { s: s, up: -1, len: 0, off: 0, ulen: -1, flag: flag, rc: 0, atom: -1, mark: false, inz: false, suo: -1 }
+        SEnt { s: s, up: -1, len: 0, off: 0, ulen: -1, flag: flag, rc: 0, atom: -1, hash: -1, mark: false, inz: false, suo: -1 }
     }
 }
 
