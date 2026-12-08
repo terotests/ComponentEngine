@@ -91,8 +91,13 @@ fn units_of(s: &str) -> Vec<int> {
     let mut out: Vec<int> = Vec::with_capacity(s.as_bytes().len());
     for c in s.chars() {
         let cp = c as int;
-        if cp >= LONE {
-            out.push(cp - LONE + 0xd800);
+        // a stand-in only where the target has them (Rust): elsewhere
+        // U+10F800..U+10FFFF are characters like any other (`cp >= LONE`
+        // read U+10FFFF as a lone 0xdfff on C#, and a regex class up to it
+        // was "out of order")
+        let lu = lone_unit(cp);
+        if lu >= 0 {
+            out.push(lu);
         } else if cp >= 0x10000 {
             let v = cp - 0x10000;
             out.push(0xd800 + (v >> 10));
@@ -195,7 +200,17 @@ pub fn lone_unit(cp: int) -> int {
     }
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+/// C#: a lone surrogate is a char of its own, read as its unit.
+#[ranger::target(csharp)]
+pub fn lone_unit(cp: int) -> int {
+    if cp >= 0xd800 && cp <= 0xdfff {
+        cp
+    } else {
+        -1
+    }
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, dart, scala, php, swift6)]
 pub fn lone_unit(_cp: int) -> int {
     -1
 }
@@ -210,7 +225,23 @@ fn push_lone(s: &mut String, cp: int) {
     }
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+/// C#: strings are UTF-16, so the unit is kept as itself.
+#[ranger::target(csharp)]
+fn push_lone(s: &mut String, cp: int) {
+    if cp >= 0xd800 && cp <= 0xdfff {
+        s.push_str(&unit_str(cp));
+    } else {
+        s.push('\u{fffd}');
+    }
+}
+
+#[ranger::target(csharp)]
+fn unit_str(cp: int) -> String {
+    let r: String = ranger::native!(rust: { String::new() }, csharp: "((char)({cp})).ToString()");
+    r
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, dart, scala, php, swift6)]
 fn push_lone(s: &mut String, _cp: int) {
     s.push('\u{fffd}');
 }
@@ -646,7 +677,78 @@ fn byte_of_char(s: &str, marks: &Vec<int>, ci: usize) -> usize {
     }
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+/// C#: the same marks over UTF-16 indexes (the index where every 1024th
+/// char starts, or -1 alone: no surrogate pair, chars are UTF-16 units),
+/// then a Substring. char_range decoded the whole text up to b and built
+/// the result a char at a time, for every function a lazily compiled
+/// script compiles: a long bundle (ExcelJS) took minutes.
+#[ranger::target(csharp)]
+pub fn char_range_marked(s: &str, a: int, b: int, marks: &mut Vec<int>) -> String {
+    if marks.is_empty() {
+        let m = cp_marks(s);
+        for x in m.iter() {
+            marks.push(*x);
+        }
+    }
+    cp_slice(s, a, b, marks)
+}
+
+#[ranger::target(csharp)]
+fn cp_marks(s: &str) -> Vec<int> {
+    let r: Vec<int> = ranger::native!(
+        rust: { Vec::new() },
+        csharp: "RgCp.Marks({s})",
+        csharp_polyfill: r#"
+static class RgCp {
+  public static System.Collections.Generic.List<int> Marks(string s) {
+    var m = new System.Collections.Generic.List<int>();
+    int ci = 0;
+    bool pairs = false;
+    for (int i = 0; i < s.Length; i++) {
+      if (ci % 1024 == 0) { m.Add(i); }
+      if (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) { i++; pairs = true; }
+      ci++;
+    }
+    if (!pairs) { m.Clear(); m.Add(-1); }
+    return m;
+  }
+  static int IndexOf(string s, System.Collections.Generic.List<int> m, int ci) {
+    int k = ci / 1024;
+    if (k >= m.Count) { return s.Length; }
+    int i = m[k];
+    int left = ci - k * 1024;
+    while (left > 0 && i < s.Length) {
+      if (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) { i++; }
+      i++;
+      left--;
+    }
+    return i < s.Length ? i : s.Length;
+  }
+  public static string Slice(string s, int a, int b, System.Collections.Generic.List<int> m) {
+    if (a >= b) { return ""; }
+    int x, y;
+    if (m.Count > 0 && m[0] < 0) {
+      x = a > s.Length ? s.Length : a;
+      y = b > s.Length ? s.Length : b;
+    } else {
+      x = IndexOf(s, m, a);
+      y = IndexOf(s, m, b);
+    }
+    return y > x ? s.Substring(x, y - x) : "";
+  }
+}
+"#,
+    );
+    r
+}
+
+#[ranger::target(csharp)]
+fn cp_slice(s: &str, a: int, b: int, marks: &Vec<int>) -> String {
+    let r: String = ranger::native!(rust: { String::new() }, csharp: "RgCp.Slice({s}, {a}, {b}, {marks})");
+    r
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, dart, scala, php, swift6)]
 pub fn char_range_marked(s: &str, a: int, b: int, marks: &mut Vec<int>) -> String {
     char_range(s, a, b)
 }

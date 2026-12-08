@@ -22,6 +22,7 @@ cargo run --release --bin cerxes -- app.tsx   # .ts TS, .tsx both, .js/.jsx JSX
 npm run cerxes:build                          # rgrc: bin/Cerxes.cjs
 npm run cerxes:test                           # tests/cases.txt on cargo and on rgrc's JS
 node cerxes/bench/cases.mjs --targets=js,cpp,go --build   # … and C++ and Go
+node cerxes/bench/cases.mjs --targets=cs --build          # … and .NET (rgrc -l=csharp, dotnet build)
 npm run cerxes:conformance                    # CEr's conformance probes, read as TSX
 ```
 

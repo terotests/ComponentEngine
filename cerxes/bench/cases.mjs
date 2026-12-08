@@ -6,6 +6,7 @@
 //
 //   node cerxes/bench/cases.mjs                     # JavaScript (bin/Cerxes.cjs)
 //   node cerxes/bench/cases.mjs --targets=js,cpp,go # also C++ and Go
+//   node cerxes/bench/cases.mjs --targets=cs        # .NET (bench/dotnet.mjs)
 //   node cerxes/bench/cases.mjs --targets=cer-js    # CEr's cases on CEr's JS build
 //   CER_REGS=1 node cerxes/bench/cases.mjs --targets=cer-js   # … on its register VM
 //   node cerxes/bench/cases.mjs --build             # rebuild first
@@ -20,6 +21,7 @@ import { spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import { createRequire } from "module";
 import { compile } from "../../scripts/compiler.mjs";
+import { buildDotnet } from "./dotnet.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CRATE = path.resolve(HERE, "..");
@@ -77,9 +79,9 @@ for (const t of targets) {
         return "host exception: " + ex;
       }
     };
-  } else if (t === "cpp" || t === "go") {
-    const bin = path.join(BIN, "cerxes_main_" + t);
-    if (rebuild || !fs.existsSync(bin)) {
+  } else if (t === "cpp" || t === "go" || t === "cs") {
+    const bin = t === "cs" ? buildDotnet(BIN, rebuild) : path.join(BIN, "cerxes_main_" + t);
+    if (t !== "cs" && (rebuild || !fs.existsSync(bin))) {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cerxes-" + t + "-"));
       const src = "cerxes_main." + t;
       compile(["-l=" + t, "cerxes/bench/CerxesMain.rgr", "-d=" + dir, "-o=" + src]);

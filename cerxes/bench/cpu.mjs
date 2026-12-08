@@ -3,7 +3,7 @@
 // The CPU workloads of bench/cpu/*.js (MFilesAPI's UIX stress-cpu sample at
 // its largest sizes, and string building, templates and property access) on
 // Node, QuickJS, CErXes built by cargo and CErXes built by rgrc for Go (the
-// target the M-Files UIX host runs). Each script times itself and prints
+// target the M-Files UIX host runs), and for .NET (cs, `dotnet`). Each script times itself and prints
 // "<name>\t<ms>"; a run past --timeout seconds is reported as such.
 //
 //   node cerxes/bench/cpu.mjs                          # node,rust,go
@@ -17,6 +17,7 @@ import path from "path";
 import { spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import { compile } from "../../scripts/compiler.mjs";
+import { buildDotnet } from "./dotnet.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CRATE = path.resolve(HERE, "..");
@@ -51,6 +52,9 @@ for (const e of engines) {
       run("go", ["build", "-o", bin, "cerxes_main.go"], dir);
     }
     cmds.go = (f) => [bin, [path.dirname(f), path.basename(f)]];
+  } else if (e === "cs") {
+    const bin = buildDotnet(BIN, rebuild);
+    cmds.cs = (f) => [bin, [path.dirname(f), path.basename(f)]];
   } else throw new Error("unknown engine " + e);
 }
 

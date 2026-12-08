@@ -2472,6 +2472,17 @@ impl Regex {
         }
     }
 
+    /// Whether `pos` is between the two units of a surrogate pair.
+    #[inline]
+    fn mid_pair(&self, input: &Vec<int>, lo: int, pos: int) -> bool {
+        if pos <= lo || pos >= input.len() as int {
+            return false;
+        }
+        let d = input[pos as usize];
+        let c = input[(pos - 1) as usize];
+        d >= 0xdc00 && d <= 0xdfff && c >= 0xd800 && c <= 0xdbff
+    }
+
     /// The code point at `pos` (a surrogate pair is one under /u) and its
     /// width in units.
     fn unit_at(&self, input: &Vec<int>, pos: int, n: int) -> (int, int) {
@@ -2906,6 +2917,11 @@ impl Regex {
             // `^` matches only at 0
             return Vec::new();
         }
+        // under /u a start between a pair's two units is the pair's start,
+        // as V8 reads lastIndex there
+        if self.unicode && self.mid_pair(input, lo, s) {
+            s -= 1;
+        }
         while s <= n {
             if self.anchor == 2 && s > lo && !is_line_term(input[(s - 1) as usize]) {
                 // a multiline `^`: the next start after a line terminator
@@ -2967,6 +2983,15 @@ impl Regex {
                 if s >= n {
                     return Vec::new();
                 }
+            }
+            if self.unicode && self.mid_pair(input, lo, s) {
+                // under /u no match starts inside a surrogate pair (the
+                // scans above step by units)
+                if self.sticky || self.anchor == 1 {
+                    break;
+                }
+                s += 1;
+                continue;
             }
             caps.clear();
             let mut i: usize = 0;
