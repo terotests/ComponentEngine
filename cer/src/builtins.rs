@@ -2859,7 +2859,8 @@ impl Vm {
         out.push('"');
         let mut plain = true;
         for c in s.chars() {
-            if c == '"' || c == '\\' || (c as int) < 32 || (c as int) >= jsstr::LONE {
+            // a stand-in (Rust) or a lone surrogate (C#): lone_unit
+            if c == '"' || c == '\\' || (c as int) < 32 || jsstr::lone_unit(c as int) >= 0 {
                 plain = false;
                 break;
             }

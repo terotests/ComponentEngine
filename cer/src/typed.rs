@@ -690,6 +690,7 @@ pub fn fround(x: double) -> double {
         es6: "Math.fround({x})",
         go: "float64(float32({x}))",
         cpp: "(double)(float)({x})",
+        csharp: "(double)(float)({x})",
     );
     r
 }

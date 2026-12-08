@@ -1497,3 +1497,22 @@ const u = "é" + "ü"; m.set(u, 3); out.push(m.get("éü"), m.get("éü"));
 out.join(",")
 ----
 600,300,300,1801,,150,true,false,600,450,450,1801,,300,true,false,600,600,600,1801,,450,true,false,600,750,750,1801,,600,true,false,1,2,2,3,3
+
+==== js /u regexes never start inside a surrogate pair
+var out=[]; var s="a😀b𝒳c";
+out.push(s.replace(/[^\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/gu, "?"));
+out.push("😀".replace(/[\uDE00]/gu, "L") === "😀");
+out.push("😀".search(/\uDE00/u), "😀".search(/\uDE00/));
+var re=/./gu; re.lastIndex=2; var m=re.exec("a😀b"); out.push(m.index+":"+m[0].length+":"+re.lastIndex);
+out.push("x😀y".replace(/(.)/gu, "[$1]"));
+out.join(' | ')
+----
+a😀b𝒳c | true | -1 | 1 | 1:2:3 | [x][😀][y]
+
+==== js a class up to U+10FFFF built from a string (saxes, ExcelJS)
+var CHAR = "\t\n\r -\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}";
+var re = new RegExp("^[" + CHAR + "]$", "u");
+var s = String.fromCodePoint(0x10FFFF);
+[re.test("a"), re.test("\u{1F600}"), re.test("\uFFFE"), re.test(s), s.length, s.charCodeAt(1), s.codePointAt(0)].join(",")
+----
+true,true,false,true,2,57343,1114111
