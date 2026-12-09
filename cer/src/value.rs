@@ -547,9 +547,11 @@ pub struct Cold {
     pub stab: Vec<int>,
     pub sused: int,
     pub marks: Vec<int>,
-    /// an ArrayBuffer's contents: its bytes, or the elements of the one
-    /// typed array kind that has used it (typed.rs)
+    /// an ArrayBuffer's contents as the elements of the one typed array
+    /// kind that has used it, a number each (typed.rs elem_kind)
     pub nums: Vec<double>,
+    /// an ArrayBuffer's contents as its bytes, one byte each (typed.rs)
+    pub bytes: Vec<u8>,
     /// a map's values, an array's hole markers, a generator's state, a
     /// function's fields (an arrow's new.target, a class's initializer)
     pub elems2: Vec<Val>,
@@ -581,6 +583,7 @@ impl Cold {
             sused: 0,
             marks: Vec::new(),
             nums: Vec::new(),
+            bytes: Vec::new(),
             elems2: Vec::new(),
             prim: Val::Undef(),
             home: -1,

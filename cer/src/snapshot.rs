@@ -307,9 +307,17 @@ pub fn snapshot(vm: &Vm) -> String {
         put_vals(&mut b, &mut st, vm, &vm.evecs[o.elems as usize].v);
         let cold = &vm.colds[o.cold as usize];
         put_vals(&mut b, &mut st, vm, &cold.elems2);
-        put_num(&mut b, cold.nums.len() as int);
-        for x in cold.nums.iter() {
-            put_number(&mut b, *x);
+        if o.class == C_ARRAYBUFFER && (cold.home < 0 || cold.home == crate::typed::TK_BYTES) {
+            // a buffer's bytes, each a number as an element would be
+            put_num(&mut b, cold.bytes.len() as int);
+            for x in cold.bytes.iter() {
+                put_number(&mut b, *x as double);
+            }
+        } else {
+            put_num(&mut b, cold.nums.len() as int);
+            for x in cold.nums.iter() {
+                put_number(&mut b, *x);
+            }
         }
         put_num(&mut b, o.func as int);
         put_num(&mut b, o.env as int);
@@ -673,6 +681,9 @@ fn restore_as(vm: &mut Vm, text: &str, check: bool, keep_tables: bool) -> bool {
         if !cold.prim.is_undef() || cold.home != -1 {
             has_cold = true;
         }
+        if class == C_ARRAYBUFFER as int {
+            buffer_contents(&mut cold);
+        }
         o.pos = r.num() as i32;
         if class == C_ITER as int && (o.pos & 3) == 3 {
             // the keys a shape-walking for-in had left: made a key list
@@ -931,9 +942,62 @@ fn restore_as(vm: &mut Vm, text: &str, check: bool, keep_tables: bool) -> bool {
         }
         o += 1;
     }
+    // a buffer that held a kind's elements which this target keeps as
+    // bytes (a snapshot of another target or an older engine): bytes
+    let mut ob: usize = 0;
+    while ob < vm.objs.len() {
+        if !vm.objs[ob].free && vm.objs[ob].class == C_ARRAYBUFFER && vm.objs[ob].cold > 0 {
+            let home = vm.colds[vm.objs[ob].cold as usize].home;
+            if home >= 0 && home != crate::typed::TK_BYTES && !crate::typed::elem_kind(home) {
+                vm.buf_to_bytes(ob as int);
+            }
+        }
+        ob += 1;
+    }
     // the counts are not in the text: made again from the heap
     vm.recount();
     true
+}
+
+/// An ArrayBuffer's contents as read (in `nums`) moved where `home` says
+/// they live: bytes (-1, TK_BYTES; a one-byte kind's elements or bytes four
+/// to a number from an older engine made bytes too).
+fn buffer_contents(cold: &mut Cold) {
+    let home = cold.home;
+    if home == crate::typed::TK_OLD_WORDS {
+        let mut bs: Vec<u8> = vec![0u8; cold.nums.len() * 4];
+        let mut i: usize = 0;
+        while i < cold.nums.len() {
+            let mut w = cold.nums[i];
+            let mut k: usize = 0;
+            while k < 4 {
+                let q = (w / 256.0).floor();
+                bs[i * 4 + k] = (w - q * 256.0) as u8;
+                w = q;
+                k += 1;
+            }
+            i += 1;
+        }
+        cold.bytes = bs;
+        cold.nums = Vec::new();
+        cold.home = crate::typed::TK_BYTES;
+        return;
+    }
+    if home < 0 || home == crate::typed::TK_BYTES || home <= crate::typed::TK_UINT8C {
+        let mut bs: Vec<u8> = vec![0u8; cold.nums.len()];
+        let mut i: usize = 0;
+        while i < cold.nums.len() {
+            // an Int8's -1 is byte 255
+            let x = cold.nums[i];
+            bs[i] = (if x < 0.0 { x + 256.0 } else { x }) as u8;
+            i += 1;
+        }
+        cold.bytes = bs;
+        cold.nums = Vec::new();
+        if home >= 0 {
+            cold.home = crate::typed::TK_BYTES;
+        }
+    }
 }
 
 /// The keys a shape-walking for-in (Vm::for_in_next) has left from index

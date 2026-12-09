@@ -1516,3 +1516,62 @@ var s = String.fromCodePoint(0x10FFFF);
 [re.test("a"), re.test("\u{1F600}"), re.test("\uFFFE"), re.test(s), s.length, s.charCodeAt(1), s.codePointAt(0)].join(",")
 ----
 true,true,false,true,2,57343,1114111
+
+==== js typed arrays of every kind over bytes: values, shared views, DataView, NaN bits, copies
+function fill(t, vals) { for (var i = 0; i < t.length; i++) t[i] = vals[i % vals.length]; return t; }
+function sum(t) { var s = []; for (var i = 0; i < t.length; i++) s.push(Object.is(t[i], -0) ? "-0" : String(t[i])); return s.join(" "); }
+var vals = [0, -0, 1, -1, 127, 128, 255, 256, -129, 65535, 65536, -32769, 2147483647, 2147483648, -2147483649, 4294967296, 1.5, -1.5, 2.5, 3e9, -3e9, NaN, Infinity, -Infinity, 0.1];
+var out = [];
+var kinds = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array];
+for (var k = 0; k < kinds.length; k++) out.push(kinds[k].name + ":" + sum(fill(new kinds[k](vals.length), vals)));
+// views of several kinds over one buffer, at offsets
+var b = new ArrayBuffer(64), f64 = new Float64Array(b), i32 = new Int32Array(b, 8, 4), u8 = new Uint8Array(b), f32 = new Float32Array(b, 16), u16 = new Uint16Array(b, 2, 5);
+for (var r = 0; r < 3; r++) {
+  for (var i = 0; i < f64.length; i++) f64[i] = i * 1.25 - r;
+  for (var i = 0; i < i32.length; i++) i32[i] = i32[i] ^ (i * 0x01010101 + r);
+  for (var i = 0; i < u16.length; i++) u16[i] = u16[i] + 77 * r;
+  for (var i = 0; i < f32.length; i++) f32[i] = f32[i] * 0.5;
+}
+out.push(sum(u8), sum(f64), sum(i32), sum(f32), sum(u16));
+var dv = new DataView(b, 4); dv.setFloat64(1, -2.75); dv.setInt16(30, -2); dv.setUint32(40 % 56, 0xdeadbeef, true);
+out.push(dv.getFloat64(1), dv.getInt16(30), dv.getUint32(40, true), dv.getUint32(40), sum(new Int8Array(b, 40, 8)));
+// a NaN with a payload through Int32 bits read as Float64 and Float32
+var nb = new ArrayBuffer(8), ni = new Uint32Array(nb), nf = new Float64Array(nb), ng = new Float32Array(nb);
+ni[0] = 1; ni[1] = 0x7ff00000; out.push(nf[0], String(nf[0] + 1)); ni[0] = 0x7f800001; out.push(ng[0]);
+// subarray, set, copyWithin, slice, fill, sort over bytes
+var big = fill(new Int16Array(40), [5, -3, 300, -32768, 7]);
+var sub = big.subarray(3, 30); sub.set([9, 8, 7], 2); big.copyWithin(30, 0, 10);
+out.push(sum(big), sum(sub.slice(1, 9)), sum(new Uint8Array(big.buffer, 10, 12)), sum(fill(new Float32Array(6), [3, -1, NaN, 0.5]).sort()));
+var c8 = new Uint8Array(20); c8.set(new Uint8Array([1, 2, 3, 250]), 3); c8.set(c8.subarray(2, 9), 5); out.push(sum(c8));
+var cf = new Float64Array(4); cf.set([1.5, -0, 3]); var cg = new Float64Array(cf.buffer.slice(0)); out.push(sum(cg), sum(new Uint8Array(cf.buffer, 0, 8)));
+out.join("\n")
+----
+Int8Array:0 0 1 -1 127 -128 -1 0 127 -1 0 -1 -1 0 -1 0 1 -1 2 0 0 0 0 0 0
+Uint8Array:0 0 1 255 127 128 255 0 127 255 0 255 255 0 255 0 1 255 2 0 0 0 0 0 0
+Uint8ClampedArray:0 0 1 0 127 128 255 255 0 255 255 0 255 255 0 255 2 0 2 255 0 0 255 0 0
+Int16Array:0 0 1 -1 127 128 255 256 -129 -1 0 32767 -1 0 -1 0 1 -1 2 24064 -24064 0 0 0 0
+Uint16Array:0 0 1 65535 127 128 255 256 65407 65535 0 32767 65535 0 65535 0 1 65535 2 24064 41472 0 0 0 0
+Int32Array:0 0 1 -1 127 128 255 256 -129 65535 65536 -32769 2147483647 -2147483648 2147483647 0 1 -1 2 -1294967296 1294967296 0 0 0 0
+Uint32Array:0 0 1 4294967295 127 128 255 256 4294967167 65535 65536 4294934527 2147483647 2147483648 2147483647 0 1 4294967295 2 3000000000 1294967296 0 0 0 0
+Float32Array:0 -0 1 -1 127 128 255 256 -129 65535 65536 -32769 2147483648 2147483648 -2147483648 4294967296 1.5 -1.5 2.5 3000000000 -3000000000 NaN Infinity -Infinity 0.10000000149011612
+Float64Array:0 -0 1 -1 127 128 255 256 -129 65535 65536 -32769 2147483647 2147483648 -2147483649 4294967296 1.5 -1.5 2.5 3000000000 -3000000000 NaN Infinity -Infinity 0.1
+0 0 154 0 154 0 154 192 156 0 154 0 3 1 233 190 4 2 130 1 5 3 99 60 0 0 0 0 0 0 124 63 0 0 0 0 0 0 136 63 0 0 0 0 0 0 145 63 0 0 0 0 0 0 150 63 0 0 0 0 0 0 155 63
+-1664.1503929197788 -0.000011922813445197897 8.245051834774696e-18 0.0068359375 0.01171875 0.0166015625 0.021484375 0.0263671875
+10092700 -1092026109 25297412 1013121797
+4.77573502821858e-38 0.013855700381100178 0 0.984375 0 1.0625 0 1.1328125 0 1.171875 0 1.2109375
+154 154 49306 156 154
+-2.75
+-2
+3735928559
+4022250974
+0 0 0 0 -17 -66 -83 -34
+NaN
+NaN
+NaN
+5 -3 300 -32768 7 9 8 7 -32768 7 5 -3 300 -32768 7 5 -3 300 -32768 7 5 -3 300 -32768 7 5 -3 300 -32768 7 5 -3 300 -32768 7 9 8 7 -32768 7
+7 9 8 7 -32768 7 5 -3
+9 0 8 0 7 0 0 128 7 0 5 0
+-1 -1 0.5 3 3 NaN
+0 0 0 1 2 0 1 2 3 250 0 0 0 0 0 0 0 0 0 0
+1.5 -0 3 0
+0 0 0 0 0 0 248 63
