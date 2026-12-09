@@ -166,9 +166,12 @@ pub struct Layout {
     /// Cold.prim (an arrow's this)
     pub cold_prim: u32,
     pub vm_global: u32,
-    /// Cold.nums' buffer and length words (a typed array's buffer)
+    /// Cold.nums' and Cold.bytes' buffer and length words (a typed
+    /// array's buffer)
     pub cold_nums_p: u32,
     pub cold_nums_l: u32,
+    pub cold_bytes_p: u32,
+    pub cold_bytes_l: u32,
 }
 
 fn bytes_of(v: Val) -> [u8; 16] {
@@ -282,6 +285,8 @@ pub fn probe() -> Layout {
         vm_global: 0,
         cold_nums_p: 0,
         cold_nums_l: 0,
+        cold_bytes_p: 0,
+        cold_bytes_l: 0,
     };
     if l.size != VS || std::mem::align_of::<Val>() != 8 {
         return l;
@@ -437,6 +442,9 @@ pub fn probe() -> Layout {
         // words found above)
         l.cold_nums_p = std::mem::offset_of!(crate::value::Cold, nums) as u32 + vp;
         l.cold_nums_l = std::mem::offset_of!(crate::value::Cold, nums) as u32 + vl;
+        // and so is Vec<u8> (one RawVec layout for every element type)
+        l.cold_bytes_p = std::mem::offset_of!(crate::value::Cold, bytes) as u32 + vp;
+        l.cold_bytes_l = std::mem::offset_of!(crate::value::Cold, bytes) as u32 + vl;
     }
     l
 }
@@ -530,6 +538,10 @@ const I64_LOAD: u8 = 0x29;
 const F64_LOAD: u8 = 0x2b;
 const I32_LOAD8_U: u8 = 0x2d;
 const I32_LOAD16_U: u8 = 0x2f;
+const F32_LOAD: u8 = 0x2a;
+const I32_LOAD8_S: u8 = 0x2c;
+const I32_LOAD16_S: u8 = 0x2e;
+const I32_STORE16: u8 = 0x3b;
 const I32_GT_U: u8 = 0x4b;
 const I64_EXTEND_I32_U: u8 = 0xad;
 const I64_OR: u8 = 0x84;
@@ -2014,32 +2026,24 @@ impl<'a> Cg<'a> {
             self.extra += 1;
             self.index_key(key, pc);
             self.typed_view(pc);
-            if !WORDS.with(|w| w.get()) {
-                self.typed_home_check(pc);
-            } else {
             self.typed_home_is_kind();
             self.op(IF);
             self.op(T_VOID);
             self.extra += 1;
+            // the buffer holds this kind's elements (Float64)
             self.typed_slot(pc);
             self.get(L_T4);
             self.mem(F64_LOAD, 3, 0);
             self.set(L_A);
             self.op(ELSE);
-            // views of several kinds over one buffer (Vm::ta_bytes_get):
-            // the runtime module's wget
-            self.words_call(F_WGET, pc);
+            // a buffer of bytes (Vm::ta_fast_get): the runtime module's
+            // bget
+            self.bytes_call(F_BGET, pc);
             self.i32c(wval_addr() as i64);
             self.mem(F64_LOAD, 3, 0);
             self.set(L_A);
             self.extra -= 1;
             self.op(END);
-            }
-            if !WORDS.with(|w| w.get()) {
-                self.get(L_T4);
-                self.mem(F64_LOAD, 3, 0);
-                self.set(L_A);
-            }
             self.store_num(dst, L_A);
             self.op(BR);
             self.w.u((self.extra - tdone) as u64);
@@ -2137,18 +2141,6 @@ impl<'a> Cg<'a> {
         self.get(L_A);
         self.op(F64_NE);
         self.fail_if(pc);
-    }
-    /// After typed_view: fails unless the buffer holds the view's kind,
-    /// then typed_slot.
-    fn typed_home_check(&mut self, pc: i64) {
-        let l = self.lay;
-        self.get(L_T6);
-        self.mem(I32_LOAD, 2, l.cold_home);
-        self.get(L_T2);
-        self.mem(I32_LOAD, 2, l.off_pos);
-        self.op(I32_NE);
-        self.fail_if(pc);
-        self.typed_slot(pc);
     }
     /// For the typed array at L_T2 and the index in L_T3, Vm::ta_slot's
     /// checks: a fixed-length view of a buffer neither detached nor
@@ -2265,9 +2257,9 @@ impl<'a> Cg<'a> {
         self.op(I32_ADD);
         self.set(L_T4);
     }
-    /// f(L_T2, L_T3, L_T6, 0, vm, 0) of the runtime module (wget, wput):
+    /// f(L_T2, L_T3, L_T6, 0, vm, 0) of the runtime module (bget, bput):
     /// fails when it answers 0.
-    fn words_call(&mut self, f: u32, pc: i64) {
+    fn bytes_call(&mut self, f: u32, pc: i64) {
         self.get(L_T2);
         self.get(L_T3);
         self.get(L_T6);
@@ -2279,12 +2271,12 @@ impl<'a> Cg<'a> {
         self.op(I32_EQZ);
         self.fail_if(pc);
     }
-    /// The runtime module's wget(view, index, cold, .., vm, ..) and
-    /// wput(...): words_get into wval / words_put from wval, 1; 0 when
+    /// The runtime module's bget(view, index, cold, .., vm, ..) and
+    /// bput(...): bytes_get into wval / bytes_put from wval, 1; 0 when
     /// they cannot (the helper then). One copy of that code for every
     /// typed array site, not one at each (a function's body has a limit,
     /// MAX_BODY).
-    fn words_body(&mut self, put: bool) -> Vec<u8> {
+    fn bytes_body(&mut self, put: bool) -> Vec<u8> {
         let saved_w = std::mem::replace(&mut self.w, WBuf::new());
         let (se, sx, ss) = (self.extra, self.exit_d, self.slow_at);
         // hstore_body's locals
@@ -2313,9 +2305,9 @@ impl<'a> Cg<'a> {
             self.i32c(wval_addr() as i64);
             self.mem(F64_LOAD, 3, 0);
             self.set(L_A);
-            self.words_put(0);
+            self.bytes_put(0);
         } else {
-            self.words_get(0);
+            self.bytes_get(0);
             self.i32c(wval_addr() as i64);
             self.get(L_A);
             self.mem(F64_STORE, 3, 0);
@@ -2333,16 +2325,22 @@ impl<'a> Cg<'a> {
         out
     }
     /// For a typed array (L_T2, index L_T3 inside it, buffer Cold L_T6)
-    /// over a buffer holding little-endian words (TK_WORDS: one u32 a
-    /// number in nums): its element's byte address in L_T4 and its word's
+    /// over a buffer holding bytes (TK_BYTES, or -1: zeros): its element's
     /// address in L_T3, the kind in L_T5; fails for a BigInt or Float16
-    /// view or an element past nums. Uses L_C.
-    fn words_at(&mut self, pc: i64) {
+    /// view or an element past the bytes. Uses L_T4, L_C.
+    fn bytes_at(&mut self, pc: i64) {
         let l = self.lay;
+        // home == TK_BYTES or home < 0
         self.get(L_T6);
         self.mem(I32_LOAD, 2, l.cold_home);
-        self.i32c(crate::typed::TK_WORDS as i64);
+        self.w.byte(LOCAL_TEE);
+        self.w.u(L_C as u64);
+        self.i32c(crate::typed::TK_BYTES as i64);
         self.op(I32_NE);
+        self.get(L_C);
+        self.i32c(0);
+        self.op(I32_GE_S);
+        self.op(I32_AND);
         self.fail_if(pc);
         self.get(L_T2);
         self.mem(I32_LOAD, 2, l.off_pos);
@@ -2360,7 +2358,7 @@ impl<'a> Cg<'a> {
         self.op(I32_ADD);
         self.op(I32_ADD);
         self.set(L_C);
-        // byteOffset + index << log2 (a view lies inside its buffer)
+        // byteOffset + index << log2; its end inside the bytes
         self.get(L_T2);
         self.mem(I32_LOAD, 2, l.off_func);
         self.get(L_T3);
@@ -2369,41 +2367,19 @@ impl<'a> Cg<'a> {
         self.op(I32_ADD);
         self.w.byte(LOCAL_TEE);
         self.w.u(L_T4 as u64);
-        // its word (and a Float64's second) inside nums
-        self.i32c(2);
-        self.op(I32_SHR_U);
-        self.get(L_T5);
-        self.i32c(crate::typed::TK_FLOAT64 as i64);
-        self.op(I32_EQ);
-        self.op(I32_ADD);
-        self.get(L_T6);
-        self.mem(I32_LOAD, 2, l.cold_nums_l);
-        self.op(I32_GE_U);
-        self.fail_if(pc);
-        self.get(L_T6);
-        self.mem(I32_LOAD, 2, l.cold_nums_p);
-        self.get(L_T4);
-        self.i32c(2);
-        self.op(I32_SHR_U);
-        self.i32c(3);
+        self.i32c(1);
+        self.get(L_C);
         self.op(I32_SHL);
         self.op(I32_ADD);
+        self.get(L_T6);
+        self.mem(I32_LOAD, 2, l.cold_bytes_l);
+        self.op(I32_GT_U);
+        self.fail_if(pc);
+        self.get(L_T6);
+        self.mem(I32_LOAD, 2, l.cold_bytes_p);
+        self.get(L_T4);
+        self.op(I32_ADD);
         self.set(L_T3);
-    }
-    /// The u32 word at L_T3 + off (a number in nums) on the wasm stack.
-    fn word_load(&mut self, off: u32) {
-        self.get(L_T3);
-        self.mem(F64_LOAD, 3, off);
-        self.op(I64_TRUNC_F64_S);
-        self.op(I32_WRAP_I64);
-    }
-    /// The i32 on the wasm stack stored as the word at L_T3 + off.
-    fn word_store(&mut self, off: u32) {
-        self.set(L_C);
-        self.get(L_T3);
-        self.get(L_C);
-        self.op(F64_CONVERT_I32_U);
-        self.mem(F64_STORE, 3, off);
     }
     /// `if kind (L_T5) == k` with an f64 result (else follows).
     fn if_kind(&mut self, k: i64, ty: u8) {
@@ -2414,83 +2390,44 @@ impl<'a> Cg<'a> {
         self.op(ty);
         self.extra += 1;
     }
-    /// typed array element over a TK_WORDS buffer (words_at) into L_A, as
-    /// typed::words_get reads it; a NaN as the one NaN.
-    fn words_get(&mut self, pc: i64) {
+    /// typed array element over a buffer of bytes (bytes_at) into L_A, as
+    /// typed::elem_get reads it; a NaN as the one NaN.
+    fn bytes_get(&mut self, pc: i64) {
         use crate::typed::*;
-        self.words_at(pc);
-        // the word in L_T6, the element's shift in its word in L_T4
-        self.word_load(0);
-        self.set(L_T6);
-        self.get(L_T4);
-        self.i32c(3);
-        self.op(I32_AND);
-        self.i32c(3);
-        self.op(I32_SHL);
-        self.set(L_T4);
-        let shifted = |cg: &mut Cg<'a>| {
-            cg.get(L_T6);
-            cg.get(L_T4);
-            cg.op(I32_SHR_U);
-        };
+        self.bytes_at(pc);
         let mut opened = 0;
-        self.if_kind(TK_INT32, T_F64);
-        self.get(L_T6);
-        self.op(F64_CONVERT_I32_S);
-        self.op(ELSE);
-        opened += 1;
+        // (kind, load, its conversion to f64)
+        let kinds: [(i64, u8, u8); 6] = [
+            (TK_UINT8, I32_LOAD8_U, F64_CONVERT_I32_S),
+            (TK_INT32, I32_LOAD, F64_CONVERT_I32_S),
+            (TK_UINT32, I32_LOAD, F64_CONVERT_I32_U),
+            (TK_UINT16, I32_LOAD16_U, F64_CONVERT_I32_S),
+            (TK_INT16, I32_LOAD16_S, F64_CONVERT_I32_S),
+            (TK_INT8, I32_LOAD8_S, F64_CONVERT_I32_S),
+        ];
+        for (k, ld, cv) in kinds.iter() {
+            self.if_kind(*k, T_F64);
+            self.get(L_T3);
+            self.mem(*ld, 0, 0);
+            self.op(*cv);
+            self.op(ELSE);
+            opened += 1;
+        }
         self.if_kind(TK_FLOAT64, T_F64);
-        self.get(L_T6);
-        self.op(I64_EXTEND_I32_U);
-        self.word_load(8);
-        self.op(I64_EXTEND_I32_U);
-        self.i64c(32);
-        self.op(I64_SHL);
-        self.op(I64_OR);
-        self.op(F64_REINTERPRET_I64);
+        self.get(L_T3);
+        self.mem(F64_LOAD, 0, 0);
         self.op(ELSE);
         opened += 1;
         self.if_kind(TK_FLOAT32, T_F64);
-        self.get(L_T6);
-        self.op(F32_REINTERPRET_I32);
+        self.get(L_T3);
+        self.mem(F32_LOAD, 0, 0);
         self.op(F64_PROMOTE_F32);
         self.op(ELSE);
         opened += 1;
-        self.if_kind(TK_UINT32, T_F64);
-        self.get(L_T6);
-        self.op(F64_CONVERT_I32_U);
-        self.op(ELSE);
-        opened += 1;
-        self.if_kind(TK_UINT16, T_F64);
-        shifted(self);
-        self.i32c(65535);
-        self.op(I32_AND);
-        self.op(F64_CONVERT_I32_U);
-        self.op(ELSE);
-        opened += 1;
-        self.if_kind(TK_INT16, T_F64);
-        shifted(self);
-        self.i32c(16);
-        self.op(I32_SHL);
-        self.i32c(16);
-        self.op(I32_SHR_S);
+        // Uint8Clamped
+        self.get(L_T3);
+        self.mem(I32_LOAD8_U, 0, 0);
         self.op(F64_CONVERT_I32_S);
-        self.op(ELSE);
-        opened += 1;
-        self.if_kind(TK_INT8, T_F64);
-        shifted(self);
-        self.i32c(24);
-        self.op(I32_SHL);
-        self.i32c(24);
-        self.op(I32_SHR_S);
-        self.op(F64_CONVERT_I32_S);
-        self.op(ELSE);
-        opened += 1;
-        // Uint8, Uint8Clamped
-        shifted(self);
-        self.i32c(255);
-        self.op(I32_AND);
-        self.op(F64_CONVERT_I32_U);
         for _ in 0..opened {
             self.extra -= 1;
             self.op(END);
@@ -2509,44 +2446,40 @@ impl<'a> Cg<'a> {
         self.extra -= 1;
         self.op(END);
     }
-    /// `ta[i] = L_A` (a number) over a TK_WORDS buffer (words_at), as
-    /// typed::words_put writes it; fails for Uint8Clamped and an integer
-    /// kind's value outside +-9.2e18 (NaN too), as words_put declines them.
-    fn words_put(&mut self, pc: i64) {
+    /// `ta[i] = L_A` (a number) over a buffer of bytes (bytes_at), as
+    /// typed::elem_put writes it; fails for Uint8Clamped and an integer
+    /// kind's value outside +-9.2e18 (NaN too), as elem_put declines them
+    /// (Uint8Clamped: but for an integer 0..255).
+    fn bytes_put(&mut self, pc: i64) {
         use crate::typed::*;
-        self.words_at(pc);
-        self.get(L_T5);
-        self.i32c(TK_UINT8C);
-        self.op(I32_EQ);
-        self.fail_if(pc);
+        self.bytes_at(pc);
+        // the buffer holds written bytes from now: home = TK_BYTES
+        let l = self.lay;
+        self.get(L_T6);
+        self.i32c(TK_BYTES);
+        self.mem(I32_STORE, 2, l.cold_home);
         self.op(BLOCK);
         self.op(T_VOID);
         self.extra += 1;
         let stored = self.extra;
-        // Float64: its bits (a NaN as 0x7ff8000000000000) in two words
+        // Float64: its bits (a NaN as the one NaN)
         self.if_kind(TK_FLOAT64, T_VOID);
+        self.get(L_T3);
         self.get(L_A);
-        self.op(I64_REINTERPRET_F64);
-        self.i64c(0x7ff8000000000000u64 as i64);
+        self.op(F64_CONST);
+        self.w.b.extend_from_slice(&f64::NAN.to_bits().to_le_bytes());
         self.get(L_A);
         self.get(L_A);
         self.op(F64_EQ);
         self.op(SELECT);
-        self.set(L_Q0);
-        self.get(L_Q0);
-        self.op(I32_WRAP_I64);
-        self.word_store(0);
-        self.get(L_Q0);
-        self.i64c(32);
-        self.op(I64_SHR_U);
-        self.op(I32_WRAP_I64);
-        self.word_store(8);
+        self.mem(F64_STORE, 0, 0);
         self.op(BR);
         self.w.u((self.extra - stored) as u64);
         self.extra -= 1;
         self.op(END);
         // Float32: its bits (a NaN as 0x7fc00000)
         self.if_kind(TK_FLOAT32, T_VOID);
+        self.get(L_T3);
         self.get(L_A);
         self.op(F32_DEMOTE_F64);
         self.op(I32_REINTERPRET_F32);
@@ -2555,7 +2488,33 @@ impl<'a> Cg<'a> {
         self.get(L_A);
         self.op(F64_EQ);
         self.op(SELECT);
-        self.word_store(0);
+        self.mem(I32_STORE, 0, 0);
+        self.op(BR);
+        self.w.u((self.extra - stored) as u64);
+        self.extra -= 1;
+        self.op(END);
+        // Uint8Clamped: an integer 0..255 as it is, else the helper
+        self.if_kind(TK_UINT8C, T_VOID);
+        self.get(L_A);
+        self.op(F64_CONST);
+        self.w.b.extend_from_slice(&0f64.to_le_bytes());
+        self.op(F64_GE);
+        self.get(L_A);
+        self.op(F64_CONST);
+        self.w.b.extend_from_slice(&255f64.to_le_bytes());
+        self.op(F64_LE);
+        self.op(I32_AND);
+        self.get(L_A);
+        self.op(F64_FLOOR);
+        self.get(L_A);
+        self.op(F64_EQ);
+        self.op(I32_AND);
+        self.op(I32_EQZ);
+        self.fail_if(pc);
+        self.get(L_T3);
+        self.get(L_A);
+        self.op(I32_TRUNC_F64_S);
+        self.mem(I32_STORE8, 0, 0);
         self.op(BR);
         self.w.u((self.extra - stored) as u64);
         self.extra -= 1;
@@ -2575,7 +2534,7 @@ impl<'a> Cg<'a> {
         self.get(L_A);
         self.op(I64_TRUNC_F64_S);
         self.op(I32_WRAP_I64);
-        self.set(L_T2);
+        self.set(L_C);
         // 32-bit kinds: the word
         self.get(L_T5);
         self.i32c(TK_INT32);
@@ -2583,40 +2542,31 @@ impl<'a> Cg<'a> {
         self.op(IF);
         self.op(T_VOID);
         self.extra += 1;
-        self.get(L_T2);
-        self.word_store(0);
+        self.get(L_T3);
+        self.get(L_C);
+        self.mem(I32_STORE, 0, 0);
         self.op(BR);
         self.w.u((self.extra - stored) as u64);
         self.extra -= 1;
         self.op(END);
-        // 8 / 16 bits: mask m (L_T5) at shift sh (L_T4) of the word
-        self.i32c(65535);
-        self.i32c(255);
+        // 16 bits
         self.get(L_T5);
         self.i32c(TK_INT16);
         self.op(I32_GE_S);
-        self.op(SELECT);
-        self.set(L_T5);
-        self.get(L_T4);
-        self.i32c(3);
-        self.op(I32_AND);
-        self.i32c(3);
-        self.op(I32_SHL);
-        self.set(L_T4);
-        self.word_load(0);
-        self.get(L_T5);
-        self.get(L_T4);
-        self.op(I32_SHL);
-        self.i32c(-1);
-        self.op(I32_XOR);
-        self.op(I32_AND);
-        self.get(L_T2);
-        self.get(L_T5);
-        self.op(I32_AND);
-        self.get(L_T4);
-        self.op(I32_SHL);
-        self.op(I32_OR);
-        self.word_store(0);
+        self.op(IF);
+        self.op(T_VOID);
+        self.extra += 1;
+        self.get(L_T3);
+        self.get(L_C);
+        self.mem(I32_STORE16, 0, 0);
+        self.op(BR);
+        self.w.u((self.extra - stored) as u64);
+        self.extra -= 1;
+        self.op(END);
+        // 8 bits
+        self.get(L_T3);
+        self.get(L_C);
+        self.mem(I32_STORE8, 0, 0);
         self.extra -= 1;
         self.op(END);
     }
@@ -2655,26 +2605,22 @@ impl<'a> Cg<'a> {
         self.op(END);
         self.index_key(key, pc);
         self.typed_view(pc);
-        if WORDS.with(|w| w.get()) {
-            self.typed_home_is_kind();
-            self.op(I32_EQZ);
-            self.op(IF);
-            self.op(T_VOID);
-            self.extra += 1;
-            // views of several kinds over one buffer (Vm::ta_bytes_put):
-            // the runtime module's wput, the number through wval
-            self.i32c(wval_addr() as i64);
-            self.num(val);
-            self.mem(F64_STORE, 3, 0);
-            self.words_call(F_WPUT, pc);
-            self.op(BR);
-            self.w.u((self.extra - all) as u64);
-            self.extra -= 1;
-            self.op(END);
-            self.typed_slot(pc);
-        } else {
-            self.typed_home_check(pc);
-        }
+        self.typed_home_is_kind();
+        self.op(I32_EQZ);
+        self.op(IF);
+        self.op(T_VOID);
+        self.extra += 1;
+        // a buffer of bytes (Vm::ta_put_num): the runtime module's bput,
+        // the number through wval
+        self.i32c(wval_addr() as i64);
+        self.num(val);
+        self.mem(F64_STORE, 3, 0);
+        self.bytes_call(F_BPUT, pc);
+        self.op(BR);
+        self.w.u((self.extra - all) as u64);
+        self.extra -= 1;
+        self.op(END);
+        self.typed_slot(pc);
         self.get(L_T2);
         self.mem(I32_LOAD, 2, l.off_pos);
         self.set(L_T6);
@@ -7344,8 +7290,8 @@ pub fn rt_module(lay: Layout) -> Vec<u8> {
     let lk = look_body(lay);
     let cd = codes_body();
     let eg = eget_body(lay);
-    let wg = cg.words_body(false);
-    let wp = cg.words_body(true);
+    let wg = cg.bytes_body(false);
+    let wp = cg.bytes_body(true);
     // gone: its pc back, no locals
     let mut gn = WBuf::new();
     gn.u(0);
@@ -7395,10 +7341,10 @@ const F_EGET: u32 = NHELPERS + 6;
 /// evicted function, so that a call still made to it goes back to the
 /// interpreter at once
 const F_GONE: u32 = NHELPERS + 7;
-/// wget / wput(view, index, cold, .., vm, ..): a typed array's element
-/// over a buffer of words (Cg::words_body)
-const F_WGET: u32 = NHELPERS + 8;
-const F_WPUT: u32 = NHELPERS + 9;
+/// bget / bput(view, index, cold, .., vm, ..): a typed array's element
+/// over a buffer of bytes (Cg::bytes_body)
+const F_BGET: u32 = NHELPERS + 8;
+const F_BPUT: u32 = NHELPERS + 9;
 const F_SELF: u32 = NHELPERS + 10;
 /// rt_module's functions: (name, type)
 const RT_FNS: [(&str, u32); 10] = [("look", 2), ("codes", 2), ("hstore", 0), ("callx", 0), ("pget", 0), ("memeq", 2), ("eget", 2), ("gone", 0), ("wget", 0), ("wput", 0)];
@@ -7918,10 +7864,6 @@ pub fn available() -> bool {
 
 thread_local! {
     static LAYOUT: Layout = probe();
-    /// Vm.words_seen when the function being compiled was taken up: its
-    /// typed array sites get the TK_WORDS path (words_get / words_put),
-    /// which other code would carry for nothing
-    static WORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// String.prototype.charCodeAt's and codePointAt's Val bits (0 none)
     /// and, by pc, the calls of the function being compiled that got one
     /// from a method get of its name (1, 2: cca_sites)
@@ -8075,7 +8017,6 @@ pub fn compiled_fn(vm: &mut crate::vm::Vm, pi: usize) -> i64 {
                 (0..n).map(|i| on && !st.nonnum.get(rb + i).cloned().unwrap_or(false)).collect()
             });
             let p = &vm.protos[pi];
-            WORDS.with(|w| w.set(vm.words_seen));
             let cs = cca_sites(vm, pi, rb, n);
             CCA.with(|c| *c.borrow_mut() = cs);
             let p = &vm.protos[pi];
@@ -8607,21 +8548,13 @@ fn h_get_elem(vm: i32, bp: i32, _pi: i32, _pc: i32, ri: i32) -> i32 {
                 done = true;
             }
         } else if ob.class == C_TYPED {
-            // a typed array's element (Vm::ta_slot)
+            // a typed array's element (Vm::ta_fast_get)
             let i = n as int;
             if (i as double) == n {
-                let sl = vm.ta_slot(o, i);
-                if sl >= 0 {
-                    let bc = vm.objs[ob.env as usize].cold as usize;
-                    r = Val::Num(vm.colds[bc].nums[sl as usize]);
+                let (ok, x) = vm.ta_fast_get(o, i);
+                if ok {
+                    r = Val::Num(x);
                     done = true;
-                } else {
-                    // over a buffer that holds bytes (views of several kinds)
-                    let (ok, x) = vm.ta_bytes_get(o, i);
-                    if ok {
-                        r = Val::Num(x);
-                        done = true;
-                    }
                 }
             }
         }
@@ -8703,7 +8636,7 @@ fn set_elem_fast(vm: &mut crate::vm::Vm, bp: int, ins: Op, val: Val) -> bool {
     let n = if let Some(x) = (vm.rget(bp, ins.b as int)).as_num() { x } else { return false };
     if o >= 0 && vm.objs[o as usize].class == C_TYPED {
         let i = n as int;
-        return if let Some(x) = val.as_num() { (i as double) == n && (vm.ta_put_num(o, i, x) || vm.ta_bytes_put(o, i, x)) } else { false };
+        return if let Some(x) = val.as_num() { (i as double) == n && vm.ta_put_num(o, i, x) } else { false };
     }
     if o < 0 || vm.objs[o as usize].class != C_ARRAY || vm.objs[o as usize].pos >= 2 {
         return false;

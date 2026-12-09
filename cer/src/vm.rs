@@ -612,9 +612,6 @@ pub struct Vm {
     /// Where rx_s's units start in rx_units (a later part of the text
     /// before, rx_cache): 0 but after a lexer's `str = str.slice(n)`.
     pub rx_uoff: int,
-    /// A buffer has held views of several kinds (TK_WORDS, buf_to_mixed):
-    /// the JIT then writes their elements' reads and writes in place.
-    pub words_seen: bool,
     /// By proto: a field initializer's fields when each is a constant
     /// that is not on the heap (`x = 0; y = null;`), found from its code
     /// (field_tpl): 0 not looked at, -1 not such, else 1 + where its
@@ -1036,7 +1033,6 @@ impl Vm {
             rx_s: Rc::new(String::new()),
             rx_units: Vec::new(),
             rx_uoff: 0,
-            words_seen: false,
             ftpl_at: Vec::new(),
             ftpl_n: Vec::new(),
             ftpl_code: Vec::new(),
@@ -11086,6 +11082,11 @@ pub fn reset_cold(colds: &mut Vec<Cold>, i: usize) {
         c.nums = Vec::new();
     } else {
         c.nums.clear();
+    }
+    if c.bytes.capacity() > 128 {
+        c.bytes = Vec::new();
+    } else {
+        c.bytes.clear();
     }
     if c.elems2.capacity() > 16 {
         c.elems2 = Vec::new();

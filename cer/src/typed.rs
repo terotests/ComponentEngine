@@ -3,21 +3,24 @@
 //! the element reads and writes the interpreter's indexing reaches. The
 //! constructors and methods are in the prelude, over the helpers here.
 //!
-//! An ArrayBuffer (C_ARRAYBUFFER) keeps its contents in `nums`; `pos` has
-//! bit 1 when detached and bit 2 when shared. `home` says what `nums`
-//! holds: the bytes (TK_UINT8), the bytes four to a slot (TK_WORDS), the
-//! bytes of a buffer nothing has read or written yet (-1, all zero), or the
-//! elements of one kind. The first typed array over the whole of a new
-//! buffer makes it hold its elements (`new Float64Array(n)`: one double per
-//! element, read and written as they are); anything else that looks at it
-//! -- a view of another kind, a DataView, a copy that is not whole
-//! elements -- turns it into words for good (bytes when its length is not
-//! a multiple of 4, or a BigInt view or a resize needs them: a heap of one
-//! buffer under views of every kind, as compiled C keeps it, takes a
-//! quarter of the memory as words, and an aligned 32-bit access is one
-//! slot). A typed array (C_TYPED) is a view: `env` the buffer, `pos` the
-//! element kind, `func` the byte offset, `prim` the length. Floats are
-//! encoded by arithmetic, so every Ranger target writes the same bytes.
+//! An ArrayBuffer (C_ARRAYBUFFER) keeps its contents in its Cold; `pos`
+//! has bit 1 when detached and bit 2 when shared. `home` says where: the
+//! bytes, one byte each, in `bytes` (TK_BYTES, or -1 while nothing has
+//! written them: all zero), or the elements of one kind in `nums`, a
+//! number each. Only a kind whose element is as large as a number may be
+//! held as elements (elem_kind: Rust Float64, where it costs no memory;
+//! the other targets every kind but the one-byte ones, which they read
+//! from bytes as fast): the first typed array of such a kind over the
+//! whole of a new buffer makes it hold its elements (`new
+//! Float64Array(n)`: one double per element, read and written as they
+//! are), and anything else that looks at it -- a view of another kind, a
+//! DataView, a copy that is not whole elements -- turns it into bytes for
+//! good. So a Uint8Array of n elements takes n bytes, as compiled C keeps
+//! it. A typed array (C_TYPED) is a view: `env` the buffer, `pos` the
+//! element kind, `func` the byte offset, `prim` the length. Rust reads and
+//! writes an element of bytes as the machine does; the other targets
+//! encode floats by arithmetic, so every Ranger target writes the same
+//! bytes.
 
 use ranger::prelude::*;
 
@@ -36,13 +39,27 @@ pub const TK_FLOAT64: int = 8;
 pub const TK_BIGINT64: int = 9;
 pub const TK_BIGUINT64: int = 10;
 pub const TK_FLOAT16: int = 11;
-/// Not a kind: an ArrayBuffer's `home` when `nums` holds its bytes four to
-/// a slot, a little-endian 32-bit word each.
-pub const TK_WORDS: int = 12;
+/// Not a kind: an ArrayBuffer's `home` when `bytes` holds its contents
+/// (written; -1 is bytes all zero). 12 was bytes four to a number in
+/// `nums` (a snapshot may hold that: snapshot.rs reads it).
+pub const TK_BYTES: int = 13;
+pub const TK_OLD_WORDS: int = 12;
 
-/// An ArrayBuffer made on its own (new ArrayBuffer(n), not a typed
-/// array's) of at least this many bytes holds words from the start.
-pub const BUF_WORDS_MIN: int = 1048576;
+/// Whether a buffer may hold `kind`'s elements in `nums`, a number each,
+/// instead of bytes. Rust: Float64 only (8 bytes either way; the rest
+/// would take 2 to 8 times their bytes, and Rust reads them from bytes as
+/// fast).
+#[ranger::target(rust)]
+pub fn elem_kind(kind: int) -> bool {
+    kind == TK_FLOAT64
+}
+
+/// The other targets: every number kind but the one-byte ones (a byte is
+/// its element there; the wider kinds would be decoded by arithmetic).
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn elem_kind(kind: int) -> bool {
+    !is_big(kind) && kind > TK_UINT8C
+}
 
 /// A BigInt64 / BigUint64 kind.
 pub fn is_big(kind: int) -> bool {
@@ -236,69 +253,39 @@ fn f64_words(x: double) -> (double, double) {
     (lo, (sign as double) * 2147483648.0 + (exp as double) * 1048576.0 + top)
 }
 
-/// The `size` bytes at `at` of colds[c].nums (bytes, one a slot) as
-/// unsigned numbers: the four least significant, then the four above
-/// them. Rust: as integers.
+/// The `size` bytes at `at` of colds[c].bytes as unsigned numbers: the
+/// four least significant, then the four above them. Rust: as integers.
 #[ranger::target(rust)]
-fn get_bytes(colds: &Vec<Cold>, c: usize, at: int, size: int, little: bool, words: bool) -> (double, double) {
-    let nums = &colds[c].nums;
+fn get_bytes(colds: &Vec<Cold>, c: usize, at: int, size: int, little: bool) -> (double, double) {
+    let b = &colds[c].bytes;
     let a = at as usize;
-    if words {
-        // four bytes a slot: an aligned word (or two) as it is, a byte or
-        // two inside one word by a shift
-        if little && (a & 3) == 0 {
-            if size == 4 {
-                return (nums[a >> 2], 0.0);
-            }
-            if size == 8 {
-                return (nums[a >> 2], nums[(a >> 2) + 1]);
-            }
+    let n = size as usize;
+    let mut v: u64 = 0;
+    if little {
+        let mut k = n;
+        while k > 0 {
+            k -= 1;
+            v = (v << 8) | (b[a + k] as u64);
         }
-        if little && size <= 2 && (a & 3) + (size as usize) <= 4 {
-            let m: u32 = if size == 1 { 255 } else { 65535 };
-            return ((((nums[a >> 2] as u32) >> ((a & 3) * 8)) & m) as f64, 0.0);
-        }
-        let mut v: u64 = 0;
-        let mut k: int = 0;
-        while k < size {
-            let idx = (if little { at + k } else { at + size - 1 - k }) as usize;
-            v |= ((((nums[idx >> 2] as u32) >> ((idx & 3) * 8)) & 255) as u64) << (8 * k);
+    } else {
+        let mut k: usize = 0;
+        while k < n {
+            v = (v << 8) | (b[a + k] as u64);
             k += 1;
         }
-        return ((v & 0xffffffff) as f64, (v >> 32) as f64);
-    }
-    if little {
-        // the common case, unrolled: whole elements, least significant first
-        if size == 4 {
-            let w = (nums[a] as u32) | ((nums[a + 1] as u32) << 8) | ((nums[a + 2] as u32) << 16) | ((nums[a + 3] as u32) << 24);
-            return (w as f64, 0.0);
-        }
-        if size == 2 {
-            return (((nums[a] as u32) | ((nums[a + 1] as u32) << 8)) as f64, 0.0);
-        }
-        if size == 1 {
-            return (nums[a], 0.0);
-        }
-    }
-    let mut v: u64 = 0;
-    let mut k: int = 0;
-    while k < size {
-        let idx = if little { at + k } else { at + size - 1 - k };
-        v |= (nums[idx as usize] as u64) << (8 * k);
-        k += 1;
     }
     ((v & 0xffffffff) as f64, (v >> 32) as f64)
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
-fn get_bytes(colds: &Vec<Cold>, c: usize, at: int, size: int, little: bool, words: bool) -> (double, double) {
+fn get_bytes(colds: &Vec<Cold>, c: usize, at: int, size: int, little: bool) -> (double, double) {
     let mut lo: double = 0.0;
     let mut hi: double = 0.0;
     let mut mul: double = 1.0;
     let mut k: int = 0;
     while k < size {
         let idx = if little { at + k } else { at + size - 1 - k };
-        let byte = if words { word_byte(colds[c].nums[(idx / 4) as usize], idx % 4) } else { colds[c].nums[idx as usize] };
+        let byte = colds[c].bytes[idx as usize] as double;
         if k < 4 {
             lo = lo + byte * mul;
         } else {
@@ -311,65 +298,24 @@ fn get_bytes(colds: &Vec<Cold>, c: usize, at: int, size: int, little: bool, word
 }
 
 /// Writes `lo` (the four least significant bytes, unsigned) and `hi` (the
-/// four above them) as `size` bytes at `at` of colds[c].nums. Rust: as
+/// four above them) as `size` bytes at `at` of colds[c].bytes. Rust: as
 /// integers.
 #[ranger::target(rust)]
-fn put_bytes(colds: &mut Vec<Cold>, c: usize, at: int, size: int, lo: double, hi: double, little: bool, words: bool) {
+fn put_bytes(colds: &mut Vec<Cold>, c: usize, at: int, size: int, lo: double, hi: double, little: bool) {
     let v: u64 = (lo as u64) | ((hi as u64) << 32);
-    let nums = &mut colds[c].nums;
+    let b = &mut colds[c].bytes;
     let a = at as usize;
-    if words {
-        if little && (a & 3) == 0 {
-            if size == 4 {
-                nums[a >> 2] = (v as u32) as f64;
-                return;
-            }
-            if size == 8 {
-                nums[a >> 2] = (v as u32) as f64;
-                nums[(a >> 2) + 1] = (v >> 32) as f64;
-                return;
-            }
-        }
-        if little && size <= 2 && (a & 3) + (size as usize) <= 4 {
-            let m: u32 = if size == 1 { 255 } else { 65535 };
-            let sh = (a & 3) * 8;
-            let w = nums[a >> 2] as u32;
-            nums[a >> 2] = ((w & !(m << sh)) | (((v as u32) & m) << sh)) as f64;
-            return;
-        }
-        let mut k: int = 0;
-        while k < size {
-            let idx = (if little { at + k } else { at + size - 1 - k }) as usize;
-            let sh = (idx & 3) * 8;
-            let w = nums[idx >> 2] as u32;
-            nums[idx >> 2] = ((w & !(255u32 << sh)) | ((((v >> (8 * k)) & 255) as u32) << sh)) as f64;
-            k += 1;
-        }
-        return;
-    }
-    if little && size <= 4 {
-        // the common case: whole elements, least significant first
-        let w = v as u32;
-        nums[a] = (w & 255) as f64;
-        if size >= 2 {
-            nums[a + 1] = ((w >> 8) & 255) as f64;
-        }
-        if size == 4 {
-            nums[a + 2] = ((w >> 16) & 255) as f64;
-            nums[a + 3] = (w >> 24) as f64;
-        }
-        return;
-    }
-    let mut k: int = 0;
-    while k < size {
-        let idx = if little { at + k } else { at + size - 1 - k };
-        nums[idx as usize] = ((v >> (8 * k)) & 255) as f64;
+    let n = size as usize;
+    let mut k: usize = 0;
+    while k < n {
+        let idx = if little { a + k } else { a + n - 1 - k };
+        b[idx] = (v >> (8 * k)) as u8;
         k += 1;
     }
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
-fn put_bytes(colds: &mut Vec<Cold>, c: usize, at: int, size: int, lo: double, hi: double, little: bool, words: bool) {
+fn put_bytes(colds: &mut Vec<Cold>, c: usize, at: int, size: int, lo: double, hi: double, little: bool) {
     let mut l = lo;
     let mut h = hi;
     let mut k: int = 0;
@@ -377,12 +323,7 @@ fn put_bytes(colds: &mut Vec<Cold>, c: usize, at: int, size: int, lo: double, hi
         let idx = if little { at + k } else { at + size - 1 - k };
         let src = if k < 4 { l } else { h };
         let q = floor(src / 256.0);
-        if words {
-            let w = colds[c].nums[(idx / 4) as usize];
-            colds[c].nums[(idx / 4) as usize] = w + (src - q * 256.0 - word_byte(w, idx % 4)) * word_mul(idx % 4);
-        } else {
-            colds[c].nums[idx as usize] = src - q * 256.0;
-        }
+        colds[c].bytes[idx as usize] = (src - q * 256.0 + 0.0) as u8;
         if k < 4 {
             l = q;
         } else {
@@ -392,132 +333,152 @@ fn put_bytes(colds: &mut Vec<Cold>, c: usize, at: int, size: int, lo: double, hi
     }
 }
 
-/// A view's element at byte `at` (aligned to its size, as views are) of a
-/// buffer holding words: (true, the number) where this target reads it
-/// straight from the word, else (false, 0) and bytes_read does it. Rust:
-/// every kind but the BigInt ones; the rest: none.
+/// A view's element of `kind` at byte `at` (aligned to its size, as views
+/// are, and inside) of colds[c].bytes: (true, the number) where this
+/// target reads it straight from the bytes, else (false, 0) and
+/// bytes_read does it. Rust: every kind but the BigInt ones and Float16,
+/// a NaN as the one NaN; the rest: Uint8 / Int8 / Uint8Clamped.
 #[ranger::target(rust)]
-#[inline]
-fn words_get(colds: &Vec<Cold>, c: usize, at: int, kind: int) -> (bool, double) {
-    let nums = &colds[c].nums;
-    if nums.len() == 0 || colds[c].home != TK_WORDS {
-        return (false, 0.0);
-    }
+#[inline(always)]
+fn elem_get(colds: &Vec<Cold>, c: usize, at: int, kind: int) -> (bool, double) {
+    let b = &colds[c].bytes;
     let a = at as usize;
-    let w = nums[a >> 2] as u32;
-    let sh = (a & 3) * 8;
+    // one bounds check a read (a view lies inside its buffer)
     let x = match kind {
-        TK_INT8 => ((w >> sh) as u8 as i8) as f64,
-        TK_UINT8 | TK_UINT8C => ((w >> sh) & 255) as f64,
-        TK_INT16 => ((w >> sh) as u16 as i16) as f64,
-        TK_UINT16 => ((w >> sh) & 65535) as f64,
-        TK_INT32 => (w as i32) as f64,
-        TK_UINT32 => w as f64,
-        TK_FLOAT32 => f32::from_bits(w) as f64,
-        TK_FLOAT64 => f64::from_bits((w as u64) | ((nums[(a >> 2) + 1] as u32 as u64) << 32)),
+        TK_UINT8 | TK_UINT8C => b[a] as f64,
+        TK_INT32 => i32::from_le_bytes(b[a..a + 4].try_into().unwrap()) as f64,
+        TK_UINT32 => u32::from_le_bytes(b[a..a + 4].try_into().unwrap()) as f64,
+        TK_INT8 => (b[a] as i8) as f64,
+        TK_INT16 => i16::from_le_bytes(b[a..a + 2].try_into().unwrap()) as f64,
+        TK_UINT16 => u16::from_le_bytes(b[a..a + 2].try_into().unwrap()) as f64,
+        TK_FLOAT32 => {
+            let x = f32::from_le_bytes(b[a..a + 4].try_into().unwrap()) as f64;
+            if x.is_nan() { f64::NAN } else { x }
+        }
+        TK_FLOAT64 => {
+            let x = f64::from_le_bytes(b[a..a + 8].try_into().unwrap());
+            if x.is_nan() { f64::NAN } else { x }
+        }
         _ => return (false, 0.0),
     };
     (true, x)
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
-fn words_get(colds: &Vec<Cold>, c: usize, at: int, kind: int) -> (bool, double) {
+fn elem_get(colds: &Vec<Cold>, c: usize, at: int, kind: int) -> (bool, double) {
+    if kind == TK_UINT8 || kind == TK_UINT8C {
+        return (true, colds[c].bytes[at as usize] as double);
+    }
+    if kind == TK_INT8 {
+        let x = colds[c].bytes[at as usize] as double;
+        return (true, if x >= 128.0 { x - 256.0 } else { x });
+    }
     (false, 0.0)
 }
 
-/// Writes `x` (a number) as a view's element at byte `at` (aligned) of a
-/// buffer holding words, where this target writes it straight into the
-/// word: true then, false when nothing was written (bytes_write does it).
-/// Rust: the integer kinds for a number below 2^63 (ToInt32 and the rest
-/// are its low bits truncated), Float32 and Float64, NaN as one NaN.
+/// Writes `x` (a number) as a view's element of `kind` at byte `at`
+/// (aligned, inside) of colds[c].bytes where this target writes it
+/// straight: true then, false when nothing was written (bytes_write does
+/// it). Rust: the integer kinds for a number below 2^63 (ToInt32 and the
+/// rest are its low bits truncated), Uint8Clamped for an integer 0..255,
+/// Float32 and Float64, NaN as one NaN; the rest: Uint8 / Int8 /
+/// Uint8Clamped for an integer the kind holds.
 #[ranger::target(rust)]
-#[inline]
-fn words_put(colds: &mut Vec<Cold>, c: usize, at: int, kind: int, x: double) -> bool {
-    if colds[c].home != TK_WORDS {
-        return false;
-    }
+#[inline(always)]
+fn elem_put(colds: &mut Vec<Cold>, c: usize, at: int, kind: int, x: double) -> bool {
     let a = at as usize;
-    let k = a >> 2;
-    let nums = &mut colds[c].nums;
+    let b = &mut colds[c].bytes;
+    if kind == TK_UINT8 && x > -9.2e18 && x < 9.2e18 {
+        b[a] = (x as i64) as u8;
+        return true;
+    }
     if kind == TK_FLOAT64 {
-        let v = if x.is_nan() { 0x7ff8000000000000u64 } else { x.to_bits() };
-        nums[k] = (v as u32) as f64;
-        nums[k + 1] = (v >> 32) as f64;
+        let v = if x.is_nan() { f64::NAN } else { x };
+        b[a..a + 8].copy_from_slice(&v.to_le_bytes());
         return true;
     }
-    let v: u32 = if kind == TK_FLOAT32 {
-        if x.is_nan() { 0x7fc00000 } else { (x as f32).to_bits() }
-    } else if kind == TK_UINT8C || kind > TK_FLOAT64 || !(x > -9.2e18 && x < 9.2e18) {
-        return false;
-    } else {
-        (x as i64) as u32
-    };
-    let size = kind_size(kind);
-    if size == 4 {
-        nums[k] = v as f64;
+    if kind == TK_FLOAT32 {
+        let v = if x.is_nan() { f32::NAN } else { x as f32 };
+        b[a..a + 4].copy_from_slice(&v.to_le_bytes());
         return true;
     }
-    let sh = (a & 3) * 8;
-    let m: u32 = if size == 1 { 255 } else { 65535 };
-    let w = nums[k] as u32;
-    nums[k] = ((w & !(m << sh)) | ((v & m) << sh)) as f64;
-    true
-}
-
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
-fn words_put(colds: &mut Vec<Cold>, c: usize, at: int, kind: int, x: double) -> bool {
-    false
-}
-
-/// colds[c].nums, bytes one a slot (or a one-byte kind's elements, an
-/// Int8Array's signed), packed in place into little-endian words, four
-/// bytes a slot (the length a multiple of 4): true. Rust only; elsewhere
-/// false and buf_to_mixed writes them one by one.
-#[ranger::target(rust)]
-fn pack_words(colds: &mut Vec<Cold>, c: usize) -> bool {
-    let nums = &mut colds[c].nums;
-    let n = nums.len() / 4;
-    let mut i: usize = 0;
-    while i < n {
-        let k = i * 4;
-        if (nums[k].to_bits() | nums[k + 1].to_bits() | nums[k + 2].to_bits() | nums[k + 3].to_bits()) == 0 {
-            // four +0 bytes (most of a fresh heap)
-            nums[i] = 0.0;
-            i += 1;
-            continue;
+    if kind == TK_UINT8C {
+        if x >= 0.0 && x <= 255.0 && x == x.floor() {
+            b[a] = x as u8;
+            return true;
         }
-        let w = ((nums[k] as i32 as u32) & 255) | (((nums[k + 1] as i32 as u32) & 255) << 8) | (((nums[k + 2] as i32 as u32) & 255) << 16) | (((nums[k + 3] as i32 as u32) & 255) << 24);
-        nums[i] = w as f64;
-        i += 1;
+        return false;
     }
-    nums.truncate(n);
-    nums.shrink_to_fit();
+    if kind > TK_FLOAT64 || !(x > -9.2e18 && x < 9.2e18) {
+        return false;
+    }
+    let v = (x as i64) as u32;
+    match kind_size(kind) {
+        1 => b[a] = v as u8,
+        2 => b[a..a + 2].copy_from_slice(&(v as u16).to_le_bytes()),
+        _ => b[a..a + 4].copy_from_slice(&v.to_le_bytes()),
+    }
     true
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
-fn pack_words(colds: &mut Vec<Cold>, c: usize) -> bool {
+fn elem_put(colds: &mut Vec<Cold>, c: usize, at: int, kind: int, x: double) -> bool {
+    if kind > TK_UINT8C || x != floor(x) {
+        return false;
+    }
+    if kind == TK_INT8 {
+        if x >= -128.0 && x < 0.0 {
+            colds[c].bytes[at as usize] = (x + 256.0) as u8;
+            return true;
+        }
+        if x >= 0.0 && x <= 127.0 {
+            colds[c].bytes[at as usize] = (x + 0.0) as u8;
+            return true;
+        }
+        return false;
+    }
+    if x >= 0.0 && x <= 255.0 {
+        // + 0.0: -0 as 0 (a JavaScript build's buffer may keep the sign)
+        colds[c].bytes[at as usize] = (x + 0.0) as u8;
+        return true;
+    }
     false
 }
 
-/// 256 to the power `r` (0..3): where byte `r` of a word starts.
-fn word_mul(r: int) -> double {
-    if r == 0 {
-        1.0
-    } else if r == 1 {
-        256.0
-    } else if r == 2 {
-        65536.0
+/// n zero bytes (a buffer's contents).
+pub fn zero_bytes(n: int) -> Vec<u8> {
+    let m = if n > 0 { n as usize } else { 0 };
+    vec![0u8; m]
+}
+
+/// colds[tc].bytes[d0..d0 + n] = colds[sc].bytes[s0..s0 + n] (the two may
+/// be one buffer and overlap). Rust: one memmove.
+#[ranger::target(rust)]
+pub fn copy_bytes(colds: &mut Vec<Cold>, sc: usize, s0: usize, tc: usize, d0: usize, n: usize) {
+    if sc == tc {
+        colds[sc].bytes.copy_within(s0..s0 + n, d0);
+    } else if sc < tc {
+        let (lo, hi) = colds.split_at_mut(tc);
+        hi[0].bytes[d0..d0 + n].copy_from_slice(&lo[sc].bytes[s0..s0 + n]);
     } else {
-        16777216.0
+        let (lo, hi) = colds.split_at_mut(sc);
+        lo[tc].bytes[d0..d0 + n].copy_from_slice(&hi[0].bytes[s0..s0 + n]);
     }
 }
 
-/// Byte `r` (0 the least significant) of word `w` (an unsigned 32-bit
-/// number).
-fn word_byte(w: double, r: int) -> double {
-    let q = floor(w / word_mul(r));
-    q - floor(q / 256.0) * 256.0
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn copy_bytes(colds: &mut Vec<Cold>, sc: usize, s0: usize, tc: usize, d0: usize, n: usize) {
+    let mut tmp: Vec<int> = Vec::new();
+    let mut k: usize = 0;
+    while k < n {
+        tmp.push(colds[sc].bytes[s0 + k] as int);
+        k += 1;
+    }
+    let mut k2: usize = 0;
+    while k2 < n {
+        colds[tc].bytes[d0 + k2] = tmp[k2] as u8;
+        k2 += 1;
+    }
 }
 
 /// `x` (a number) as a `kind` integer element's bits, unsigned: an
@@ -572,10 +533,11 @@ pub fn kind_shift(kind: int) -> int {
     (8366400 >> (2 * kind)) & 3
 }
 
-/// The bytes a slot of a buffer's `nums` holds under `home` = `mode`.
+/// The bytes an entry of a buffer's contents holds under `home` = `mode`
+/// (a byte of `bytes`, an element of `nums`).
 pub fn mode_size(mode: int) -> int {
-    if mode == TK_WORDS {
-        4
+    if mode < 0 || mode == TK_BYTES {
+        1
     } else {
         kind_size(mode)
     }
@@ -848,7 +810,7 @@ impl Vm {
             // low[0] is the least significant byte
             let byte = low[(7 - k) as usize];
             let idx = if little { at + 7 - k } else { at + k };
-            { let c = self.cold_id(b) as usize; self.colds[c].nums[idx as usize] = byte as double; }
+            { let c = self.cold_id(b) as usize; self.colds[c].bytes[idx as usize] = byte as u8; }
             k += 1;
         }
     }
@@ -1023,93 +985,40 @@ impl Vm {
 
     /// The byte at `i` of buffer `b`, which holds bytes.
     fn byte(&self, b: int, i: int) -> int {
-        self.colds[self.objs[b as usize].cold as usize].nums[i as usize] as int
+        self.colds[self.objs[b as usize].cold as usize].bytes[i as usize] as int
     }
 
     /// The byte length of buffer `b`.
     pub fn buf_size(&self, b: int) -> int {
-        let mode = self.colds[self.objs[b as usize].cold as usize].home;
-        let n = self.colds[self.objs[b as usize].cold as usize].nums.len() as int;
-        if mode < 0 {
-            n
+        let c = &self.colds[self.objs[b as usize].cold as usize];
+        if c.home < 0 || c.home == TK_BYTES {
+            c.bytes.len() as int
         } else {
-            n * mode_size(mode)
+            (c.nums.len() as int) * kind_size(c.home)
         }
     }
 
-    /// Makes buffer `b` hold its bytes one a slot, if it holds elements or
-    /// words.
+    /// Makes buffer `b` hold its bytes (TK_BYTES), if it holds elements:
+    /// zeros, then each element that is not +0 written over them.
     pub fn buf_to_bytes(&mut self, b: int) {
-        let mode = self.colds[self.objs[b as usize].cold as usize].home;
-        if mode < 0 || mode == TK_UINT8 {
-            let cid = self.cold_id(b) as usize;
-            self.colds[cid].home = TK_UINT8;
-            return;
-        }
-        if mode == TK_WORDS {
-            let c = self.cold_id(b) as usize;
-            let ws = self.colds[c].nums.clone();
-            self.colds[c].nums = zeros((ws.len() as int) * 4);
-            self.colds[c].home = TK_UINT8;
-            let mut i: usize = 0;
-            while i < ws.len() {
-                let mut w = ws[i];
-                let mut k: usize = 0;
-                while w != 0.0 && k < 4 {
-                    let q = floor(w / 256.0);
-                    self.colds[c].nums[i * 4 + k] = w - q * 256.0;
-                    w = q;
-                    k += 1;
-                }
-                i += 1;
-            }
-            return;
-        }
-        // zeros, then each element that is not +0 written over them
-        let size = kind_size(mode);
         let c = self.cold_id(b) as usize;
+        let mode = self.colds[c].home;
+        if mode < 0 || mode == TK_BYTES {
+            self.colds[c].home = TK_BYTES;
+            return;
+        }
+        let size = kind_size(mode);
         let elems = self.colds[c].nums.clone();
-        self.colds[c].nums = zeros((elems.len() as int) * size);
-        self.colds[c].home = TK_UINT8;
+        self.colds[c].nums = Vec::new();
+        self.colds[c].bytes = zero_bytes((elems.len() as int) * size);
+        self.colds[c].home = TK_BYTES;
         let mut i: usize = 0;
         while i < elems.len() {
             let x = elems[i];
             if x != 0.0 || 1.0 / x < 0.0 {
-                self.bytes_write(b, (i as int) * size, mode, x, true);
-            }
-            i += 1;
-        }
-    }
-
-    /// Makes buffer `b` hold its bytes: as words when its byte length is a
-    /// multiple of 4 and nothing made it bytes already, else one a slot.
-    pub fn buf_to_mixed(&mut self, b: int) {
-        let mode = self.colds[self.objs[b as usize].cold as usize].home;
-        if mode == TK_UINT8 || mode == TK_WORDS {
-            return;
-        }
-        let n = self.buf_size(b);
-        if n % 4 != 0 || self.buf_resizable(b) {
-            self.buf_to_bytes(b);
-            return;
-        }
-        let c = self.cold_id(b) as usize;
-        self.words_seen = true;
-        if (mode < 0 || kind_size(mode) == 1) && pack_words(&mut self.colds, c) {
-            self.colds[c].home = TK_WORDS;
-            return;
-        }
-        let old = self.colds[c].nums.clone();
-        self.colds[c].nums = zeros(n / 4);
-        self.colds[c].home = TK_WORDS;
-        // zeros, then each element (or byte) that is not +0 written over
-        let k = if mode < 0 { TK_UINT8 } else { mode };
-        let size = kind_size(k);
-        let mut i: usize = 0;
-        while i < old.len() {
-            let x = old[i];
-            if x != 0.0 || 1.0 / x < 0.0 {
-                self.bytes_write(b, (i as int) * size, k, x, true);
+                if !elem_put(&mut self.colds, c, (i as int) * size, mode, x) {
+                    self.bytes_write(b, (i as int) * size, mode, x, true);
+                }
             }
             i += 1;
         }
@@ -1117,15 +1026,15 @@ impl Vm {
 
     /// Reads a `kind` element at byte `at` of buffer `b`.
     pub fn buf_read(&mut self, b: int, at: int, kind: int, little: bool) -> double {
-        self.buf_to_mixed(b);
+        self.buf_to_bytes(b);
         self.bytes_read(b, at, kind, little)
     }
 
-    /// buf_read for a buffer that holds bytes (or words) already.
+    /// buf_read for a buffer that holds bytes already.
     fn bytes_read(&self, b: int, at: int, kind: int, little: bool) -> double {
         let c = self.objs[b as usize].cold as usize;
         let size = kind_size(kind);
-        let (lo, hi) = get_bytes(&self.colds, c, at, size, little, self.colds[c].home == TK_WORDS);
+        let (lo, hi) = get_bytes(&self.colds, c, at, size, little);
         if kind == TK_FLOAT32 {
             return f32_of_bits(lo);
         }
@@ -1149,11 +1058,11 @@ impl Vm {
 
     /// Writes `x` (a number already) as a `kind` element at byte `at`.
     pub fn buf_write(&mut self, b: int, at: int, kind: int, x: double, little: bool) {
-        self.buf_to_mixed(b);
+        self.buf_to_bytes(b);
         self.bytes_write(b, at, kind, x, little);
     }
 
-    /// buf_write for a buffer that holds bytes (or words) already.
+    /// buf_write for a buffer that holds bytes already.
     fn bytes_write(&mut self, b: int, at: int, kind: int, x: double, little: bool) {
         let size = kind_size(kind);
         let mut hi: double = 0.0;
@@ -1170,97 +1079,93 @@ impl Vm {
             uint_bits(kind, x)
         };
         let c = self.objs[b as usize].cold as usize;
-        let words = self.colds[c].home == TK_WORDS;
-        put_bytes(&mut self.colds, c, at, size, lo, hi, little, words);
+        put_bytes(&mut self.colds, c, at, size, lo, hi, little);
     }
 
-    /// The byte where `ta[i]` starts when its buffer holds bytes or words (a view
-    /// of another kind made it so) and the access needs nothing else: a
-    /// fixed-length view, not a BigInt kind, over a buffer neither
-    /// detached nor resizable, `i` inside it. -1 otherwise.
-    #[inline]
-    fn ta_byte_at(&self, o: int, i: int) -> int {
+    /// `ta[i]` when the read needs nothing else: a fixed-length view over
+    /// a buffer neither detached nor resizable, `i` inside it, the buffer
+    /// holding this view's kind as elements or holding bytes (not a BigInt
+    /// kind then). (true, the number), else (false, 0) and ta_get does it.
+    /// The register machine's R_GET_ELEM and get_index take it first.
+    #[inline(always)]
+    pub fn ta_fast_get(&self, o: int, i: int) -> (bool, double) {
         let ob = crate::rvm::obj_at(&self.objs, o as usize);
         let b = ob.env as int;
         if b < 0 || i < 0 {
-            return -1;
+            return (false, 0.0);
         }
         let bo = crate::rvm::obj_at(&self.objs, b as usize);
         if (bo.pos & 1) != 0 || bo.cold <= 0 {
-            return -1;
-        }
-        let inside = if let Some(n) = (crate::rvm::cold_at(&self.colds, ob.cold as usize).prim).as_num() { (i as double) < n } else { false };
-        if !inside {
-            return -1;
-        }
-        let bc = crate::rvm::cold_at(&self.colds, bo.cold as usize);
-        let kind = ob.pos as int;
-        if bc.prim.is_num() || (bc.home != TK_UINT8 && bc.home != TK_WORDS) || is_big(kind) {
-            return -1;
-        }
-        (ob.func as int) + (i << kind_shift(kind))
-    }
-
-    /// `ta[i]` over a buffer that holds bytes, as ta_byte_at finds it:
-    /// (true, the number), else (false, 0) and ta_get does it.
-    pub fn ta_bytes_get(&self, o: int, i: int) -> (bool, double) {
-        let at = self.ta_byte_at(o, i);
-        if at < 0 {
             return (false, 0.0);
         }
-        let ob = crate::rvm::obj_at(&self.objs, o as usize);
-        let c = crate::rvm::obj_at(&self.objs, ob.env as usize).cold as usize;
-        let (done, x) = words_get(&self.colds, c, at, ob.pos as int);
+        // the fixed length as a number: i (an int) compared without a
+        // conversion back from double
+        let inside = if let Some(n) = (crate::rvm::cold_at(&self.colds, ob.cold as usize).prim).as_num() { (i as double) < n } else { false };
+        if !inside {
+            return (false, 0.0);
+        }
+        let bci = bo.cold as usize;
+        let bc = crate::rvm::cold_at(&self.colds, bci);
+        if bc.prim.is_num() {
+            return (false, 0.0);
+        }
+        let kind = ob.pos as int;
+        let home = bc.home;
+        if home == kind {
+            // a view's byte offset is a multiple of its element size
+            return (true, bc.nums[(((ob.func as int) >> kind_shift(kind)) + i) as usize]);
+        }
+        // another kind's elements (0..11; bytes are -1 or TK_BYTES)
+        if home >= 0 && home < TK_OLD_WORDS {
+            return (false, 0.0);
+        }
+        if kind == TK_UINT8 {
+            return (true, bc.bytes[((ob.func as int) + i) as usize] as double);
+        }
+        let at = (ob.func as int) + (i << kind_shift(kind));
+        let (done, x) = elem_get(&self.colds, bci, at, kind);
         if done {
             return (true, x);
         }
-        (true, self.bytes_read(ob.env as int, at, ob.pos as int, true))
-    }
-
-    /// `ta[i] = x` (a number) over a buffer that holds bytes, as
-    /// ta_byte_at finds it; false: nothing written, ta_set does it.
-    pub fn ta_bytes_put(&mut self, o: int, i: int, x: double) -> bool {
-        let at = self.ta_byte_at(o, i);
-        if at < 0 {
-            return false;
+        if is_big(kind) {
+            return (false, 0.0);
         }
-        let b = self.objs[o as usize].env as int;
-        let kind = self.objs[o as usize].pos as int;
-        let c = self.objs[b as usize].cold as usize;
-        if !words_put(&mut self.colds, c, at, kind, x) {
-            self.bytes_write(b, at, kind, x, true);
-        }
-        true
+        (true, self.bytes_read(b, at, kind, true))
     }
 
     /// `ta[i]`: undefined outside the view.
+    #[inline(never)]
     pub fn ta_get(&mut self, o: int, i: int) -> Val {
         if i < 0 || i >= self.ta_length(o) {
             return Val::Undef();
         }
         let kind = self.objs[o as usize].pos as int;
         let size = kind_size(kind);
-        let at = self.objs[o as usize].func + (i * size) as i32;
+        let at = (self.objs[o as usize].func as int) + i * size;
         let b = self.objs[o as usize].env as int;
-        let mode = self.colds[self.objs[b as usize].cold as usize].home;
+        let c = self.objs[b as usize].cold as usize;
+        let mode = self.colds[c].home;
         if mode == kind {
-            return Val::Num(self.colds[self.objs[b as usize].cold as usize].nums[(at / size as i32) as usize]);
-        }
-        if mode < 0 && kind == TK_UINT8 {
-            return Val::Num(self.colds[self.objs[b as usize].cold as usize].nums[at as usize]);
+            return Val::Num(self.colds[c].nums[(at / size) as usize]);
         }
         if is_big(kind) {
-            return self.buf_read_big(b, at as int, kind, true);
+            return self.buf_read_big(b, at, kind, true);
         }
-        Val::Num(self.buf_read(b, at as int, kind, true))
+        if mode < 0 || mode == TK_BYTES {
+            let (done, x) = elem_get(&self.colds, c, at, kind);
+            if done {
+                return Val::Num(x);
+            }
+            return Val::Num(self.bytes_read(b, at, kind, true));
+        }
+        Val::Num(self.buf_read(b, at, kind, true))
     }
 
     /// Where `ta[i]` is in its buffer's `nums` when the read or write needs
     /// nothing else: a fixed-length view over a buffer that is neither
     /// detached nor resizable, `i` inside it, and the buffer holding its
-    /// elements as this view's kind (or as bytes, for a Uint8Array). -1
-    /// otherwise; ta_get / ta_set do the rest. The register machine's
-    /// R_GET_ELEM / R_SET_ELEM and get_index / set_index take it first.
+    /// elements as this view's kind. -1 otherwise (ta_fast_get /
+    /// ta_put_num also take a buffer of bytes).
     #[inline]
     pub fn ta_slot(&self, o: int, i: int) -> int {
         let ob = crate::rvm::obj_at(&self.objs, o as usize);
@@ -1272,8 +1177,6 @@ impl Vm {
         if (bo.pos & 1) != 0 || bo.cold <= 0 {
             return -1;
         }
-        // the fixed length as a number: i (an int) compared without a
-        // conversion back from double
         let inside = if let Some(n) = (crate::rvm::cold_at(&self.colds, ob.cold as usize).prim).as_num() { (i as double) < n } else { false };
         if !inside {
             return -1;
@@ -1287,10 +1190,33 @@ impl Vm {
             // a view's byte offset is a multiple of its element size
             return ((ob.func as int) >> kind_shift(kind)) + i;
         }
-        if bc.home < 0 && kind == TK_UINT8 {
-            return (ob.func as int) + i;
-        }
         -1
+    }
+
+    /// Where `ta[i]` starts in its buffer's `bytes` when ta_slot's checks
+    /// hold but the buffer holds bytes (and the kind is not a BigInt one):
+    /// -1 otherwise.
+    #[inline]
+    pub fn ta_byte_at(&self, o: int, i: int) -> int {
+        let ob = crate::rvm::obj_at(&self.objs, o as usize);
+        let b = ob.env as int;
+        if b < 0 || i < 0 {
+            return -1;
+        }
+        let bo = crate::rvm::obj_at(&self.objs, b as usize);
+        if (bo.pos & 1) != 0 || bo.cold <= 0 {
+            return -1;
+        }
+        let inside = if let Some(n) = (crate::rvm::cold_at(&self.colds, ob.cold as usize).prim).as_num() { (i as double) < n } else { false };
+        if !inside {
+            return -1;
+        }
+        let bc = crate::rvm::cold_at(&self.colds, bo.cold as usize);
+        let kind = ob.pos as int;
+        if bc.prim.is_num() || (bc.home >= 0 && bc.home != TK_BYTES) || is_big(kind) {
+            return -1;
+        }
+        (ob.func as int) + (i << kind_shift(kind))
     }
 
     /// `ta[i]` as ta_slot finds it (a buffer's Cold and the slot in its
@@ -1301,22 +1227,22 @@ impl Vm {
         crate::rvm::cold_at(&self.colds, bo.cold as usize).nums[s as usize]
     }
 
-    /// `ta[i]` when ta_slot finds it, else ta_get.
-    #[inline]
+    /// `ta[i]` when ta_fast_get finds it, else ta_get.
+    #[inline(always)]
     pub fn ta_get_fast(&mut self, o: int, i: int) -> Val {
-        let s = self.ta_slot(o, i);
-        if s >= 0 {
-            return Val::Num(self.ta_num_at(o, s));
+        let (done, x) = self.ta_fast_get(o, i);
+        if done {
+            return Val::Num(x);
         }
         self.ta_get(o, i)
     }
 
-    /// `ta[i] = x` for a number when ta_slot finds the element: an integer
-    /// the kind holds is stored as it is (as +0 for -0), anything else as
-    /// element_value converts it. false: nothing written, ta_set does it.
+    /// `ta[i] = x` for a number when ta_fast_get's checks hold: into the
+    /// elements an integer the kind holds as it is (as +0 for -0),
+    /// anything else as element_value converts it; into bytes as the kind
+    /// encodes it. false: nothing written, ta_set does it.
     #[inline]
     pub fn ta_put_num(&mut self, o: int, i: int, x: double) -> bool {
-        // ta_slot's checks, the buffer's Cold kept for the write
         if i < 0 {
             return false;
         }
@@ -1339,34 +1265,34 @@ impl Vm {
             return false;
         }
         let kind = ob.pos as int;
-        let s = if bc.home == kind {
-            // a view's byte offset is a multiple of its element size
-            ((ob.func as int) >> kind_shift(kind)) + i
-        } else if bc.home < 0 && kind == TK_UINT8 {
-            (ob.func as int) + i
-        } else {
-            return false;
-        };
-        if is_big(kind) {
-            return false;
+        let off = ob.func as int;
+        if bc.home != kind {
+            if (bc.home >= 0 && bc.home != TK_BYTES) || is_big(kind) {
+                return false;
+            }
+            let at = off + (i << kind_shift(kind));
+            crate::rvm::cold_mut(&mut self.colds, bci).home = TK_BYTES;
+            if !elem_put(&mut self.colds, bci, at, kind, x) {
+                self.bytes_write(b, at, kind, x, true);
+            }
+            return true;
         }
+        // the buffer holds this kind's elements (a view's byte offset is
+        // a multiple of its element size)
+        let s = (off >> kind_shift(kind)) + i;
         // an integer the kind holds is stored as it is (as +0 for -0)
         let iv = x as int;
         let v = if kind == TK_FLOAT64 {
             x
         } else if (iv as double) == x
-            && (if kind == TK_UINT8 || kind == TK_UINT8C {
-                iv >= 0 && iv <= 255
-            } else if kind == TK_INT32 {
+            && (if kind == TK_INT32 {
                 iv >= -2147483648 && iv <= 2147483647
             } else if kind == TK_UINT16 {
                 iv >= 0 && iv <= 65535
             } else if kind == TK_INT16 {
                 iv >= -32768 && iv <= 32767
-            } else if kind == TK_UINT32 {
-                iv >= 0 && iv <= 4294967295
             } else {
-                kind == TK_INT8 && iv >= -128 && iv <= 127
+                kind == TK_UINT32 && iv >= 0 && iv <= 4294967295
             })
         {
             // + 0.0: an int is never -0, but a JavaScript build's x as int
@@ -1375,10 +1301,7 @@ impl Vm {
         } else {
             element_value(kind, x)
         };
-        let c = crate::rvm::cold_mut(&mut self.colds, bci);
-        // a Uint8Array over bytes: the buffer holds Uint8 elements from now
-        c.home = kind;
-        c.nums[s as usize] = v;
+        crate::rvm::cold_mut(&mut self.colds, bci).nums[s as usize] = v;
         true
     }
 
@@ -1400,16 +1323,14 @@ impl Vm {
         }
         let kind = self.objs[o as usize].pos as int;
         let size = kind_size(kind);
-        let at = self.objs[o as usize].func + (i * size) as i32;
+        let at = (self.objs[o as usize].func as int) + i * size;
         let b = self.objs[o as usize].env as int;
-        let mode = self.colds[self.objs[b as usize].cold as usize].home;
-        if mode == kind || (mode < 0 && kind == TK_UINT8) {
-            let cid = self.cold_id(b) as usize;
-            self.colds[cid].home = kind;
-            { let c = self.cold_id(b) as usize; self.colds[c].nums[(at / size as i32) as usize] = element_value(kind, x); }
+        let c = self.objs[b as usize].cold as usize;
+        if self.colds[c].home == kind {
+            self.colds[c].nums[(at / size) as usize] = element_value(kind, x);
             return;
         }
-        self.buf_write(b, at as int, kind, x, true);
+        self.buf_write(b, at, kind, x, true);
     }
 
     fn buffer_of(&mut self, v: &Val) -> int {
@@ -1514,16 +1435,20 @@ impl Vm {
             let ab = obj_of(&args[3]);
             let b = self.alloc(C_ARRAYBUFFER, ab);
             // the buffer holds the elements as this kind from the start
-            let home = if is_big(kind) { -1 } else { kind };
-            let slots = if home >= 0 { n } else { n * kind_size(kind) };
-            if self.alloc_refused((slots as double) * 8.0) {
+            // (elem_kind), else zero bytes
+            let size = kind_size(kind);
+            if self.alloc_refused((n as double) * (size as double)) {
                 return Val::Undef();
             }
-            let z = zeros(slots);
-            self.note_buf_bytes((z.len() as int) * 8);
-            { let c = self.cold_id(b) as usize; self.colds[c].nums = z; }
+            self.note_buf_bytes(n * size);
             let cid = self.cold_id(b) as usize;
-            self.colds[cid].home = home;
+            if elem_kind(kind) {
+                self.colds[cid].nums = zeros(n);
+                self.colds[cid].home = kind;
+            } else {
+                self.colds[cid].bytes = zero_bytes(n * size);
+                self.colds[cid].home = -1;
+            }
             let t = self.alloc(C_TYPED, proto);
             self.objs[t as usize].pos = kind as i32;
             self.put_env(t, b);
@@ -1781,8 +1706,18 @@ impl Vm {
             if s0 >= 0 && d0 >= 0 && skind == tkind && self.ta_slot(src, n - 1) == s0 + n - 1 && self.ta_slot(t, off + n - 1) == d0 + n - 1 {
                 let sbc = self.objs[sb as usize].cold as usize;
                 let tbc = self.objs[tb as usize].cold as usize;
-                self.colds[tbc].home = tkind;
                 copy_nums(&mut self.colds, sbc, s0 as usize, tbc, d0 as usize, n as usize);
+                return Val::Bool(true);
+            }
+            // the same kind, both buffers holding bytes: the bytes as they
+            // are (one memmove; overlap safe)
+            let sa = self.ta_byte_at(src, 0);
+            let da = self.ta_byte_at(t, off);
+            if sa >= 0 && da >= 0 && skind == tkind && self.ta_byte_at(t, off + n - 1) >= 0 {
+                let sbc = self.objs[sb as usize].cold as usize;
+                let tbc = self.objs[tb as usize].cold as usize;
+                self.colds[tbc].home = TK_BYTES;
+                copy_bytes(&mut self.colds, sbc, sa as usize, tbc, da as usize, (n * kind_size(tkind)) as usize);
                 return Val::Bool(true);
             }
             if sb != tb {
@@ -1855,30 +1790,25 @@ impl Vm {
             let proto = obj_of(&a[1]);
             let b = self.alloc(C_ARRAYBUFFER, proto);
             // (…, kind): the buffer of a new typed array of that kind, made
-            // holding its elements at once (zeros, no bytes to convert)
+            // holding its elements at once when elem_kind lets it (zeros,
+            // no bytes to convert); zero bytes otherwise
             let mut home = -1;
             if let Some(k) = (&a[4]).as_num() {
                 let kind = k as int;
-                if !is_big(kind) && n % kind_size(kind) == 0 {
+                if elem_kind(kind) && n % kind_size(kind) == 0 && !(&a[3]).is_num() {
                     home = kind;
                 }
             }
-            // a large buffer made on its own (a heap that views of several
-            // kinds will share, as compiled C keeps one) holds words from
-            // the start: a slot a byte would take 8 bytes of memory per
-            // byte (a 64 MB heap 512 MB) before the second view packed it
-            if home < 0 && n >= BUF_WORDS_MIN && n % 4 == 0 && !(&a[3]).is_num() && !(&a[4]).is_num() {
-                home = TK_WORDS;
-                self.words_seen = true;
-            }
-            let slots = if home == TK_WORDS { n / 4 } else if home >= 0 { n / kind_size(home) } else { n };
-            if self.alloc_refused((slots as double) * 8.0) {
+            if self.alloc_refused(if n > 0 { n as double } else { 0.0 }) {
                 return Val::Undef();
             }
-            let bytes = zeros(slots);
-            self.note_buf_bytes((bytes.len() as int) * 8);
-            { let c = self.cold_id(b) as usize; self.colds[c].nums = bytes; }
+            self.note_buf_bytes(n);
             let cid = self.cold_id(b) as usize;
+            if home >= 0 {
+                self.colds[cid].nums = zeros(n / kind_size(home));
+            } else {
+                self.colds[cid].bytes = zero_bytes(n);
+            }
             self.colds[cid].home = home;
             if truthy(&a[2]) {
                 self.objs[b as usize].pos = 2;
@@ -1910,15 +1840,16 @@ impl Vm {
             }
             self.buf_to_bytes(b);
             let c = self.cold_id(b) as usize;
-            let cur = self.colds[c].nums.len() as int;
-            if n < cur {
-                self.colds[c].nums.truncate(n as usize);
-            } else {
-                let mut k = cur;
-                while k < n {
-                    self.colds[c].nums.push(0.0);
+            let cur = self.colds[c].bytes.len() as int;
+            if n != cur {
+                let mut nb = zero_bytes(n);
+                let keep = if n < cur { n } else { cur };
+                let mut k: usize = 0;
+                while k < keep as usize {
+                    nb[k] = self.colds[c].bytes[k];
                     k += 1;
                 }
+                self.colds[c].bytes = nb;
             }
             return Val::Undef();
         }
@@ -1996,13 +1927,12 @@ impl Vm {
             // are; a new buffer copied whole takes the source's kind
             let ms = self.colds[self.objs[s as usize].cold as usize].home;
             let mut md = self.colds[self.objs[d as usize].cold as usize].home;
-            if ms > TK_UINT8 || ms == TK_INT8 {
-                let size = mode_size(ms);
-                if md < 0 && ts == 0 && n == self.buf_size(d) && n % size == 0 {
-                    let z = zeros(n / size);
-                    self.note_buf_bytes((z.len() as int) * 8);
-                    { let c = self.cold_id(d) as usize; self.colds[c].nums = z; }
+            if ms >= 0 && ms != TK_BYTES {
+                let size = kind_size(ms);
+                if md < 0 && ts == 0 && n == self.buf_size(d) && n % size == 0 && !self.buf_resizable(d) {
                     let cid = self.cold_id(d) as usize;
+                    self.colds[cid].nums = zeros(n / size);
+                    self.colds[cid].bytes = Vec::new();
                     self.colds[cid].home = ms;
                     md = ms;
                 }
@@ -2014,44 +1944,21 @@ impl Vm {
                     return Val::Undef();
                 }
             }
-            self.buf_to_mixed(s);
-            self.buf_to_mixed(d);
-            let mut tmp: Vec<double> = Vec::new();
-            let mut i = 0;
-            if self.colds[self.objs[s as usize].cold as usize].home == TK_UINT8 && self.colds[self.objs[d as usize].cold as usize].home == TK_UINT8 {
-                let sc = self.objs[s as usize].cold as usize;
-                let dc = self.objs[d as usize].cold as usize;
-                copy_nums(&mut self.colds, sc, fs as usize, dc, ts as usize, n as usize);
-                return Val::Undef();
-            }
-            if s != d {
-                // words on either side, two buffers: byte by byte, no copy
-                // of them all first
-                while i < n {
-                    let x = self.bytes_read(s, fs + i, TK_UINT8, true);
-                    self.bytes_write(d, ts + i, TK_UINT8, x, true);
-                    i += 1;
-                }
-                return Val::Undef();
-            }
-            // one buffer, words: byte by byte through a copy (overlap)
-            while i < n {
-                tmp.push(self.bytes_read(s, fs + i, TK_UINT8, true));
-                i += 1;
-            }
-            i = 0;
-            while i < n {
-                self.bytes_write(d, ts + i, TK_UINT8, tmp[i as usize], true);
-                i += 1;
-            }
+            // bytes: one memmove (copy_bytes: overlap safe)
+            self.buf_to_bytes(s);
+            self.buf_to_bytes(d);
+            let sc = self.objs[s as usize].cold as usize;
+            let dc = self.objs[d as usize].cold as usize;
+            copy_bytes(&mut self.colds, sc, fs as usize, dc, ts as usize, n as usize);
             return Val::Undef();
         }
         if id == NF_BUF_DETACH {
             let b = self.buffer_of(&a[0]);
             if b >= 0 {
-                { let c = self.cold_id(b) as usize; self.colds[c].nums = Vec::new(); }
                 let cid = self.cold_id(b) as usize;
-                self.colds[cid].home = TK_UINT8;
+                self.colds[cid].nums = Vec::new();
+                self.colds[cid].bytes = Vec::new();
+                self.colds[cid].home = TK_BYTES;
                 self.objs[b as usize].pos |= 1;
             }
             return Val::Undef();
@@ -2068,19 +1975,11 @@ impl Vm {
             let len = num(&a[3]) as int;
             let tracking = a[3].is_undef();
             // the first view over all of a new buffer: it holds this kind
-            if !tracking && !self.buf_resizable(b) && self.colds[self.objs[b as usize].cold as usize].home < 0 && !is_big(kind) && off == 0 && len * kind_size(kind) == self.buf_size(b) && kind_size(kind) == 1 {
-                // one byte per element: the bytes (all 0 while home is -1)
-                // are the elements as they are
+            // (elem_kind; the bytes, all 0 while home is -1, otherwise)
+            if !tracking && !self.buf_resizable(b) && self.colds[self.objs[b as usize].cold as usize].home < 0 && elem_kind(kind) && off == 0 && len * kind_size(kind) == self.buf_size(b) {
                 let cid = self.cold_id(b) as usize;
-                self.colds[cid].home = kind;
-            } else if !tracking && !self.buf_resizable(b) && self.colds[self.objs[b as usize].cold as usize].home < 0 && !is_big(kind) && off == 0 && len * kind_size(kind) == self.buf_size(b) {
-                if self.alloc_refused((len as double) * 8.0) {
-                    return Val::Undef();
-                }
-                let z = zeros(len);
-                self.note_buf_bytes((z.len() as int) * 8);
-                { let c = self.cold_id(b) as usize; self.colds[c].nums = z; }
-                let cid = self.cold_id(b) as usize;
+                self.colds[cid].nums = zeros(len);
+                self.colds[cid].bytes = Vec::new();
                 self.colds[cid].home = kind;
             }
             let t = self.alloc(C_TYPED, proto);
