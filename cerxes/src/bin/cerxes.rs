@@ -193,7 +193,7 @@ fn main() {
                 roots.insert(r);
             }
         }
-        let rb: usize = roots.iter().map(|r| v.strs[*r].s.len()).sum();
+        let rb: usize = roots.iter().map(|r| v.strs[*r].buf.len()).sum();
         eprintln!("slices: views={} copies={} copy_bytes={} flats={} flat_bytes={} live_views={} live_view_bytes={} kept_buffers={} kept_bytes={}", v.sl_views, v.sl_copies, v.sl_copy_bytes, v.sl_flats, v.sl_flat_bytes, lv, lvb, roots.len(), rb);
         if std::env::var("CERXES_MEM").is_ok() {
             // a rough heap breakdown in bytes (capacities; malloc headers not counted)
@@ -211,7 +211,7 @@ fn main() {
                 if o.free { free_cap += c; } else { *hist.entry(o.class).or_insert(0usize) += 1; }
             }
             let objs = v.objs.capacity() * std::mem::size_of::<cerxes::value::JsObj>();
-            let strs: usize = v.strs.iter().map(|s| 40 + s.s.capacity()).sum();
+            let strs: usize = v.strs.iter().map(|s| 40 + s.buf.capacity()).sum();
             let shapes: usize = v.shapes.iter().map(|s| (s.keys.capacity() + s.attrs.capacity() + s.itab.capacity() + s.trans.capacity() / 2) * 8 + std::mem::size_of::<cerxes::value::Shape>()).sum();
             let colds: usize = v.colds.iter().map(|c| c.index.capacity() * 24 + c.marks.capacity() * 8 + c.nums.capacity() * 8).sum();
             let code: usize = v.protos.iter().map(|p| p.code.capacity() * std::mem::size_of::<cerxes::value::Op>() + p.consts.capacity() * vs).sum::<usize>() + v.rcode.capacity() * std::mem::size_of::<cerxes::value::Op>();
@@ -223,7 +223,7 @@ fn main() {
                 let mut seen = std::collections::HashMap::new();
                 let mut dup = 0usize;
                 for e in v.strs.iter() {
-                    let s = &e.s;
+                    let s = &e.buf;
                     if e.flag == 2 { fcap += s.capacity(); continue; }
                     lcap += s.capacity(); llen += s.len();
                     if s.capacity() > 4096 { big += s.capacity(); }
@@ -231,11 +231,11 @@ fn main() {
                     let n = seen.entry(s.as_str()).or_insert(0usize); *n += 1; if *n > 1 { dup += s.len(); }
                 }
                 if std::env::var("CERXES_MEM").map(|x| x == "big").unwrap_or(false) {
-                    let mut b: Vec<(usize, usize, usize)> = v.strs.iter().enumerate().filter(|(_, e)| e.flag != 2 && e.s.capacity() > 4096).map(|(i, e)| (e.s.capacity(), e.s.len(), i)).collect();
+                    let mut b: Vec<(usize, usize, usize)> = v.strs.iter().enumerate().filter(|(_, e)| e.flag != 2 && e.buf.capacity() > 4096).map(|(i, e)| (e.buf.capacity(), e.buf.len(), i)).collect();
                     b.sort(); b.reverse();
                     for (c, l, i) in b.iter().take(25) {
-                        let t: String = v.strs[*i].s.chars().take(50).collect();
-                        eprintln!("  big cap {} len {} flag {} rc {} {:?}", c, l, v.strs[*i].flag, std::rc::Rc::strong_count(&v.strs[*i].s), t);
+                        let t: String = v.strs[*i].buf.chars().take(50).collect();
+                        eprintln!("  big cap {} len {} flag {} rc {} {:?}", c, l, v.strs[*i].flag, std::rc::Rc::strong_count(&v.strs[*i].buf), t);
                     }
                     eprintln!("  big count {}", b.len());
                 }
@@ -243,8 +243,8 @@ fn main() {
                     let mut m: std::collections::HashMap<usize, (usize, usize, usize, usize)> = std::collections::HashMap::new();
                     for (i, e) in v.strs.iter().enumerate() {
                         if e.flag == 2 { continue; }
-                        let p = std::rc::Rc::as_ptr(&e.s) as usize;
-                        let x = m.entry(p).or_insert((e.s.capacity(), e.s.len(), 0, i));
+                        let p = std::rc::Rc::as_ptr(&e.buf) as usize;
+                        let x = m.entry(p).or_insert((e.buf.capacity(), e.buf.len(), 0, i));
                         x.2 += 1;
                     }
                     let mut b: Vec<(usize, usize, usize, usize)> = m.values().cloned().collect();
@@ -252,7 +252,7 @@ fn main() {
                     let tot: usize = b.iter().map(|x| x.0).sum();
                     eprintln!("  uniq buffers {} cap {:.1} MB", b.len(), tot as f64 / 1e6);
                     for (c, l, n, i) in b.iter().take(30) {
-                        let t: String = v.strs[*i].s.chars().take(40).collect();
+                        let t: String = v.strs[*i].buf.chars().take(40).collect();
                         eprintln!("  uniq cap {} len {} handles {} up {} flag {} {:?}", c, l, n, v.strs[*i].up, v.strs[*i].flag, t);
                     }
                 }

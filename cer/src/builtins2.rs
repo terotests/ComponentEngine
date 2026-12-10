@@ -217,6 +217,10 @@ impl Vm {
             }
         }
         let mut i: usize = 0;
+        // out's size so far, counted as it grows: reading out itself per
+        // element made a StringBuilder's string per element on C#
+        let mut osz: int = 0;
+        let sepsz = jsstr::size(sep);
         while i < n0 {
             let it = if dirty { self.get_index(&ov, i as int) } else { items[i] };
             if self.throwing {
@@ -224,11 +228,12 @@ impl Vm {
             }
             if i > 0 {
                 jsstr::push_js(&mut out, sep);
+                osz += sepsz;
             }
             if (i & 8191) == 8191 && self.poll(131072) {
                 return String::new();
             }
-            if jsstr::size(out.as_str()) > MAX_STR_BYTES {
+            if osz > MAX_STR_BYTES {
                 self.throw_range("Invalid string length");
                 return String::new();
             }
@@ -241,6 +246,7 @@ impl Vm {
                             return String::new();
                         }
                         dirty = true;
+                        osz += jsstr::size(inner.as_str());
                         jsstr::push_js(&mut out, inner.as_str());
                     } else {
                         let s = self.to_str(&it);
@@ -248,11 +254,13 @@ impl Vm {
                             return String::new();
                         }
                         dirty = true;
+                        osz += jsstr::size(s.as_str());
                         jsstr::push_js(&mut out, s.as_str());
                     }
                 }
                 _ => {
                     let s = self.to_str(&it);
+                    osz += jsstr::size(s.as_str());
                     jsstr::push_js(&mut out, s.as_str());
                 }
             }
@@ -698,7 +706,7 @@ impl Vm {
                             }
                             if let Some(h2) = (self.evecs[e].v[k as usize]).as_str() {
                                 let st = &self.strs[h2 as usize];
-                                let l2 = if st.up < 0 { st.s.as_bytes().len() } else { st.len as usize };
+                                let l2 = if st.up < 0 { stx(st).as_bytes().len() } else { st.len as usize };
                                 if h2 == h || (l2 == nb && self.sref(h2) == needle) {
                                     return if id == NF_AP_INCLUDES { Val::Bool(true) } else { Val::Num(k as double) };
                                 }

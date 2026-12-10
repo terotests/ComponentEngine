@@ -3900,7 +3900,7 @@ impl<'a> Cg<'a> {
                 self.op(T_VOID);
                 self.extra += 1;
                 // the byte lengths (SEnt.len counts units): String.len
-                let o_s = std::mem::offset_of!(crate::vm::SEnt, s) as u32;
+                let o_s = std::mem::offset_of!(crate::vm::SEnt, buf) as u32;
                 let blen = l.str_blen;
                 self.get(L_T3);
                 self.mem(I32_LOAD, 2, o_s);
@@ -4070,7 +4070,7 @@ impl<'a> Cg<'a> {
         let sz = std::mem::size_of::<crate::vm::SEnt>() as i64;
         let o_up = std::mem::offset_of!(crate::vm::SEnt, up) as u32;
         let o_ulen = std::mem::offset_of!(crate::vm::SEnt, ulen) as u32;
-        let o_s = std::mem::offset_of!(crate::vm::SEnt, s) as u32;
+        let o_s = std::mem::offset_of!(crate::vm::SEnt, buf) as u32;
         let f64c = |cg: &mut Cg<'a>, x: f64| {
             cg.op(F64_CONST);
             cg.w.b.extend_from_slice(&x.to_le_bytes());
