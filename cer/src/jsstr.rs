@@ -268,7 +268,7 @@ pub fn push_js(s: &mut String, t: &str) {
 /// string, linear in it: a string built by `+=` would be encoded at each
 /// step). Never for a byte position.
 pub fn size(s: &str) -> int {
-    let n: int = ranger::native!(rust: { s.as_bytes().len() as int }, es6: "{s}.length");
+    let n: int = ranger::native!(rust: { s.as_bytes().len() as int }, es6: "{s}.length", csharp: "{s}.Length");
     n
 }
 

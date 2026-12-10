@@ -1179,15 +1179,15 @@ impl Vm {
         while self.strs[r].up >= 0 {
             r = self.strs[r].up as usize;
         }
-        let rb = self.strs[r].s.as_bytes().len() as int;
+        let rb = stx(&self.strs[r]).as_bytes().len() as int;
         if (self.strs[hi].off as int) + (self.strs[hi].len as int) != rb {
             return false;
         }
         let mut base: int = 0;
         let sb = if self.rx_vw { self.rx_sbase } else { self.rx_uoff };
-        if rc_same(&self.rx_ufull, &self.strs[r].s) {
+        if rc_same(&self.rx_ufull, stx(&self.strs[r])) {
             // (the units' own text)
-        } else if rc_same(&self.rx_s, &self.strs[r].s) {
+        } else if rc_same(&self.rx_s, stx(&self.strs[r])) {
             // the end of the units' text: a copy of a view made when it
             // was too small a part of its buffer
             base = sb;
@@ -1195,7 +1195,7 @@ impl Vm {
             // the buffer's units, kept or converted once (copying the
             // view out instead would cost as much, at every token after
             // other text took the cache)
-            let rs = self.strs[r].s.clone();
+            let rs = stx(&self.strs[r]).clone();
             if self.rx_too_long(&rs) {
                 return false;
             }
@@ -1281,12 +1281,12 @@ impl Vm {
             // all of it)
             let none: Vec<int> = Vec::new();
             if flat {
-                return jsstr::unit_byte(self.strs[h as usize].s.as_str(), &none, i);
+                return jsstr::unit_byte(stx(&self.strs[h as usize]).as_str(), &none, i);
             }
             return jsstr::unit_byte(self.sref(h), &none, i);
         }
         if flat {
-            return jsstr::unit_byte(self.strs[h as usize].s.as_str(), &self.bi_cp[e as usize], i);
+            return jsstr::unit_byte(stx(&self.strs[h as usize]).as_str(), &self.bi_cp[e as usize], i);
         }
         jsstr::unit_byte(self.sref(h), &self.bi_cp[e as usize], i)
     }
@@ -1311,7 +1311,7 @@ impl Vm {
         }
         let mut k: usize = 0;
         while k < self.bi_s.len() {
-            if self.bi_off[k] == off && self.bi_len[k] == nb && rc_same(&self.bi_s[k], &self.strs[x as usize].s) {
+            if self.bi_off[k] == off && self.bi_len[k] == nb && rc_same(&self.bi_s[k], stx(&self.strs[x as usize])) {
                 return k as int;
             }
             k += 1;
@@ -1321,14 +1321,14 @@ impl Vm {
         let mut q: usize = 0;
         let mut seen = false;
         while q < self.bi_seen.len() {
-            if self.bi_seen_off[q] == off && self.bi_seen_len[q] == nb && rc_same(&self.bi_seen[q], &self.strs[x as usize].s) {
+            if self.bi_seen_off[q] == off && self.bi_seen_len[q] == nb && rc_same(&self.bi_seen[q], stx(&self.strs[x as usize])) {
                 seen = true;
                 break;
             }
             q += 1;
         }
         if !seen {
-            let rs = self.strs[x as usize].s.clone();
+            let rs = stx(&self.strs[x as usize]).clone();
             if self.bi_seen.len() < 8 {
                 self.bi_seen.push(rs);
                 self.bi_seen_off.push(off);
@@ -1344,7 +1344,7 @@ impl Vm {
         }
         self.bi_seen_len[q] = -1;
         let cp = jsstr::unit_cps(self.sref(h));
-        let rc = self.strs[x as usize].s.clone();
+        let rc = stx(&self.strs[x as usize]).clone();
         if self.bi_s.len() < 8 {
             self.bi_s.push(rc);
             self.bi_off.push(off);
@@ -1419,7 +1419,7 @@ impl Vm {
         if a >= b {
             return Val::Str(0);
         }
-        if b - a < self.slice_min && self.strs[h as usize].up < 0 && !self.sc_ascii && rc_same(&self.sc_s, &self.strs[h as usize].s) {
+        if b - a < self.slice_min && self.strs[h as usize].up < 0 && !self.sc_ascii && rc_same(&self.sc_s, stx(&self.strs[h as usize])) {
             // the text str_cache holds the units of (a tokenizer's loop)
             let t0 = jsstr::from_units(&self.sc_units, a, b);
             return self.string_val(t0);
@@ -1441,7 +1441,7 @@ impl Vm {
         if self.strs[h as usize].up < 0 {
             // (its own text, cut where it is: sref is a copy of all of it
             // in C++, for every slice of a long text)
-            let t1 = jsstr::byte_slice(self.strs[h as usize].s.as_str(), x, y);
+            let t1 = jsstr::byte_slice(stx(&self.strs[h as usize]).as_str(), x, y);
             return self.string_val(t1);
         }
         let t = jsstr::byte_slice(self.sref(h), x, y);
@@ -1479,7 +1479,7 @@ impl Vm {
                 r = self.strs[r].up as usize;
             }
         }
-        let rb = self.strs[r].s.as_bytes().len() as int;
+        let rb = stx(&self.strs[r]).as_bytes().len() as int;
         if n * self.slice_keep < rb {
             return -1;
         }
@@ -1489,7 +1489,7 @@ impl Vm {
         self.sl_views += 1;
         let v = self.take_handle(0, 0);
         let vi = v as usize;
-        self.strs[vi].s = self.sempty.clone();
+        self.strs[vi].buf = self.sempty.clone();
         self.strs[vi].up = r as i32;
         self.strs[vi].off = (base + x) as i32;
         self.strs[vi].len = n as i32;
@@ -1508,7 +1508,7 @@ impl Vm {
         let hi = h as usize;
         let up = self.strs[hi].up as int;
         self.sbytes += jsstr::size(rc.as_str());
-        self.strs[hi].s = rc.clone();
+        self.strs[hi].buf = rc.clone();
         self.strs[hi].up = -1;
         self.strs[hi].off = 0;
         self.strs[hi].len = 0;
@@ -2087,7 +2087,7 @@ impl Vm {
 
     fn new_handle(&mut self, s: Rc<String>, flag: int) -> int {
         let h = self.take_handle(jsstr::size(s.as_str()), flag);
-        self.strs[h as usize].s = s;
+        self.strs[h as usize].buf = s;
         h
     }
 
@@ -2200,7 +2200,7 @@ impl Vm {
         let i = h as usize;
         let up = self.strs[i].up;
         if up < 0 {
-            self.sbytes -= jsstr::size(self.strs[i].s.as_str());
+            self.sbytes -= stsize(&self.strs[i]);
             if self.sbytes < 0 {
                 self.sbytes = 0;
             }
@@ -2208,7 +2208,7 @@ impl Vm {
         if self.snew > 0 {
             self.snew -= 1;
         }
-        rc_vacate(&mut self.strs[i].s, &self.sempty);
+        rc_vacate(&mut self.strs[i].buf, &self.sempty);
         self.strs[i].up = -1;
         self.strs[i].len = 0;
         self.strs[i].off = 0;
@@ -2245,7 +2245,7 @@ impl Vm {
             return Val::Str(0);
         }
         let h = self.take_handle(jsstr::size(s), 0);
-        rc_fill_str(&mut self.strs[h as usize].s, s);
+        rc_fill_str(&mut self.strs[h as usize].buf, s);
         Val::Str(h)
     }
 
@@ -2254,7 +2254,7 @@ impl Vm {
             return Val::Str(0);
         }
         let h = self.take_handle(jsstr::size(s.as_str()), 0);
-        rc_refill(&mut self.strs[h as usize].s, s);
+        rc_refill(&mut self.strs[h as usize].buf, s);
         Val::Str(h)
     }
 
@@ -2281,7 +2281,7 @@ impl Vm {
 
     pub fn sref(&self, h: int) -> &str {
         if self.strs[h as usize].up < 0 {
-            self.strs[h as usize].s.as_str()
+            stx(&self.strs[h as usize]).as_str()
         } else {
             self.sref_up(h)
         }
@@ -2296,7 +2296,7 @@ impl Vm {
         while self.strs[x as usize].up >= 0 {
             x = self.strs[x as usize].up;
         }
-        jsstr::prefix(self.strs[x as usize].s.as_str(), self.strs[h as usize].len as int)
+        jsstr::prefix(stx(&self.strs[x as usize]).as_str(), self.strs[h as usize].len as int)
     }
 
     /// A front view's text (str_prepend): `len` bytes from `off` of its
@@ -2308,7 +2308,7 @@ impl Vm {
         while self.strs[x as usize].up >= 0 {
             x = self.strs[x as usize].up;
         }
-        jsstr::mid(self.strs[x as usize].s.as_str(), self.strs[h as usize].off as int, self.strs[h as usize].len as int)
+        jsstr::mid(stx(&self.strs[x as usize]).as_str(), self.strs[h as usize].off as int, self.strs[h as usize].len as int)
     }
 
     /// String handle `h` as a shared string.
@@ -2331,13 +2331,13 @@ impl Vm {
         let n = self.hlen(h);
         if self.strs[h as usize].up < 0 {
             // (its own text, read where it is: sref is a copy in C++)
-            if (n as usize) != self.strs[h as usize].s.as_bytes().len() {
+            if (n as usize) != stx(&self.strs[h as usize]).as_bytes().len() {
                 return -2;
             }
             if i < 0 || i >= n {
                 return -1;
             }
-            return jsstr::byte_at(self.strs[h as usize].s.as_str(), i);
+            return jsstr::byte_at(stx(&self.strs[h as usize]).as_str(), i);
         }
         let s = self.sref(h);
         if (n as usize) != s.as_bytes().len() {
@@ -2351,7 +2351,7 @@ impl Vm {
 
     pub fn sget(&self, h: int) -> Rc<String> {
         if self.strs[h as usize].up < 0 {
-            self.strs[h as usize].s.clone()
+            stx(&self.strs[h as usize]).clone()
         } else {
             Rc::new(String::from(self.sref_up(h)))
         }
@@ -2361,22 +2361,25 @@ impl Vm {
     /// nothing else holds that buffer: the new string's handle (h stays the
     /// old text, a prefix of it), or -1 and nothing changed.
     pub fn str_append(&mut self, h: int, b: &str) -> int {
+        if !prepend_ok() {
+            return str_append_other(self, h, b);
+        }
         let i = h as usize;
         // (an append in place is Rust's, rc_push: the others' strings are
         // immutable values, and their lengths below are not free)
         if !prepend_ok() || h <= 0 || self.strs[i].up >= 0 || self.strs[i].flag != 0 {
             return -1;
         }
-        let n = self.strs[i].s.as_bytes().len() as int;
-        if n + (b.as_bytes().len() as int) > MAX_STR_BYTES || jsstr::joins(self.strs[i].s.as_str(), b) {
+        let n = stx(&self.strs[i]).as_bytes().len() as int;
+        if n + (b.as_bytes().len() as int) > MAX_STR_BYTES || jsstr::joins(stx(&self.strs[i]).as_str(), b) {
             return -1;
         }
-        if !rc_push(&mut self.strs[i].s, b) {
+        if !rc_push(&mut self.strs[i].buf, b) {
             return -1;
         }
-        let rc = self.strs[i].s.clone();
+        let rc = self.strs[i].buf.clone();
         let e = self.sempty.clone();
-        self.strs[i].s = e;
+        self.strs[i].buf = e;
         let h2 = self.new_handle(rc, 0);
         if self.strs[i].ulen >= 0 {
             self.strs[h2 as usize].ulen = self.strs[i].ulen + jsstr::len(b) as i32;
@@ -2394,7 +2397,7 @@ impl Vm {
     /// in JavaScript its length, which needs no encoding of the text).
     pub fn hsize(&self, h: int) -> int {
         if self.strs[h as usize].up < 0 {
-            return jsstr::size(self.strs[h as usize].s.as_str());
+            return stsize(&self.strs[h as usize]);
         }
         self.strs[h as usize].len as int
     }
@@ -2402,7 +2405,7 @@ impl Vm {
     /// A string's length in bytes.
     pub fn hbytes(&self, h: int) -> int {
         if self.strs[h as usize].up < 0 {
-            return self.strs[h as usize].s.as_bytes().len() as int;
+            return stx(&self.strs[h as usize]).as_bytes().len() as int;
         }
         self.strs[h as usize].len as int
     }
@@ -2431,7 +2434,7 @@ impl Vm {
         if view {
             let ri = r as usize;
             let off = self.strs[yi].off as int;
-            if off == (self.strs[ri].len as int) && off >= bl && rc_front_write(&mut self.strs[ri].s, off - bl, b) {
+            if off == (self.strs[ri].len as int) && off >= bl && rc_front_write(&mut self.strs[ri].buf, off - bl, b) {
                 self.strs[ri].len = (off - bl) as i32;
                 let n = (self.strs[yi].len as int) + bl;
                 return self.str_view(r, off - bl, n, y, b);
@@ -2458,7 +2461,7 @@ impl Vm {
     fn str_view(&mut self, root: int, off: int, n: int, y: int, b: &str) -> int {
         let h = self.take_handle(b.as_bytes().len() as int, 0);
         let i = h as usize;
-        self.strs[i].s = self.sempty.clone();
+        self.strs[i].buf = self.sempty.clone();
         self.strs[i].up = root as i32;
         self.strs[i].off = off as i32;
         self.strs[i].len = n as i32;
@@ -2645,7 +2648,7 @@ impl Vm {
         while i < ns {
             self.strs[i].inz = false;
             if self.strs[i].flag == 0 && !self.strs[i].mark {
-                rc_vacate(&mut self.strs[i].s, &self.sempty);
+                rc_vacate(&mut self.strs[i].buf, &self.sempty);
                 self.strs[i].up = -1;
                 self.strs[i].off = 0;
                 self.strs[i].suo = -1;
@@ -2657,9 +2660,9 @@ impl Vm {
                 // each function made from it holds) counts once: counted
                 // per handle, React's 0.8 MB bundle made the limit 1.5 GB
                 // and strings never brought a collection
-                bytes += rc_own_bytes(&self.strs[i].s);
+                bytes += st_own_bytes(&self.strs[i]);
                 if self.strs[i].flag == 0 {
-                    rc_trim(&mut self.strs[i].s);
+                    rc_trim(&mut self.strs[i].buf);
                 }
                 if self.strs[i].flag == 0 && self.strs[i].rc == 0 {
                     // held by roots only
@@ -3564,7 +3567,7 @@ impl Vm {
             return true;
         }
         if self.strs[x as usize].up < 0 && self.strs[y as usize].up < 0 {
-            return same_str(&self.strs[x as usize].s, &self.strs[y as usize].s);
+            return same_str(stx(&self.strs[x as usize]), stx(&self.strs[y as usize]));
         }
         self.sref(x) == self.sref(y)
     }
@@ -5433,10 +5436,10 @@ impl Vm {
                     return Val::Undef();
                 }
                 let h = self.take_handle(n as int, 0);
-                let mut s = rc_take_buf(&mut self.strs[h as usize].s, n as usize);
+                let mut s = rc_take_buf(&mut self.strs[h as usize].buf, n as usize);
                 s.push_str(self.sref(x));
                 jsstr::push_js(&mut s, self.sref(y));
-                rc_refill(&mut self.strs[h as usize].s, s);
+                rc_refill(&mut self.strs[h as usize].buf, s);
                 return Val::Str(h);
             }
             (VK::Str(x), VK::Num(y)) => {
@@ -5444,33 +5447,33 @@ impl Vm {
                 if y >= 0.0 && y < 2147483647.0 && y == ((y as int) as double) {
                     let n = self.hsize(x) + 10;
                     let h = self.take_handle(n as int, 0);
-                    let mut s = rc_take_buf(&mut self.strs[h as usize].s, n as usize);
+                    let mut s = rc_take_buf(&mut self.strs[h as usize].buf, n as usize);
                     s.push_str(self.sref(x));
                     if push_small_int(&mut s, y) >= 0 {
-                        rc_refill(&mut self.strs[h as usize].s, s);
+                        rc_refill(&mut self.strs[h as usize].buf, s);
                         return Val::Str(h);
                     }
                     s.push_str(number_to_string(y).as_str());
-                    rc_refill(&mut self.strs[h as usize].s, s);
+                    rc_refill(&mut self.strs[h as usize].buf, s);
                     return Val::Str(h);
                 }
                 let t = number_to_string(y);
                 let n = self.hsize(x) + jsstr::size(t.as_str());
                 let h = self.take_handle(n as int, 0);
-                let mut s = rc_take_buf(&mut self.strs[h as usize].s, n as usize);
+                let mut s = rc_take_buf(&mut self.strs[h as usize].buf, n as usize);
                 s.push_str(self.sref(x));
                 s.push_str(t.as_str());
-                rc_refill(&mut self.strs[h as usize].s, s);
+                rc_refill(&mut self.strs[h as usize].buf, s);
                 return Val::Str(h);
             }
             (VK::Num(x), VK::Str(y)) => {
                 let t = number_to_string(x);
                 let n = jsstr::size(t.as_str()) + self.hsize(y);
                 let h = self.take_handle(n as int, 0);
-                let mut s = rc_take_buf(&mut self.strs[h as usize].s, n as usize);
+                let mut s = rc_take_buf(&mut self.strs[h as usize].buf, n as usize);
                 s.push_str(t.as_str());
                 s.push_str(self.sref(y));
-                rc_refill(&mut self.strs[h as usize].s, s);
+                rc_refill(&mut self.strs[h as usize].buf, s);
                 return Val::Str(h);
             }
             _ => {}
@@ -8206,11 +8209,11 @@ impl Vm {
         if e.up >= 0 {
             return -1.0;
         }
-        let nb = e.s.as_bytes().len();
+        let nb = stx(e).as_bytes().len();
         if (n as usize) == nb {
-            return jsstr::byte_at(e.s.as_str(), i) as double;
+            return jsstr::byte_at(stx(e).as_str(), i) as double;
         }
-        if !self.sc_ascii && nb == self.sc_s.as_bytes().len() && i < (self.sc_units.len() as int) && same_str(&self.sc_s, &e.s) {
+        if !self.sc_ascii && nb == self.sc_s.as_bytes().len() && i < (self.sc_units.len() as int) && same_str(&self.sc_s, stx(e)) {
             return self.sc_units[i as usize] as double;
         }
         -1.0
@@ -11318,10 +11321,145 @@ pub const SLICE_WASTE: int = 1048576;
 pub const SLICE_TICKS: int = 1000;
 
 
+/// A handle's text. C#: the text of a string `+=` built is kept in a
+/// StringBuilder (str_append_other) and made on its first read; every read
+/// of SEnt.buf goes through here, a write sets buf.
+#[ranger::target(rust)]
+#[inline(always)]
+pub fn stx(e: &SEnt) -> &Rc<String> {
+    &e.buf
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, dart, scala, php, swift6)]
+pub fn stx(e: &SEnt) -> &Rc<String> {
+    &e.buf
+}
+
+#[ranger::target(csharp)]
+pub fn stx(e: &SEnt) -> &Rc<String> {
+    let r: &Rc<String> = ranger::native!(
+        rust: { &e.buf },
+        csharp: "RgPend.Text({e}.buf)",
+        csharp_polyfill: r#"
+// The strings JavaScript `s += x` builds on C#: a C# string cannot grow,
+// so each step copied all of s (twice: into a StringBuilder and out). A
+// long one is built in a StringBuilder instead, and the handle holds a
+// placeholder (a fresh one-char string) that names the builder and its
+// length; its text is made when something reads it (Vm stx) and kept.
+// Appending only adds at the end, so every earlier placeholder of the
+// same builder stays a prefix of it; an append to one that is not the
+// builder's end starts a builder of its own.
+static class RgPend {
+  sealed class P { public System.Text.StringBuilder sb; public int len; public string text; }
+  static readonly System.Runtime.CompilerServices.ConditionalWeakTable<string, P> pend = new System.Runtime.CompilerServices.ConditionalWeakTable<string, P>();
+  const char Mark = '﷐';
+  static P Of(string s) {
+    if (s.Length != 1 || s[0] != Mark) { return null; }
+    P p;
+    return pend.TryGetValue(s, out p) ? p : null;
+  }
+  public static string Text(string s) {
+    P p = Of(s);
+    if (p == null) { return s; }
+    if (p.text == null) { p.text = p.sb.ToString(0, p.len); }
+    return p.text;
+  }
+  public static int Size(string s) {
+    P p = Of(s);
+    return p == null ? s.Length : p.len;
+  }
+  // whether s + x goes into a builder: s already is one, or is long
+  public static bool Fits(string s, int min) {
+    return Of(s) != null || s.Length >= min;
+  }
+  public static string Append(string s, string x) {
+    P p = Of(s);
+    System.Text.StringBuilder sb;
+    if (p != null && p.sb.Length == p.len) {
+      sb = p.sb;
+    } else {
+      string t = p == null ? s : Text(s);
+      sb = new System.Text.StringBuilder(t, System.Math.Max(256, 2 * (t.Length + x.Length)));
+    }
+    sb.Append(x);
+    string ph = new string(Mark, 1);
+    pend.Add(ph, new P { sb = sb, len = sb.Length });
+    return ph;
+  }
+}
+"#
+    );
+    r
+}
+
+/// A handle's size (jsstr::size of its text) without making a built
+/// string's text (C#: its builder's length).
+#[ranger::target(rust)]
+#[inline(always)]
+pub fn stsize(e: &SEnt) -> int {
+    jsstr::size(e.buf.as_str())
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, dart, scala, php, swift6)]
+pub fn stsize(e: &SEnt) -> int {
+    jsstr::size(e.buf.as_str())
+}
+
+#[ranger::target(csharp)]
+pub fn stsize(e: &SEnt) -> int {
+    let n: int = ranger::native!(rust: { 0 }, csharp: "RgPend.Size({e}.buf)");
+    n
+}
+
+/// The bytes a live handle counts for the collector (rc_own_bytes).
+#[ranger::target(rust)]
+pub fn st_own_bytes(e: &SEnt) -> int {
+    rc_own_bytes(&e.buf)
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn st_own_bytes(e: &SEnt) -> int {
+    stsize(e)
+}
+
+/// `s += b` off Rust (Vm::str_append): C# builds a long string in a
+/// StringBuilder (RgPend), so a loop of appends copies each char O(1)
+/// times; h keeps its text, the new handle holds the longer one. -1 when
+/// it does not apply.
+#[ranger::target(csharp)]
+pub fn str_append_other(vm: &mut Vm, h: int, b: &str) -> int {
+    let i = h as usize;
+    if h <= 0 || vm.strs[i].up >= 0 || vm.strs[i].flag != 0 {
+        return -1;
+    }
+    let n = stsize(&vm.strs[i]);
+    let bn = jsstr::size(b);
+    if n + bn > MAX_STR_BYTES {
+        return -1;
+    }
+    let cur = vm.strs[i].buf.clone();
+    let fits: bool = ranger::native!(rust: { false }, csharp: "RgPend.Fits({cur}, 256)");
+    if !fits {
+        return -1;
+    }
+    let r: Rc<String> = ranger::native!(rust: { cur.clone() }, csharp: "RgPend.Append({cur}, {b})");
+    let h2 = vm.new_handle(r, 0);
+    // (C#: a size is a length in UTF-16 units, as ulen is)
+    vm.strs[h2 as usize].ulen = (n + bn) as i32;
+    // the placeholder counted 1; only the appended text is new
+    vm.sbytes += bn - 1;
+    h2
+}
+
+#[ranger::target(rust, es6, python, go, cpp, java7, kotlin, dart, scala, php, swift6)]
+pub fn str_append_other(_vm: &mut Vm, _h: int, _b: &str) -> int {
+    -1
+}
+
 /// One string handle of the table (`Vm.strs`): its text and what the
 /// table knows of it, together, so a handle's checks touch one line.
 pub struct SEnt {
-    pub s: Rc<String>,
+    pub buf: Rc<String>,
     /// >= 0 when an append in place moved the buffer on to that newer
     /// handle (this one is then its first `len` bytes)
     pub up: i32,
@@ -11358,7 +11496,7 @@ pub struct SEnt {
 
 impl SEnt {
     pub fn new(s: Rc<String>, flag: i32) -> SEnt {
-        SEnt { s: s, up: -1, len: 0, off: 0, ulen: -1, flag: flag, rc: 0, atom: -1, hash: -1, mark: false, inz: false, suo: -1 }
+        SEnt { buf: s, up: -1, len: 0, off: 0, ulen: -1, flag: flag, rc: 0, atom: -1, hash: -1, mark: false, inz: false, suo: -1 }
     }
 }
 
@@ -11745,7 +11883,7 @@ fn jf_str_val(vm: &mut Vm, t: &str) -> Val {
         return vm.unit_val(t.as_bytes()[0] as int);
     }
     let h = vm.take_handle(t.len() as int, 0);
-    let rc = &mut vm.strs[h as usize].s;
+    let rc = &mut vm.strs[h as usize].buf;
     if let Some(m) = Rc::get_mut(rc) {
         m.clear();
         m.push_str(t);

@@ -1575,3 +1575,19 @@ NaN
 0 0 0 1 2 0 1 2 3 250 0 0 0 0 0 0 0 0 0 0
 1.5 -0 3 0
 0 0 0 0 0 0 248 63
+
+==== js s += x on a long string: the old value, a second append from it, reads between appends
+var s = '';
+for (var i = 0; i < 400; i++) s += String.fromCharCode(97 + i % 26);
+var keep = s;
+s += 'X';
+var t = keep + 'Y';
+var u = s + 'Z';
+var mid = s.length + ' ' + keep.length + ' ' + t.length + ' ' + u.length;
+s += '\u00e9\ud83d\ude00';
+var c = s.charCodeAt(s.length - 1) + ' ' + s.slice(-4) + ' ' + keep.slice(-3) + ' ' + t.slice(-2) + ' ' + u.slice(-3);
+var o = { text: '' };
+for (var j = 0; j < 300; j++) o.text += j % 10;
+[mid, c, s.length > 400, o.text.length, o.text.slice(295), (s + s).length, s.indexOf('X'), u === s.slice(0, 401) + 'Z'].join(',')
+----
+401 400 401 402,56832 Xé😀 hij jY jXZ,true,300,56789,808,400,true

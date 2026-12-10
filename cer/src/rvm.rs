@@ -1612,7 +1612,7 @@ impl Vm {
         // (str_append: a keeps its text as a prefix), as `s += x` does
         let b_ok = b.is_str() || b.is_num();
         if let Some(h) = (&a).as_str() {
-            if b_ok && self.strs[h as usize].s.as_bytes().len() >= 32 {
+            if b_ok && stx(&self.strs[h as usize]).as_bytes().len() >= 32 {
                 let r = self.append_val(a, b);
                 if r >= 0 {
                     self.stack[(bp + w1) as usize] = Val::Str(r);
