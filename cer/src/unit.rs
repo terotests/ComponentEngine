@@ -417,10 +417,9 @@ impl Reader {
             }
             // the writer's plain text is ASCII; a damaged text may cut a
             // character in two
-            let bs = self.s.as_bytes();
             let mut j = self.pos;
             while j < self.pos + n {
-                if bs[j as usize] >= 128 {
+                if (self.s.as_bytes()[j as usize] as int) >= 128 {
                     self.bad = true;
                     return String::new();
                 }
