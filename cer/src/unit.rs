@@ -388,6 +388,12 @@ impl Reader {
             }
             if c >= 80 && c < 112 {
                 v += (c - 80) * scale;
+                if scale > 0x1000000000000 {
+                    // more digits than any number the writer makes (damaged
+                    // text); the next step would overflow i64
+                    self.bad = true;
+                    return 0;
+                }
                 scale = scale * 32;
                 continue;
             }
@@ -408,6 +414,17 @@ impl Reader {
             if n < 0 || self.pos + n > self.len {
                 self.bad = true;
                 return String::new();
+            }
+            // the writer's plain text is ASCII; a damaged text may cut a
+            // character in two
+            let bs = self.s.as_bytes();
+            let mut j = self.pos;
+            while j < self.pos + n {
+                if bs[j as usize] >= 128 {
+                    self.bad = true;
+                    return String::new();
+                }
+                j += 1;
             }
             let out = String::from(&self.s[(self.pos as usize)..((self.pos + n) as usize)]);
             self.pos += n;

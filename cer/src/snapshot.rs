@@ -499,12 +499,18 @@ pub fn restore_with(vm: &mut Vm, text: &str, keep_tables: bool) -> bool {
     restore_as(vm, text, true, keep_tables)
 }
 
-/// A table's room for `n` items (a count read from the text).
-fn room(n: int) -> usize {
-    if n > 0 {
-        n as usize
+/// A table's room for `n` items (a count read from the text). Each item
+/// takes at least one character of the text, so a damaged count past what
+/// is left does not ask for more memory than the text can fill.
+fn room(n: int, r: &Reader) -> usize {
+    let left = r.len - r.pos;
+    if n <= 0 || left <= 0 {
+        return 0;
+    }
+    if n > left {
+        left as usize
     } else {
-        0
+        n as usize
     }
 }
 
@@ -520,8 +526,8 @@ fn restore_as(vm: &mut Vm, text: &str, check: bool, keep_tables: bool) -> bool {
     // the snapshot's strings stay (pinned): constants and names mostly
     vm.reset_strs();
     vm.type_vals = Vec::new();
-    let mut strs: Vec<Val> = Vec::with_capacity(room(ns));
-    let mut texts: Vec<Rc<String>> = Vec::with_capacity(room(ns));
+    let mut strs: Vec<Val> = Vec::with_capacity(room(ns, &r));
+    let mut texts: Vec<Rc<String>> = Vec::with_capacity(room(ns, &r));
     let mut i: int = 0;
     while i < ns && !r.bad {
         let t = Rc::new(r.string());
@@ -544,7 +550,7 @@ fn restore_as(vm: &mut Vm, text: &str, check: bool, keep_tables: bool) -> bool {
     vm.atom_vals = Vec::new();
     vm.char_vals = Vec::new();
     let na = r.num();
-    vm.atom_names = Vec::with_capacity(room(na));
+    vm.atom_names = Vec::with_capacity(room(na, &r));
     i = 0;
     while i < na && !r.bad {
         let a = get_str(&mut r, &texts);
@@ -575,7 +581,7 @@ fn restore_as(vm: &mut Vm, text: &str, check: bool, keep_tables: bool) -> bool {
     vm.shape_epoch += 1;
     vm.chain_epoch += 1;
     let np = r.num();
-    vm.protos = Vec::with_capacity(room(np));
+    vm.protos = Vec::with_capacity(room(np, &r));
     i = 0;
     while i < np && !r.bad {
         let name = get_str(&mut r, &texts);
@@ -640,7 +646,7 @@ fn restore_as(vm: &mut Vm, text: &str, check: bool, keep_tables: bool) -> bool {
     vm.t_far = TFar::new();
     let no = r.num();
     if !keep_tables {
-        vm.objs = Vec::with_capacity(room(no));
+        vm.objs = Vec::with_capacity(room(no, &r));
     }
     let mut for_ins: Vec<(int, Vec<int>)> = Vec::new();
     i = 0;
