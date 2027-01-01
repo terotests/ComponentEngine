@@ -306,6 +306,10 @@ pub struct Vm {
     /// __hostSync's host (Vm::set_host_sync); NoHostSync by default
     pub(crate) host_sync: Box<dyn HostSync>,
     pub(crate) host_sync_set: bool,
+    /// __hostSync's host as a function (Vm::set_host_sync_fn), for a host
+    /// in another crate: Ranger makes a `dyn HostSync` of the structs of
+    /// the trait's own crate only
+    pub(crate) host_sync_fn: Option<Box<dyn Fn(String) -> String>>,
     pub echo: bool,
     /// run frames on the register machine (rvm.rs)
     pub regs: bool,
@@ -1056,6 +1060,7 @@ impl Vm {
             tz: crate::tz::Tz::new(),
             host_sync: Box::new(NoHostSync {}),
             host_sync_set: false,
+            host_sync_fn: None,
         };
         vm.shapes.push(Shape::new());
         vm.colds.push(Cold::new());
@@ -3119,6 +3124,13 @@ impl Vm {
     /// The host __hostSync(text) asks: its answer is the call's value.
     pub fn set_host_sync(&mut self, h: Box<dyn HostSync>) {
         self.host_sync = h;
+        self.host_sync_set = true;
+    }
+
+    /// __hostSync answered by a function (its request in, its answer out),
+    /// over any set_host_sync: what a crate other than this one gives
+    pub fn set_host_sync_fn(&mut self, f: Box<dyn Fn(String) -> String>) {
+        self.host_sync_fn = Some(f);
         self.host_sync_set = true;
     }
 
