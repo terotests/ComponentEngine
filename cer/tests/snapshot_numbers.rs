@@ -52,3 +52,18 @@ fn large_numbers_in_a_snapshot() {
     assert_eq!(e2.eval("a.join() + ' ' + (1 / a[7])"), "2147483647,2147483648,-2147483648,1073741824,9007199254740991,-9007199254740991,1e+300,0 -Infinity");
     assert_eq!(e2.eval("Math.random()"), e.eval("Math.random()"));
 }
+
+#[test]
+fn source_text_as_it_is() {
+    // a program's source (every function shows it) is ASCII with line ends:
+    // in the text as it is, not by code point
+    let mut e = Engine::new();
+    let src = format!("function f() {{\n\treturn 1;\n}}\n{}", "// a line of a comment\n".repeat(1000));
+    let before = e.snapshot().len();
+    e.eval(&src);
+    let text = e.snapshot();
+    assert!(text.contains("function f() {\n\treturn 1;\n}\n"));
+    assert!(text.len() < before + src.len() + 2000);
+    let mut e2 = Engine::from_snapshot(&text);
+    assert_eq!(e2.eval("f() + String(f)"), "1function f() {\n\treturn 1;\n}");
+}

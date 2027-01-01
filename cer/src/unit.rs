@@ -247,12 +247,13 @@ pub fn char_of(c: int) -> char {
 }
 
 pub fn put_str(out: &mut String, s: &str) {
-    // printable ASCII as it is (the text stays ASCII, so a reader can cut
+    // printable ASCII, with line ends and tabs (a program's source), as
+    // it is (the text stays ASCII, so a reader can cut
     // it by position), anything else as code points
     let mut plain = true;
     for c in s.chars() {
         let k = c as int;
-        if k < 32 || k > 126 {
+        if k > 126 || (k < 32 && k != 10 && k != 9) {
             plain = false;
             break;
         }
