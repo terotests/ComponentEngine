@@ -1286,3 +1286,9 @@ all(); all();
 (r.join("|") + "#" + L.join()).replace(/\n */g, "~").replace(/[^ -~]/g, function (c) { return "<" + c.charCodeAt(0).toString(16) + ">"; })
 ----
 string:[{"a":1,"b":"x\"y","c":null},{"a":0,"b":"<2028><e9>"},{"a":null,"b":"12345678\\"},{"a":1.5,"b":"12345\n78","c":[1,"2",{"a":1,"b":2,"c":{}}]}]|string:[~{~"a": 1,~"b": [~2~]~},~3,~"s",~true,~null,~null,~null,~null~]|TypeError:Converting circular stru|TypeError:Converting circular stru|TypeError:Do not know how to seria|string:[{"a":"1970-01-01T00:00:00.000Z","b":"b!","c":"z","d":3}]|string:[{"b":2}]|string:[{"b":2}]|string:[1,null,3]|string:[{"a":1,"c":3},{"a":1,"c":3,"z":1}]|string:["p","<7f>\u001f"]|string:[{"a":"x","b":1},"y",2]|string:[{"a":1,"b":"x\"y","c":null},{"a":0,"b":"<2028><e9>"},{"a":null,"b":"12345678\\"},{"a":1.5,"b":"12345\n78","c":[1,"2",{"a":1,"b":2,"c":{}}]}]|string:[~{~"a": 1,~"b": [~2~]~},~3,~"s",~true,~null,~null,~null,~null~]|TypeError:Converting circular stru|TypeError:Converting circular stru|TypeError:Do not know how to seria|string:[{"a":"1970-01-01T00:00:00.000Z","b":"b!","c":"z","d":3}]|string:[{"b":2}]|string:[{"b":2}]|string:[1,null,3]|string:[{"a":1,"c":3},{"a":1,"c":3,"z":1}]|string:["p","<7f>\u001f"]|string:[{"a":"x","b":1},"y",2]#
+
+==== js split of text that is not ASCII
+var s = 'ä--b---€\u{1F600}--\u{100001}-', r = [s.split('--').join('|'), s.split('--', 2).length, s.split('€').length, s.split('\u{1F600}').map(function (x) { return x.length; }).join(), s.split('\uDE00')[0].length, s.split('-').length, 'aäaäa'.split('äa').join('|'), 'ä'.split('ä').length];
+var long = ''; for (var i = 0; i < 20000; i++) long += 'ö' + i + '\u0001'; r.push(long.split('\u0001').length); r.join(';')
+----
+ä|b|-€😀|􀀁-;2;2;8,5;9;9;a||;2;20001
