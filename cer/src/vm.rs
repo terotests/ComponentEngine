@@ -168,7 +168,9 @@ pub struct Vm {
     pub lbig_rc: Vec<Rc<String>>,
     pub lbig_h: Vec<int>,
     pub protos: Vec<Proto>,
-    pub atoms: HashMap<String, int>,
+    /// the compilers' table of the atoms, one item (moved out while a
+    /// compile has it: tab_take, tab_give)
+    pub tab: Vec<AtomTab>,
     pub atom_names: Vec<String>,
     /// intern's cache: atom by a hash of the text, -1 for none
     pub atom_cache: Vec<int>,
@@ -176,13 +178,13 @@ pub struct Vm {
     /// of format + intern): open addressing, keys stored as index + 1 (0 is
     /// empty), the atom beside each
     pub idx_keys: Vec<int>,
-    /// index atoms made by index_atom that are not in `atoms` yet (intern
-    /// finds them through the index table); atoms_sync puts them there
+    /// atoms that are not in the compilers' table yet; tab_take puts them
+    /// there
     pub idx_pending: Vec<int>,
     /// intern's own table over atom_names[0..fa_seen]: open addressing
     /// (atom ids, -1 empty) by str_hash, atom_hash[a] each name's hash (-1
     /// for an index atom left to the index table); new atoms go into
-    /// `atoms` (the compilers' map) through idx_pending and atoms_sync
+    /// the compilers' table through idx_pending and tab_take
     pub fa_tab: Vec<int>,
     pub atom_hash: Vec<int>,
     pub fa_seen: int,
@@ -810,7 +812,7 @@ impl Vm {
             lbig_rc: Vec::new(),
             lbig_h: Vec::new(),
             protos: Vec::new(),
-            atoms: HashMap::new(),
+            tab: Vec::new(),
             atom_cache: Vec::new(),
             idx_keys: Vec::new(),
             idx_pending: Vec::new(),
@@ -2914,24 +2916,42 @@ impl Vm {
             }
             a += 1;
         }
-        match self.atoms.get(s) {
+        if self.tab.is_empty() {
+            return -1;
+        }
+        match self.tab[0].ids.get(s) {
             Some(x) => *x,
             None => -1,
         }
     }
 
-    /// Puts the index atoms only the index table knows into `atoms` (before
-    /// a compiler gets a copy of it).
-    pub fn atoms_sync(&mut self) {
+    /// The compilers' table, with every atom there is, for a compile, which
+    /// gives it back (tab_give), also when it failed: moved, not copied (a
+    /// lazy function's compile is not a copy of every name the engine
+    /// knows).
+    pub fn tab_take(&mut self) -> AtomTab {
+        let mut t = match self.tab.pop() {
+            Some(x) => x,
+            None => AtomTab::new(),
+        };
         let n = self.idx_pending.len();
         let mut j: usize = 0;
         while j < n {
             let a = self.idx_pending[j];
             let name = self.atom_names[a as usize].clone();
-            self.atoms.insert(name, a);
+            t.ids.insert(name, a);
             j += 1;
         }
         self.idx_pending.clear();
+        names_out(&mut self.atom_names, &mut t.names);
+        t
+    }
+
+    /// The table back, and the names the compile added.
+    pub fn tab_give(&mut self, t: AtomTab) {
+        let mut t = t;
+        names_back(&mut self.atom_names, &mut t.names);
+        self.tab.push(t);
     }
 
     /// The name of atom `a` as a string value, shared.
@@ -10981,27 +11001,35 @@ pub fn arith_num(code: int, x: double, y: double) -> double {
 /// doubling: a JsObj is big and most of a doubled table would stay empty.
 /// `v`'s items, `v` left empty. Rust: `v` takes `spare`'s buffer and the
 /// items keep theirs (no copy); the other targets copy them.
-/// Vm.atoms for a compile, which gives them back (Rust: moved, not copied:
-/// a lazy function's compile is not a copy of every name the engine knows).
+/// Vm.atom_names for a compile (AtomTab.names). Rust: moved there and back.
+/// The other targets have no move, so the table keeps its own list and only
+/// the names one side is missing are copied.
 #[ranger::target(rust)]
-pub fn take_atoms(m: &mut HashMap<String, int>) -> HashMap<String, int> {
-    std::mem::take(m)
+fn names_out(vm: &mut Vec<String>, tab: &mut Vec<String>) {
+    *tab = std::mem::take(vm);
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
-pub fn take_atoms(m: &mut HashMap<String, int>) -> HashMap<String, int> {
-    m.clone()
+fn names_out(vm: &mut Vec<String>, tab: &mut Vec<String>) {
+    let mut k = tab.len();
+    while k < vm.len() {
+        tab.push(vm[k].clone());
+        k += 1;
+    }
 }
 
-/// Vm.atom_names for a compile, as take_atoms.
 #[ranger::target(rust)]
-pub fn take_names(v: &mut Vec<String>) -> Vec<String> {
-    std::mem::take(v)
+fn names_back(vm: &mut Vec<String>, tab: &mut Vec<String>) {
+    *vm = std::mem::take(tab);
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
-pub fn take_names(v: &mut Vec<String>) -> Vec<String> {
-    v.clone()
+fn names_back(vm: &mut Vec<String>, tab: &mut Vec<String>) {
+    let mut k = vm.len();
+    while k < tab.len() {
+        vm.push(tab[k].clone());
+        k += 1;
+    }
 }
 
 /// When `s` (long) is the end of `prev`, whose units are the last

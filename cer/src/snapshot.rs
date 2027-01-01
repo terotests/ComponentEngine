@@ -537,7 +537,7 @@ fn restore_as(vm: &mut Vm, text: &str, check: bool, keep_tables: bool) -> bool {
         strs.push(v);
         i += 1;
     }
-    vm.atoms = HashMap::new();
+    vm.tab = Vec::new();
     vm.idx_pending = Vec::new();
     vm.fa_tab = Vec::new();
     vm.atom_hash = Vec::new();
@@ -555,7 +555,7 @@ fn restore_as(vm: &mut Vm, text: &str, check: bool, keep_tables: bool) -> bool {
     i = 0;
     while i < na && !r.bad {
         let a = get_str(&mut r, &texts);
-        vm.atoms.insert(a.clone(), i);
+        vm.idx_pending.push(i);
         vm.atom_names.push(a);
         i += 1;
     }

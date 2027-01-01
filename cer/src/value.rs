@@ -1438,6 +1438,42 @@ pub struct Op {
     pub c: i32,
 }
 
+/// The compilers' table of atoms: the id of a name, and the names by id.
+pub struct AtomTab {
+    pub ids: HashMap<String, int>,
+    pub names: Vec<String>,
+}
+
+impl AtomTab {
+    pub fn new() -> AtomTab {
+        AtomTab { ids: HashMap::new(), names: Vec::new() }
+    }
+
+    /// A table of `names`, each its index.
+    pub fn of(names: Vec<String>) -> AtomTab {
+        let mut ids: HashMap<String, int> = HashMap::new();
+        let mut i: int = 0;
+        for n in names.iter() {
+            ids.insert(n.clone(), i);
+            i += 1;
+        }
+        AtomTab { ids: ids, names: names }
+    }
+
+    /// The atom of `s`, made when there is none.
+    pub fn atom(&mut self, s: &str) -> int {
+        match self.ids.get(s) {
+            Some(a) => *a,
+            None => {
+                let a = self.names.len() as int;
+                self.names.push(String::from(s));
+                self.ids.insert(String::from(s), a);
+                a
+            }
+        }
+    }
+}
+
 pub struct Proto {
     /// the stack bytecode; empty while `packed` holds it (pack_code)
     pub code: Vec<Op>,

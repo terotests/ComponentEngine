@@ -560,8 +560,7 @@ pub struct PComp {
     src_rc: Rc<String>,
     pub error: String,
 
-    pub atoms: HashMap<String, int>,
-    pub atom_names: Vec<String>,
+    pub tab: AtomTab,
     pub protos: Vec<Proto>,
     pub proto_base: int,
     pub local_program: bool,
@@ -737,12 +736,12 @@ pub struct PComp {
 }
 
 impl PComp {
-    pub fn new(src: &str, atoms: HashMap<String, int>, atom_names: Vec<String>, proto_base: int) -> PComp {
-        PComp::new_syntax(src, atoms, atom_names, proto_base, false, "", "")
+    pub fn new(src: &str, tab: AtomTab, proto_base: int) -> PComp {
+        PComp::new_syntax(src, tab, proto_base, false, "", "")
     }
 
     /// `new`, its JSX read as the factory's calls (crate::lexer::lexer_for).
-    pub fn new_syntax(src: &str, atoms: HashMap<String, int>, atom_names: Vec<String>, proto_base: int, jsx: bool, factory: &str, fragment: &str) -> PComp {
+    pub fn new_syntax(src: &str, tab: AtomTab, proto_base: int, jsx: bool, factory: &str, fragment: &str) -> PComp {
         let mut lx = lexer_for(src, jsx, factory, fragment);
         let mut c = PComp {
             sp0: crate::vm::native_sp(),
@@ -761,8 +760,7 @@ impl PComp {
             seq: 0,
             src_rc: Rc::new(String::from(src)),
             error: String::new(),
-            atoms: atoms,
-            atom_names: atom_names,
+            tab: tab,
             protos: Vec::new(),
             proto_base: proto_base,
             local_program: false,
@@ -1042,15 +1040,7 @@ impl PComp {
     }
 
     pub fn atom(&mut self, s: &str) -> int {
-        match self.atoms.get(s) {
-            Some(a) => *a,
-            None => {
-                let a = self.atom_names.len() as int;
-                self.atom_names.push(String::from(s));
-                self.atoms.insert(String::from(s), a);
-                a
-            }
-        }
+        self.tab.atom(s)
     }
 
     // =====================================================================
@@ -10398,14 +10388,8 @@ pub fn compile_script_lazy(src: &str, ts: bool, jsx: bool, factory: &str, fragme
 }
 
 fn compile_unit_full(src: &str, ts: bool, jsx: bool, factory: &str, fragment: &str, imports: bool, lazy_toks: int) -> crate::unit::Unit {
-    let names = crate::vm::first_atoms();
-    let mut atoms: HashMap<String, int> = HashMap::new();
-    let mut i: int = 0;
-    for n in names.iter() {
-        atoms.insert(n.clone(), i);
-        i += 1;
-    }
-    let mut c = PComp::new_syntax(src, atoms, names, 0, jsx, factory, fragment);
+    let tab = AtomTab::of(crate::vm::first_atoms());
+    let mut c = PComp::new_syntax(src, tab, 0, jsx, factory, fragment);
     c.ts = ts;
     c.script_imports = imports;
     c.lazy_toks = lazy_toks;
@@ -10415,7 +10399,7 @@ fn compile_unit_full(src: &str, ts: bool, jsx: bool, factory: &str, fragment: &s
         u.error = if c.error.is_empty() { String::from("SyntaxError") } else { c.error.clone() };
         return u;
     }
-    u.atom_names = c.atom_names;
+    u.atom_names = c.tab.names;
     u.protos = c.protos;
     u.entry = entry;
     u.source = String::from(src);
