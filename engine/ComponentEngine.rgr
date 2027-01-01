@@ -42274,28 +42274,28 @@ class ComponentEngine {
     ; NOT delegated. RgText.utf8ByteOfUnit is a DIFFERENT function despite the
     ; resemblance: it answers a UTF-8 byte offset on every target, while this
     ; answers "the offset this target's own string search reports", which is
-    ; code units on es6 and bytes elsewhere. The engine wants the target-relative
+    ; code units on es6, code points on Python and bytes elsewhere. The engine wants the target-relative
     ; one, because it hands the result to native indexOf. Both are correct; only
     ; one belongs in a portable library. See lib/core/README.md.
     fn cuByteOf:int (s:string u:int) {
         def n:int (strlen s)
         if (u <= 0) { return 0 }
-        ; The code-point target indexes its own strings by character, but its
-        ; native string SEARCH answers in bytes -- so this bridge is needed
-        ; there too. Reading it as a plain passthrough is what made
-        ; `'a日b'.indexOf('b')` answer 4.
+        ; The code-point target (Python) indexes its strings by character,
+        ; and its native search (`find` / `rfind`) answers in characters too,
+        ; so the offset is the number of CODE POINTS before unit `u`. Only an
+        ; astral character, one point but two units, makes the two differ.
+        ; (This used to count UTF-8 bytes, which `rfind` never reports:
+        ; `'héllo'.lastIndexOf('l')` answered 2.)
         if (this.unitsArePoints()) {
             def p:int 0
             def units:int 0
-            def bytes:int 0
             while (p < n) {
-                if (units >= u) { return bytes }
+                if (units >= u) { return p }
                 def cp:int (charAt s p)
                 if (cp > 65535) { units = (units + 2) } { units = (units + 1) }
-                bytes = (bytes + (this.utf8WidthOf(cp)))
                 p = (p + 1)
             }
-            return bytes
+            return n
         }
         if (false == (this.unitsAreBytes())) {
             if (u > n) { return n }
@@ -42326,17 +42326,17 @@ class ComponentEngine {
     ; NOT delegated, for the same reason as cuByteOf above: the engine needs the
     ; target-relative inverse, RgText.unitOfUtf8Byte is the UTF-8 one.
     fn cuIndexOfByte:int (s:string byteIdx:int) {
+        ; On the code-point target the native search answered in CODE POINTS
+        ; (see cuByteOf), so count the units of that many characters.
         if (this.unitsArePoints()) {
             if (byteIdx <= 0) { return byteIdx }
             def n:int (strlen s)
             def p:int 0
             def units:int 0
-            def bytes:int 0
             while (p < n) {
-                if (bytes >= byteIdx) { return units }
+                if (p >= byteIdx) { return units }
                 def cp:int (charAt s p)
                 if (cp > 65535) { units = (units + 2) } { units = (units + 1) }
-                bytes = (bytes + (this.utf8WidthOf(cp)))
                 p = (p + 1)
             }
             return units

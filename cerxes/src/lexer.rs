@@ -40,6 +40,8 @@ pub struct Tok {
     /// what a `(` or `)` did to the lexer's parentheses (PAREN_*), so that
     /// a rewind can undo it
     pub paren: int,
+    /// a punctuator's index (Lexer.punct_text), -1 for other tokens
+    pub punct: int,
 }
 
 pub const PAREN_NONE: int = 0;
@@ -61,6 +63,7 @@ impl Tok {
             start: 0,
             end: -1,
             paren: PAREN_NONE,
+            punct: -1,
         }
     }
 }
@@ -99,7 +102,8 @@ pub struct Lexer {
     parens: Vec<bool>,
     /// the previous token was one of those keywords
     paren_keyword: bool,
-    puncts: Vec<String>,
+    pbytes: String,
+    pstart: Vec<int>,
     /// by a punctuator's first byte (below 128) the first in `puncts` that
     /// starts with it, and for each the next one that does: -1 for none
     pfirst: Vec<int>,
@@ -121,6 +125,13 @@ pub struct Lexer {
     /// where a word `of` just ended (-1 none): `of<T>(` right after it is
     /// a method's type parameters (`static of<T>()`), not an element
     of_end: int,
+    /// the native stack where reading began (stack_deeper_than)
+    pub sp0: int,
+    /// punctuators given by index only (Tok.punct), without their text
+    pub lean: bool,
+    /// inside a substitution's scan for its `}`: a template read there is
+    /// dropped, so its substitutions' text is not copied
+    scanning: int,
 }
 
 /// The next token (pcomp reads them one at a time, never all of them as
@@ -211,6 +222,75 @@ fn punct_nexts() -> Vec<int> {
     next
 }
 
+/// The punctuators one after another, and where each starts (one more
+/// entry: the end).
+fn punct_bytes() -> String {
+    let ps = puncts();
+    let mut out = String::new();
+    for p in ps.iter() {
+        out.push_str(p.as_str());
+    }
+    out
+}
+
+fn punct_starts() -> Vec<int> {
+    let ps = puncts();
+    let mut out: Vec<int> = Vec::new();
+    let mut at: int = 0;
+    for p in ps.iter() {
+        out.push(at);
+        at += p.as_bytes().len() as int;
+    }
+    out.push(at);
+    out
+}
+
+/// Rust: the tables are built once per thread (a lexer is made for every
+/// function compiled at its first call).
+#[ranger::target(rust)]
+fn lex_pbytes() -> String {
+    thread_local! { static T: String = punct_bytes(); }
+    T.with(|t| t.clone())
+}
+
+#[ranger::target(rust)]
+fn lex_pstart() -> Vec<int> {
+    thread_local! { static T: Vec<int> = punct_starts(); }
+    T.with(|t| t.clone())
+}
+
+#[ranger::target(rust)]
+fn lex_pfirst() -> Vec<int> {
+    thread_local! { static T: Vec<int> = punct_firsts(); }
+    T.with(|t| t.clone())
+}
+
+#[ranger::target(rust)]
+fn lex_pnext() -> Vec<int> {
+    thread_local! { static T: Vec<int> = punct_nexts(); }
+    T.with(|t| t.clone())
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+fn lex_pbytes() -> String {
+    punct_bytes()
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+fn lex_pstart() -> Vec<int> {
+    punct_starts()
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+fn lex_pfirst() -> Vec<int> {
+    punct_firsts()
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+fn lex_pnext() -> Vec<int> {
+    punct_nexts()
+}
+
 fn puncts() -> Vec<String> {
     let list = vec![
         ">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==", "!=", "<=", ">=",
@@ -225,8 +305,27 @@ fn puncts() -> Vec<String> {
     out
 }
 
+// indexes in puncts() of the punctuators read_token looks for
+const PI_QDOT: int = 19;
+const PI_INC: int = 20;
+const PI_DEC: int = 21;
+const PI_RBRACE: int = 34;
+const PI_LPAREN: int = 35;
+const PI_RPAREN: int = 36;
+const PI_RBRACK: int = 38;
+const PI_DOT: int = 56;
+
 /// Keywords after which a `/` starts a regular expression.
 fn regex_after_word(w: &str) -> bool {
+    let n = w.as_bytes().len();
+    if n < 2 || n > 10 {
+        return false;
+    }
+    // (their first letters: a c d e i n o r t v y)
+    let b = w.as_bytes()[0] as int;
+    if b < 97 || b > 121 || b == 98 || b == 102 || b == 103 || b == 104 || b == 106 || b == 107 || b == 108 || b == 109 || b == 112 || b == 113 || b == 115 || b == 117 || b == 119 || b == 120 {
+        return false;
+    }
     w == "return"
         || w == "typeof"
         || w == "instanceof"
@@ -243,11 +342,9 @@ fn regex_after_word(w: &str) -> bool {
         || w == "await"
 }
 
+/// A lone surrogate escape (\uD83D) keeps its unit (jsstr::push_cp).
 pub fn push_code_point(out: &mut String, cp: int) {
-    match char::from_u32(cp as u32) {
-        Some(c) => out.push(c),
-        None => out.push('\u{fffd}'),
-    }
+    crate::jsstr::push_code(out, cp);
 }
 
 impl Lexer {
@@ -261,9 +358,10 @@ impl Lexer {
             regex_ok: true,
             parens: Vec::new(),
             paren_keyword: false,
-            puncts: puncts(),
-            pfirst: punct_firsts(),
-            pnext: punct_nexts(),
+            pbytes: lex_pbytes(),
+            pstart: lex_pstart(),
+            pfirst: lex_pfirst(),
+            pnext: lex_pnext(),
             jsx: false,
             jsx_factory: String::from("__jsx"),
             jsx_fragment: String::from("__jsxFragment"),
@@ -272,7 +370,46 @@ impl Lexer {
             type_stage: 0,
             type_depth: 0,
             of_end: -1,
+            sp0: crate::vm::native_sp(),
+            lean: false,
+            scanning: 0,
         }
+    }
+
+    /// Punctuator `ki`'s text.
+    pub fn punct_text(&self, ki: int) -> String {
+        let a = self.pstart[ki as usize] as usize;
+        let k1 = (ki + 1) as usize;
+        let b = self.pstart[k1] as usize;
+        String::from(&self.pbytes[a..b])
+    }
+
+    /// Punctuator `ki` is `w`.
+    fn punct_is(&self, ki: int, w: &str) -> bool {
+        let a = self.pstart[ki as usize];
+        let k1 = (ki + 1) as usize;
+        let b = self.pstart[k1];
+        let n = w.as_bytes().len() as int;
+        if b - a != n {
+            return false;
+        }
+        let mut j: int = 0;
+        while j < n {
+            let aj = (a + j) as usize;
+            if self.pbytes.as_bytes()[aj] != w.as_bytes()[j as usize] {
+                return false;
+            }
+            j += 1;
+        }
+        true
+    }
+
+    /// A token's text is `w` (a punctuator given by index too).
+    fn tok_text_is(&self, t: &Tok, w: &str) -> bool {
+        if t.punct >= 0 && t.text.is_empty() {
+            return self.punct_is(t.punct, w);
+        }
+        t.text.as_str() == w
     }
 
     pub fn at(&self, i: int) -> char {
@@ -472,7 +609,8 @@ impl Lexer {
             self.regex_ok = regex_after_word(t.text.as_str()) && !t.escaped && !self.after_dot;
             self.after_dot = false;
             let w = t.text.as_str();
-            self.paren_keyword = !t.escaped && (w == "if" || w == "while" || w == "for" || w == "with");
+            let w0 = if w.is_empty() { 0 } else { w.as_bytes()[0] as int };
+            self.paren_keyword = !t.escaped && (w0 == 105 || w0 == 119 || w0 == 102) && (w == "if" || w == "while" || w == "for" || w == "with");
             return t;
         }
         if c == '#' && (is_id_start(self.at(self.pos + 1)) || self.at(self.pos + 1) == '\\') {
@@ -512,12 +650,17 @@ impl Lexer {
         let mut k: int = if c0 < 128 { self.pfirst[c0 as usize] } else { -1 };
         while k >= 0 {
             let ki = k as usize;
+            let k_here = k;
             k = self.pnext[ki];
-            let plen = self.puncts[ki].as_bytes().len() as int;
+            let pa = self.pstart[ki];
+            let ki1 = ki + 1;
+            let pb = self.pstart[ki1];
+            let plen = pb - pa;
             let mut ok = true;
             let mut j: int = 1;
             while j < plen {
-                if (self.at(self.pos + j) as int) != (self.puncts[ki].as_bytes()[j as usize] as int) {
+                let pj = (pa + j) as usize;
+                if (self.at(self.pos + j) as int) != (self.pbytes.as_bytes()[pj] as int) {
                     ok = false;
                     break;
                 }
@@ -531,19 +674,15 @@ impl Lexer {
                 }
             }
             if ok {
-                let p = self.puncts[ki].clone();
                 let mut t = Tok::new(T_PUNCT, line, nl);
                 self.pos += plen;
-                let s = p.as_str();
-                self.after_dot = s == "." || s == "?.";
-                self.regex_ok = !(s == ")" || s == "]" || s == "}" || s == "++" || s == "--");
-                if s == "}" {
-                    self.regex_ok = true;
-                }
-                if s == "(" {
+                t.punct = k_here;
+                self.after_dot = k_here == PI_DOT || k_here == PI_QDOT;
+                self.regex_ok = !(k_here == PI_RPAREN || k_here == PI_RBRACK || k_here == PI_INC || k_here == PI_DEC);
+                if k_here == PI_LPAREN {
                     self.parens.push(keyword);
                     t.paren = PAREN_OPEN;
-                } else if s == ")" {
+                } else if k_here == PI_RPAREN {
                     let n = self.parens.len();
                     if n == 0 {
                         t.paren = PAREN_CLOSE_EXTRA;
@@ -557,7 +696,9 @@ impl Lexer {
                         self.parens.pop();
                     }
                 }
-                t.text = p;
+                if !self.lean {
+                    t.text = self.punct_text(k_here);
+                }
                 return t;
             }
         }
@@ -603,7 +744,24 @@ impl Lexer {
     }
 
     fn read_ident(&mut self, escaped: &mut bool) -> String {
-        let mut s = String::new();
+        // most names: ASCII letters, digits, `_` and `$` up to the end, read
+        // into a string of their length at once
+        let n = self.src.len() as int;
+        let mut e = self.pos;
+        while e < n {
+            let c = self.src[e as usize];
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' {
+                e += 1;
+            } else {
+                break;
+            }
+        }
+        let ne = e - self.pos;
+        let mut s = str_with_cap(ne);
+        while self.pos < e {
+            s.push(self.src[self.pos as usize]);
+            self.pos += 1;
+        }
         loop {
             let c = self.cur();
             if c == '\\' && self.at(self.pos + 1) == 'u' {
@@ -632,6 +790,12 @@ impl Lexer {
                 continue;
             }
             break;
+        }
+        if s.is_empty() {
+            // a `\` that starts no escape: step over it, or the lexer
+            // reads the same empty name forever
+            self.fail("Invalid or unexpected token");
+            self.pos += 1;
         }
         s
     }
@@ -702,6 +866,47 @@ impl Lexer {
                 }
                 raw.push_str("octal");
                 return v;
+            }
+        }
+        // a plain decimal of at most 15 digits (`12`, `0.5`, `.25`): its
+        // value at once, exact (mantissa below 2^53, divided by an exact
+        // power of ten up to 1e22: one correctly rounded division)
+        if !(c == '0' && nx >= '0' && nx <= '9') {
+            let mut k = self.pos;
+            let mut m: double = 0.0;
+            let mut nd: int = 0;
+            let mut nf: int = 0;
+            while self.at(k) >= '0' && self.at(k) <= '9' {
+                m = m * 10.0 + (((self.at(k) as int) - 48) as double);
+                nd += 1;
+                k += 1;
+            }
+            let mut dot = false;
+            if self.at(k) == '.' {
+                dot = true;
+                k += 1;
+                while self.at(k) >= '0' && self.at(k) <= '9' {
+                    m = m * 10.0 + (((self.at(k) as int) - 48) as double);
+                    nd += 1;
+                    nf += 1;
+                    k += 1;
+                }
+            }
+            let e = self.at(k);
+            let plain = nd > 0 && nd <= 15 && e != '_' && e != 'e' && e != 'E' && e != 'n' && !(dot && nf == 0 && e == '.');
+            if plain {
+                self.pos = k;
+                self.check_after_number();
+                if nf == 0 {
+                    return m;
+                }
+                let mut p10: double = 1.0;
+                let mut j: int = 0;
+                while j < nf {
+                    p10 = p10 * 10.0;
+                    j += 1;
+                }
+                return m / p10;
             }
         }
         let mut text = String::new();
@@ -891,7 +1096,12 @@ impl Lexer {
                 self.read_escape(&mut s, false, octal);
                 continue;
             }
-            s.push(c);
+            // a character among the lone-surrogate stand-ins as its two units
+            if (c as int) >= crate::jsstr::LONE {
+                push_code_point(&mut s, c as int);
+            } else {
+                s.push(c);
+            }
             self.pos += 1;
         }
         s
@@ -1020,6 +1230,12 @@ impl Lexer {
         let mut x = TokX::new();
         self.pos += 1;
         let n = self.src.len() as int;
+        if crate::vm::stack_deeper_than(self.sp0, crate::vm::parse_stack_budget()) {
+            // templates nested in substitutions, read recursively
+            self.fail("Maximum call stack size exceeded");
+            self.pos = n;
+            return;
+        }
         let mut cur = String::new();
         let mut ok = true;
         let mut start = self.pos;
@@ -1062,6 +1278,11 @@ impl Lexer {
                 self.paren_keyword = false;
                 let mut depth = 0;
                 let mut to = n;
+                // the templates read on the way are read again with the
+                // substitution: their extras go (kept, a template nested n
+                // deep would hold n copies of the text below it)
+                let xs_mark = self.xs.len();
+                self.scanning += 1;
                 loop {
                     let tok = self.next_token();
                     if tok.kind == T_ERROR {
@@ -1073,9 +1294,9 @@ impl Lexer {
                         break;
                     }
                     if tok.kind == T_PUNCT {
-                        if tok.text.as_str() == "{" || tok.text.as_str() == "${" {
+                        if self.tok_text_is(&tok, "{") || tok.text.as_str() == "${" {
                             depth += 1;
-                        } else if tok.text.as_str() == "}" {
+                        } else if self.tok_text_is(&tok, "}") {
                             if depth == 0 {
                                 to = tok.start;
                                 break;
@@ -1084,6 +1305,8 @@ impl Lexer {
                         }
                     }
                 }
+                self.scanning -= 1;
+                self.xs.truncate(xs_mark);
                 self.regex_ok = saved_regex;
                 self.paren_keyword = saved_kw;
                 self.parens = saved_parens;
@@ -1095,7 +1318,7 @@ impl Lexer {
                     self.pos = from;
                     self.line = from_line;
                     e = self.substitution_chars();
-                } else {
+                } else if self.scanning == 0 {
                     let mut k = from;
                     while k < to {
                         e.push(self.src[k as usize]);
@@ -1283,9 +1506,9 @@ impl Lexer {
                 return;
             }
             if t.kind == T_PUNCT {
-                if t.text.as_str() == "{" {
+                if self.tok_text_is(&t, "{") {
                     depth += 1;
-                } else if t.text.as_str() == "}" {
+                } else if self.tok_text_is(&t, "}") {
                     depth -= 1;
                 }
             }
@@ -1676,6 +1899,17 @@ pub fn decode_entities(s: &str) -> String {
         i += 1;
     }
     out
+}
+
+/// An empty string with room for `n` bytes (Rust; others grow as needed).
+#[ranger::target(rust)]
+fn str_with_cap(n: int) -> String {
+    String::with_capacity(n as usize)
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+fn str_with_cap(_n: int) -> String {
+    String::new()
 }
 
 /// Rust: the token buffer grows by a quarter (at least 256 tokens), not by

@@ -19,6 +19,10 @@
 //   sandbox/           the sandbox demo: four CErXes engines (wasm/cerxes.wasm)
 //                      running endless programs in time slices on the page,
 //                      in Web Workers or in iframes
+//   jetstream/         JetStream 3's JavaScript benchmarks (jetstream/update.mjs
+//                      fetches them from WebKit/JetStream at a pinned revision)
+//   travel/            the travelling-engine demo: snapshot speed, and one
+//                      query over hosts in Web Workers three ways
 //
 // A step whose toolchain is missing is skipped and its engine marked
 // unavailable, unless --strict (CI) makes that a failure.
@@ -29,6 +33,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { REPO, rgrc } from "../scripts/compiler.mjs";
 
@@ -39,11 +44,11 @@ const args = process.argv.slice(2);
 const strict = args.includes("--strict");
 const skip = new Set((args.find((a) => a.startsWith("--skip=")) || "--skip=").slice(7).split(",").filter(Boolean));
 
-const ENGINES = ["native", "cer-wasm", "cerxes-wasm", "cerxes-stack", "cerxes-small", "cerxes-jit", "quickjs", "hermes", "spidermonkey", "cer-js"];
+const ENGINES = ["native", "cer-wasm", "cerxes-wasm", "cerxes-stack", "cerxes-small", "cerxes-jit", "cerxes-slices", "cerxes-moving", "quickjs", "quickjs-wasi", "porffor", "hermes", "spidermonkey", "cer-js"];
 // the WebAssembly file each engine loads, for its size; the CErXes variants
 // stand on the step that builds their file
-const WASM = { "cer-wasm": "cer.wasm", "cerxes-wasm": "cerxes.wasm", "cerxes-stack": "cerxes.wasm", "cerxes-small": "cerxes-small.wasm", "cerxes-jit": "cerxes-jit.wasm", hermes: "hermes.wasm", spidermonkey: "spidermonkey.wasm" };
-const STEP = { "cerxes-stack": "cerxes-wasm" };
+const WASM = { "cer-wasm": "cer.wasm", "cerxes-wasm": "cerxes.wasm", "cerxes-stack": "cerxes.wasm", "cerxes-small": "cerxes-small.wasm", "cerxes-jit": "cerxes-jit.wasm", "cerxes-slices": "cerxes.wasm", "cerxes-moving": "cerxes.wasm", "quickjs-wasi": "quickjs-wasi.wasm", hermes: "hermes.wasm", spidermonkey: "spidermonkey.wasm" };
+const STEP = { "cerxes-stack": "cerxes-wasm", "cerxes-slices": "cerxes-wasm", "cerxes-moving": "cerxes-wasm" };
 const status = {}; // id -> { available, reason, size }
 
 function log(s) {
@@ -69,6 +74,24 @@ function step(id, fn) {
   const t = Date.now();
   try {
     fn();
+    log(`ok ${id} (${((Date.now() - t) / 1000).toFixed(1)} s)`);
+  } catch (e) {
+    const reason = String(e.message || e).split("\n")[0];
+    status[id] = { available: false, reason };
+    log(`!! ${id}: ${e.message || e}`);
+    if (strict) process.exit(1);
+  }
+}
+
+async function stepAsync(id, fn) {
+  if (skip.has(id)) {
+    status[id] = { available: false, reason: "skipped in this build" };
+    log(`-- ${id}: skipped`);
+    return;
+  }
+  const t = Date.now();
+  try {
+    await fn();
     log(`ok ${id} (${((Date.now() - t) / 1000).toFixed(1)} s)`);
   } catch (e) {
     const reason = String(e.message || e).split("\n")[0];
@@ -201,6 +224,15 @@ if (skip.has("spidermonkey")) {
   });
 }
 
+// ---- QuickJS-NG for WASI ----------------------------------------------------
+// The quickjs-wasi npm package ships its wasm32-wasi binary; the adapter
+// fetches it next to the others.
+
+step("quickjs-wasi", () => {
+  const pkg = path.dirname(createRequire(import.meta.url).resolve("quickjs-wasi/package.json"));
+  fs.copyFileSync(path.join(pkg, "quickjs.wasm"), path.join(DIST, "wasm", "quickjs-wasi.wasm"));
+});
+
 // ---- the page and one worker per engine -----------------------------------
 
 const esbuild = await import("esbuild");
@@ -208,11 +240,25 @@ const stub = path.join(SRC, "stubs/node.js");
 fs.mkdirSync(path.dirname(stub), { recursive: true });
 fs.writeFileSync(stub, "// The Node modules the JS builds mention; nothing calls them in a page.\nexport default {};\n");
 
+// Porffor's compiler imports its parser by a computed name (acorn, or one
+// picked by an option, from esm.sh on a page); a worker bundle takes acorn.
+const porfforParser = {
+  name: "porffor-parser",
+  setup(b) {
+    b.onLoad({ filter: /porffor[\\/]compiler[\\/]parse\.js$/ }, (args) => {
+      const text = fs.readFileSync(args.path, "utf8");
+      const call = "(await import((globalThis.document ? 'https://esm.sh/' : '') + parser))";
+      if (!text.includes(call)) throw new Error("porffor parse.js: parser import not found");
+      return { contents: text.replace(call, '(await import("acorn"))'), loader: "js" };
+    });
+  },
+};
+
 for (const id of ENGINES) {
   if (STEP[id] && status[STEP[id]]) status[id] = status[STEP[id]];
   if (status[id] && !status[id].available) continue;
-  step("bundle " + id, () => {
-    const r = esbuild.buildSync({
+  await stepAsync("bundle " + id, async () => {
+    const r = await esbuild.build({
       stdin: {
         contents: `import engine from "./engines/${id}.js";\nimport { serve } from "./worker.js";\nserve(engine);\n`,
         resolveDir: SRC,
@@ -222,9 +268,14 @@ for (const id of ENGINES) {
       format: "esm",
       platform: "browser",
       target: "es2022",
-      minify: true,
+      minifyWhitespace: true,
+      minifySyntax: true,
+      // Porffor's precompiled builtins are strings it evals, naming the
+      // module's own bindings: those names have to stay
+      minifyIdentifiers: id !== "porffor",
       legalComments: "eof",
-      alias: { fs: stub, path: stub, child_process: stub, os: stub, crypto: stub },
+      alias: { fs: stub, path: stub, child_process: stub, os: stub, crypto: stub, "node:fs": stub, "node:child_process": stub },
+      plugins: [porfforParser],
       outfile: path.join(DIST, "workers", id + ".js"),
       logLevel: "silent",
     });
@@ -295,9 +346,43 @@ if (!status["cerxes-wasm"]) {
   log("-- sandbox demo: not built (" + status["cerxes-wasm"].reason + ")");
 }
 
+// The travelling-engine demo (travel/): hosts in Web Workers passing CErXes
+// engines, or only their data, between them as text; it loads wasm/cerxes.wasm.
+if (!status["cerxes-wasm"]) {
+  step("bundle travel", () => {
+    const TR_SRC = path.join(SRC, "travel");
+    const TR_DIST = path.join(DIST, "travel");
+    fs.mkdirSync(TR_DIST, { recursive: true });
+    for (const entry of ["main.js", "host.js"]) {
+      const r = esbuild.buildSync({
+        entryPoints: [path.join(TR_SRC, entry)],
+        bundle: true,
+        format: "esm",
+        platform: "browser",
+        target: "es2022",
+        minify: true,
+        legalComments: "eof",
+        outfile: path.join(TR_DIST, entry),
+        logLevel: "silent",
+      });
+      if (r.errors.length) throw new Error(r.errors.map((e) => e.text).join("\n"));
+    }
+    for (const f of ["index.html", "travel.css"]) fs.copyFileSync(path.join(TR_SRC, f), path.join(TR_DIST, f));
+  });
+} else {
+  log("-- travel demo: not built (" + status["cerxes-wasm"].reason + ")");
+}
+
 // The zoo ranking's material (zoo/update.mjs refreshes it): Octane suites,
 // conformance tests, zoo.js.org's published results.
 fs.cpSync(path.join(HERE, "zoo"), path.join(DIST, "zoo"), { recursive: true, filter: (f) => !f.endsWith(".mjs") });
+
+// JetStream 3's JavaScript benchmarks for the "JetStream 3" tab: fetched at
+// a pinned revision (a sparse checkout in jetstream/JetStream, git ignored)
+// and written to dist/jetstream by jetstream/update.mjs.
+step("jetstream", () => {
+  log(run(process.execPath, [path.join(HERE, "jetstream/update.mjs"), "--out=" + path.join(DIST, "jetstream")]).trim());
+});
 
 // ---- the manifest ---------------------------------------------------------
 

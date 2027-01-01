@@ -30,3 +30,24 @@ fn no_host_throws() {
     let r = e.eval("var t = ''; try { __hostSync('x'); } catch (err) { t = err instanceof TypeError ? 'TypeError' : 'other'; } t");
     assert_eq!(r, "TypeError");
 }
+
+// Vm::set_host_sync_fn: the host as a function (a crate other than CEr's
+// cannot give Ranger's targets a `dyn HostSync`); it answers over
+// set_host_sync
+#[test]
+fn host_function_answers() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let mut e = Engine::new();
+    e.vm.set_host_sync(Box::new(Echo { calls: 0 }));
+    let seen = Rc::new(RefCell::new(0));
+    let s2 = seen.clone();
+    e.vm.set_host_sync_fn(Box::new(move |req: String| -> String {
+        *s2.borrow_mut() += 1;
+        format!("fn:{}", req)
+    }));
+    let r = e.eval("__hostSync('a') + ' ' + __hostSync('b')");
+    assert_eq!(e.error, "");
+    assert_eq!(r, "fn:a fn:b");
+    assert_eq!(*seen.borrow(), 2);
+}

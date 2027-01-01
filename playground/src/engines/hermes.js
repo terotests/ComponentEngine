@@ -12,18 +12,25 @@ export default {
     const module = await WebAssembly.compileStreaming(fetch(base + "wasm/hermes.wasm"));
     let out = [];
     let err = [];
+    let memory = null;
     // main() makes the runtime while the factory starts the instance
     const make = () =>
       factory({
         print: (s) => out.push(s),
         printErr: (s) => err.push(s),
         instantiateWasm(imports, done) {
-          WebAssembly.instantiate(module, imports).then((inst) => done(inst, module));
+          WebAssembly.instantiate(module, imports).then((inst) => {
+            memory = Object.values(inst.exports).find((v) => v instanceof WebAssembly.Memory) || (imports.env && imports.env.memory) || null;
+            done(inst, module);
+          });
           return {};
         },
       });
     let m = await make();
     return {
+      memoryBytes() {
+        return memory ? memory.buffer.byteLength : undefined;
+      },
       reset() {
         if (m) m._hermes_reset();
       },

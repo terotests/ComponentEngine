@@ -130,6 +130,8 @@ const E_UPDATE_IDENT: int = 12;
 const E_CHAIN: int = 13;
 const E_PRIVATE: int = 14;
 const E_LITERAL: int = 15;
+/// the most values one OP_CONCAT joins
+const MAX_CONCAT: int = 32;
 /// `#x` before `in`: a its key's atom, b its brand's (-1: none)
 const E_PRIVNAME: int = 16;
 
@@ -235,15 +237,16 @@ pub struct PScope {
 }
 
 pub struct PRef {
-    pub name: String,
-    pub scope: int,
-    pub seq: int,
+    /// the name's index in `names`
+    pub nid: i32,
+    pub scope: i32,
+    pub seq: i32,
     /// the name a let / const / parameter declares (not a reference)
     pub decl: bool,
     /// a binding known when the reference was made
-    pub direct: int,
-    pub bind: int,
-    pub with_list: int,
+    pub direct: i32,
+    pub bind: i32,
+    pub with_list: i32,
     pub tdz: bool,
     pub param_tdz: bool,
 }
@@ -495,18 +498,30 @@ fn is_jump(op: &Op) -> bool {
 /// A token as pcomp keeps it: its text (or number) by index into
 /// PComp.names (PComp.nums), so that a script's tokens stay small.
 pub struct PTok {
-    pub kind: i32,
-    pub line: i32,
     /// where the token starts and ends in the source (chars)
     pub start: i32,
     pub end: i32,
     /// the text's index in `names`
     pub v: i32,
-    /// a template's or a regular expression's extra (xs), a number's
-    /// value in `nums`, -1 for none
-    pub x: i32,
-    /// PT_NL, PT_ESCAPED
-    pub flags: i32,
+    /// the kind (3 bits), PT_NL and PT_ESCAPED (2 bits) and, above them,
+    /// x + 1: a template's or a regular expression's extra (xs), a
+    /// number's value in `nums`, -1 for none (16 bytes a token, not 24)
+    pub kfx: i32,
+}
+
+impl PTok {
+    #[inline(always)]
+    pub fn kind(&self) -> i32 {
+        self.kfx & 7
+    }
+    #[inline(always)]
+    pub fn flags(&self) -> i32 {
+        (self.kfx >> 3) & 3
+    }
+    #[inline(always)]
+    pub fn x(&self) -> i32 {
+        (self.kfx >> 5) - 1
+    }
 }
 
 /// a line break before the token
@@ -515,17 +530,28 @@ pub const PT_NL: i32 = 1;
 pub const PT_ESCAPED: i32 = 2;
 
 pub struct PComp {
+    /// the native stack where compiling began (stack_deeper_than)
+    pub sp0: int,
     toks: Vec<PTok>,
-    /// the tokens' texts, each once (`name_ids` finds one)
+    /// the tokens' texts, each once (`name_find` finds one)
     names: Vec<String>,
-    name_ids: HashMap<String, int>,
-    /// name_id's cache: a text's cheap hash to its index, -1 for none
+    /// names' hashes (name_hash_of), by name id
+    name_hashes: Vec<int>,
+    /// open addressing by hash: name id + 1, 0 for none; name_mask + 1
+    /// entries, at least twice the names (fewer for a short text: a lazy
+    /// function's compile does not clear 16 K of them)
     name_cache: Vec<int>,
+    name_mask: int,
+    /// lazy_stub: per name id, the stub (lazy_stamp) that has dealt with it
+    name_stamp: Vec<int>,
+    lazy_stamp: int,
+    /// lex_tokens: punctuator index to name id, -1 for not yet
+    punct_nids: Vec<int>,
     /// the number tokens' values
     nums: Vec<double>,
     /// the token closing each bracket (and the one opening each closing
     /// one), -1 for others
-    mate: Vec<int>,
+    mate: Vec<i32>,
     xs: Vec<TokX>,
     pos: int,
     /// counts tokens read, re-reads included: what came first
@@ -534,8 +560,7 @@ pub struct PComp {
     src_rc: Rc<String>,
     pub error: String,
 
-    pub atoms: HashMap<String, int>,
-    pub atom_names: Vec<String>,
+    pub tab: AtomTab,
     pub protos: Vec<Proto>,
     pub proto_base: int,
     pub local_program: bool,
@@ -558,8 +583,36 @@ pub struct PComp {
     pub script_imports: bool,
     /// direct eval code: the caller's environments (`x_eval_desc`)
     pub outer_desc: String,
+    /// lazy compiling: a plain function whose body has at least this many
+    /// tokens is not compiled with the script (0: every one is). Its
+    /// proto is a stub (Proto.lazy) that the engine compiles at the
+    /// function's first call (Vm::lazy_compile) as direct eval code is,
+    /// over the environments around it (Proto.lazy_desc)
+    pub lazy_toks: int,
+    /// the stubs (their protos) and the scopes they were declared in
+    lazy_stubs: Vec<int>,
+    lazy_scopes: Vec<int>,
+    /// the names each stub's body may read, as references made from a
+    /// scope of the stub's own: they keep those bindings in scope objects
+    lazy_refs: Vec<int>,
+    /// each stub's references: lazy_refs[lazy_lo[j]..lazy_hi[j]]
+    lazy_lo: Vec<int>,
+    lazy_hi: Vec<int>,
+    /// each stub's private names around it (priv_env_desc), "" for none
+    lazy_privs: Vec<String>,
+    /// the first function the program makes (Vm::lazy_compile's)
+    pub first_fn: int,
+    /// Vm::lazy_compile's code, `(function …)`: that function is compiled
+    pub lazy_body: bool,
+    /// Vm::lazy_compile: the function was in one whose proto is strict (a
+    /// method's), and its proto is too
+    pub lazy_proto_strict: bool,
     /// the scopes of direct eval calls
     eval_sites: Vec<int>,
+    /// per binding: some code stores to it after it is declared (a
+    /// mapped parameter that never changes needs no mapping until the
+    /// arguments object itself is written)
+    bind_stored: Vec<bool>,
     /// a direct eval site's private environment ("p|…" desc parts)
     eval_privs: HashMap<int, String>,
     /// `using` regions open, the ones of the list being read from
@@ -683,18 +736,23 @@ pub struct PComp {
 }
 
 impl PComp {
-    pub fn new(src: &str, atoms: HashMap<String, int>, atom_names: Vec<String>, proto_base: int) -> PComp {
-        PComp::new_syntax(src, atoms, atom_names, proto_base, false, "", "")
+    pub fn new(src: &str, tab: AtomTab, proto_base: int) -> PComp {
+        PComp::new_syntax(src, tab, proto_base, false, "", "")
     }
 
     /// `new`, its JSX read as the factory's calls (crate::lexer::lexer_for).
-    pub fn new_syntax(src: &str, atoms: HashMap<String, int>, atom_names: Vec<String>, proto_base: int, jsx: bool, factory: &str, fragment: &str) -> PComp {
+    pub fn new_syntax(src: &str, tab: AtomTab, proto_base: int, jsx: bool, factory: &str, fragment: &str) -> PComp {
         let mut lx = lexer_for(src, jsx, factory, fragment);
         let mut c = PComp {
+            sp0: crate::vm::native_sp(),
             toks: Vec::new(),
             names: Vec::new(),
-            name_ids: HashMap::new(),
+            name_hashes: Vec::new(),
             name_cache: Vec::new(),
+            name_mask: cache_mask(src),
+            name_stamp: Vec::new(),
+            lazy_stamp: 0,
+            punct_nids: Vec::new(),
             nums: Vec::new(),
             mate: Vec::new(),
             xs: Vec::new(),
@@ -702,8 +760,7 @@ impl PComp {
             seq: 0,
             src_rc: Rc::new(String::from(src)),
             error: String::new(),
-            atoms: atoms,
-            atom_names: atom_names,
+            tab: tab,
             protos: Vec::new(),
             proto_base: proto_base,
             local_program: false,
@@ -716,7 +773,18 @@ impl PComp {
             module_path: String::new(),
             script_imports: false,
             outer_desc: String::new(),
+            lazy_toks: 0,
+            lazy_stubs: Vec::new(),
+            lazy_scopes: Vec::new(),
+            lazy_refs: Vec::new(),
+            lazy_lo: Vec::new(),
+            lazy_hi: Vec::new(),
+            lazy_privs: Vec::new(),
+            first_fn: -1,
+            lazy_body: false,
+            lazy_proto_strict: false,
             eval_sites: Vec::new(),
+            bind_stored: Vec::new(),
             eval_privs: HashMap::new(),
             usings: Vec::new(),
             using_mark: 0,
@@ -808,9 +876,22 @@ impl PComp {
     /// extras start in `xs`.
     fn lex_tokens(&mut self, lx: &mut Lexer, xbase: int) {
         let base = self.toks.len();
+        // punctuators come by index (no text made for each): punct_nids
+        // keeps their name ids
+        lx.lean = true;
         loop {
             let t = next_tok(lx);
             let k = t.kind;
+            if t.punct >= 0 && t.text.is_empty() {
+                while (self.punct_nids.len() as int) <= t.punct {
+                    self.punct_nids.push(-1);
+                }
+                let pk = t.punct as usize;
+                if self.punct_nids[pk] < 0 {
+                    let pt0 = lx.punct_text(t.punct);
+                    self.punct_nids[pk] = self.name_id(pt0.as_str());
+                }
+            }
             let pt = self.small_tok(&t, xbase);
             self.toks.push(pt);
             if k == T_EOF {
@@ -819,18 +900,25 @@ impl PComp {
         }
         let n = self.toks.len();
         let mut stack: Vec<int> = Vec::new();
+        // the brackets' name ids (compared as numbers, not as text)
+        let o1 = self.name_id("(") as i32;
+        let o2 = self.name_id("[") as i32;
+        let o3 = self.name_id("{") as i32;
+        let c1 = self.name_id(")") as i32;
+        let c2 = self.name_id("]") as i32;
+        let c3 = self.name_id("}") as i32;
         let mut i: usize = base;
         while i < n {
             self.mate.push(-1);
-            if (self.toks[i].kind as int) as int == T_PUNCT {
-                let s = self.names[self.toks[i].v as usize].as_str();
-                if s == "(" || s == "[" || s == "{" {
+            if (self.toks[i].kind() as int) as int == T_PUNCT {
+                let s = self.toks[i].v;
+                if s == o1 || s == o2 || s == o3 {
                     stack.push(i as int);
-                } else if s == ")" || s == "]" || s == "}" {
+                } else if s == c1 || s == c2 || s == c3 {
                     if !stack.is_empty() {
                         let o = stack.pop().unwrap();
-                        self.mate[o as usize] = i as int;
-                        self.mate[i] = o;
+                        self.mate[o as usize] = i as i32;
+                        self.mate[i] = o as i32;
                     }
                 }
             }
@@ -846,7 +934,7 @@ impl PComp {
         if t.escaped {
             flags = flags | PT_ESCAPED;
         }
-        let v = self.name_id(t.text.as_str());
+        let v = if t.punct >= 0 && t.text.is_empty() { self.punct_nids[t.punct as usize] } else { self.name_id(t.text.as_str()) };
         // a number's value is in `nums`, at its `x`
         let x = if t.kind == T_NUM {
             self.nums.push(t.num);
@@ -856,47 +944,76 @@ impl PComp {
         } else {
             -1
         };
-        PTok { kind: t.kind as i32, line: t.line as i32, start: t.start as i32, end: t.end as i32, v: v as i32, x: x as i32, flags: flags }
+        PTok { start: t.start as i32, end: t.end as i32, v: v as i32, kfx: (t.kind as i32) | (flags << 3) | (((x as i32) + 1) << 5) }
     }
 
     fn name_id(&mut self, s: &str) -> int {
-        // most texts repeat: a direct-mapped cache by a cheap hash first
-        let n = s.as_bytes().len();
-        let mut h: int = n as int;
-        let mut i: usize = 0;
-        while i < n && i < 8 {
-            h = (h * 131 + (s.as_bytes()[i] as int)) & 16777215;
-            i += 1;
+        let h = name_hash_of(s);
+        let f = self.name_find_h(s, h);
+        if f >= 0 {
+            return f;
         }
-        if n > 8 {
-            h = (h * 131 + (s.as_bytes()[n - 1] as int)) & 16777215;
+        let id = self.names.len() as int;
+        self.names.push(String::from(s));
+        self.name_hashes.push(h);
+        if (id + 1) * 2 > self.name_mask {
+            self.name_grow();
+        } else {
+            self.name_place(id);
         }
-        let slot = ((h ^ (h >> 14)) & 16383) as usize;
-        if self.name_cache.is_empty() {
-            let mut k = 0;
-            while k < 16384 {
-                self.name_cache.push(-1);
-                k += 1;
-            }
-        }
-        let c = self.name_cache[slot];
-        if c >= 0 && self.names[c as usize].as_str() == s {
-            return c;
-        }
-        let id = self.name_id_slow(s);
-        self.name_cache[slot] = id;
         id
     }
 
-    fn name_id_slow(&mut self, s: &str) -> int {
-        match self.name_ids.get(s) {
-            Some(i) => *i,
-            None => {
-                let i = self.names.len() as int;
-                self.names.push(String::from(s));
-                self.name_ids.insert(String::from(s), i);
-                i
+    /// The id of name `s`, -1 when it has none.
+    fn name_find(&mut self, s: &str) -> int {
+        let h = name_hash_of(s);
+        self.name_find_h(s, h)
+    }
+
+    fn name_find_h(&mut self, s: &str, h: int) -> int {
+        if self.name_cache.is_empty() {
+            let mut k = 0;
+            while k <= self.name_mask {
+                self.name_cache.push(0);
+                k += 1;
             }
+        }
+        let mut slot = h & self.name_mask;
+        loop {
+            let c = self.name_cache[slot as usize];
+            if c == 0 {
+                return -1;
+            }
+            let id = c - 1;
+            if self.name_hashes[id as usize] == h && self.names[id as usize].as_str() == s {
+                return id;
+            }
+            slot = (slot + 1) & self.name_mask;
+        }
+    }
+
+    fn name_place(&mut self, id: int) {
+        let mut slot = self.name_hashes[id as usize] & self.name_mask;
+        while self.name_cache[slot as usize] != 0 {
+            slot = (slot + 1) & self.name_mask;
+        }
+        self.name_cache[slot as usize] = id + 1;
+    }
+
+    /// Twice the slots, the names placed again.
+    fn name_grow(&mut self) {
+        self.name_mask = self.name_mask * 2 + 1;
+        self.name_cache = Vec::new();
+        let mut k = 0;
+        while k <= self.name_mask {
+            self.name_cache.push(0);
+            k += 1;
+        }
+        let n = self.names.len() as int;
+        let mut i: int = 0;
+        while i < n {
+            self.name_place(i);
+            i += 1;
         }
     }
 
@@ -911,42 +1028,48 @@ impl PComp {
     }
 
     fn tok_num(&self, i: int) -> double {
-        self.nums[self.toks[i as usize].x as usize]
+        self.nums[self.toks[i as usize].x() as usize]
     }
 
     fn nl_at(&self, i: int) -> bool {
-        (self.toks[i as usize].flags & PT_NL) != 0
+        (self.toks[i as usize].flags() & PT_NL) != 0
     }
 
     fn tok_escaped(&self, i: int) -> bool {
-        (self.toks[i as usize].flags & PT_ESCAPED) != 0
+        (self.toks[i as usize].flags() & PT_ESCAPED) != 0
     }
 
     pub fn atom(&mut self, s: &str) -> int {
-        match self.atoms.get(s) {
-            Some(a) => *a,
-            None => {
-                let a = self.atom_names.len() as int;
-                self.atom_names.push(String::from(s));
-                self.atoms.insert(String::from(s), a);
-                a
-            }
-        }
+        self.tab.atom(s)
     }
 
     // =====================================================================
     // tokens
 
     fn kind(&self) -> int {
-        self.toks[self.pos as usize].kind as int
+        self.toks[self.pos as usize].kind() as int
     }
 
     fn text(&self) -> String {
         self.tok_text(self.pos)
     }
 
+    /// The current token's line (for an error: counted from the source,
+    /// so tokens need not carry it).
     fn line(&self) -> int {
-        self.toks[self.pos as usize].line as int
+        let start = if (self.pos as usize) < self.toks.len() { self.toks[self.pos as usize].start as int } else { 0 };
+        let mut l: int = 1;
+        let mut i: int = 0;
+        for c in self.src_rc.chars() {
+            if i >= start {
+                break;
+            }
+            if c == '\n' {
+                l += 1;
+            }
+            i += 1;
+        }
+        l
     }
 
     fn tok_count(&self) -> int {
@@ -958,7 +1081,22 @@ impl PComp {
         if i >= self.tok_count() {
             return T_EOF;
         }
-        self.toks[i as usize].kind as int
+        self.toks[i as usize].kind() as int
+    }
+
+    /// `of` at `k` follows a punctuator other than ) ] }, so it is a name.
+    fn of_is_name(&self, k: int) -> bool {
+        if !self.tok_is(k, "of") {
+            return false;
+        }
+        let p = k - 1;
+        if (self.toks[p as usize].kind() as int) != T_PUNCT {
+            return false;
+        }
+        if self.tok_is(p, ")") || self.tok_is(p, "]") {
+            return false;
+        }
+        !self.tok_is(p, "}")
     }
 
     fn tok_is(&self, i: int, s: &str) -> bool {
@@ -966,7 +1104,7 @@ impl PComp {
             return false;
         }
         let t = &self.toks[i as usize];
-        ((t.kind as int) == T_PUNCT || ((t.kind as int) == T_IDENT && (t.flags & PT_ESCAPED) == 0)) && self.names[t.v as usize].as_str() == s
+        ((t.kind() as int) == T_PUNCT || ((t.kind() as int) == T_IDENT && (t.flags() & PT_ESCAPED) == 0)) && self.names[t.v as usize].as_str() == s
     }
 
     fn peek_is(&self, k: int, s: &str) -> bool {
@@ -1089,7 +1227,7 @@ impl PComp {
         if i < 0 || i >= self.tok_count() {
             return -1;
         }
-        let m = self.mate[i as usize];
+        let m = self.mate[i as usize] as int;
         if m < 0 {
             return -1;
         }
@@ -1098,7 +1236,7 @@ impl PComp {
 
     /// The token closing the bracket at `i`, or the last token.
     fn mate_of(&self, i: int) -> int {
-        let m = if i >= 0 && i < self.tok_count() { self.mate[i as usize] } else { -1 };
+        let m = if i >= 0 && i < self.tok_count() { self.mate[i as usize] as int } else { -1 };
         if m < 0 {
             return self.tok_count() - 1;
         }
@@ -1113,13 +1251,13 @@ impl PComp {
         let mut k = i;
         while k < n {
             let t = &self.toks[k as usize];
-            if (t.kind as int) == T_EOF {
+            if (t.kind() as int) == T_EOF {
                 return k;
             }
-            if (t.kind as int) == T_PUNCT {
+            if (t.kind() as int) == T_PUNCT {
                 let s = self.names[t.v as usize].as_str();
                 if s == "(" || s == "[" || s == "{" {
-                    let m = self.mate[k as usize];
+                    let m = self.mate[k as usize] as int;
                     if m < 0 {
                         return n - 1;
                     }
@@ -1141,7 +1279,7 @@ impl PComp {
                 if hit {
                     return k;
                 }
-            } else if words && (t.kind as int) == T_IDENT && (t.flags & PT_ESCAPED) == 0 && (self.names[t.v as usize].as_str() == "in" || self.names[t.v as usize].as_str() == "of") {
+            } else if words && (t.kind() as int) == T_IDENT && (t.flags() & PT_ESCAPED) == 0 && (self.names[t.v as usize].as_str() == "in" || self.names[t.v as usize].as_str() == "of") {
                 return k;
             }
             k += 1;
@@ -1217,12 +1355,16 @@ impl PComp {
             }
         }
         let lexical = kind == K_LET || kind == K_CONST || kind == K_CLASS;
-        // eval code's lexical declarations are its own
-        let global = self.scopes[scope as usize].is_program && !self.local_program && !(self.local_if_strict && lexical);
+        // eval code's lexical declarations are its own; a script's are in
+        // the global lexical environment: its env, which the VM makes
+        // reachable by name from other code (OP_DECL_GLOBAL 4+)
+        let at_top = self.scopes[scope as usize].is_program && !self.local_program;
+        let global = at_top && !lexical;
+        let script_lex = at_top && lexical && !self.local_if_strict;
         self.binds.push(PBind {
             name: String::from(name),
             kind: kind,
-            captured: false,
+            captured: script_lex,
             slot: -1,
             in_env: false,
             scope: scope,
@@ -1267,7 +1409,7 @@ impl PComp {
             let after = k + 1;
             let member = self.tok_is(before, ".") || self.tok_is(before, "?.");
             let in_test = self.tok_is(after, "in");
-            if (self.toks[k as usize].kind as int) == T_PRIVATE && !member && !in_test {
+            if (self.toks[k as usize].kind() as int) == T_PRIVATE && !member && !in_test {
                 let mut kind = if self.tok_is(k + 1, "(") { PK_METHOD } else { PK_FIELD };
                 let mut j = k - 1;
                 while self.tok_is(j, "get") || self.tok_is(j, "set") || self.tok_is(j, "async") || self.tok_is(j, "*") {
@@ -1531,18 +1673,24 @@ impl PComp {
     }
 
     fn new_ref(&mut self, name: &str, decl: bool, direct: int) -> int {
+        let nid = self.name_id(name) as i32;
         self.refs.push(PRef {
-            name: String::from(name),
-            scope: self.cur_scope,
-            seq: self.seq,
+            nid: nid,
+            scope: self.cur_scope as i32,
+            seq: self.seq as i32,
             decl: decl,
-            direct: direct,
+            direct: direct as i32,
             bind: -1,
             with_list: -1,
             tdz: false,
             param_tdz: false,
         });
         (self.refs.len() as int) - 1
+    }
+
+    /// The name reference r is to.
+    fn ref_name(&self, r: usize) -> String {
+        self.names[self.refs[r].nid as usize].clone()
     }
 
     /// A placeholder for the name: its op's index.
@@ -1603,15 +1751,15 @@ impl PComp {
     }
 
     fn resolve_ref(&mut self, r: usize) {
-        let direct = self.refs[r].direct;
+        let direct = (self.refs[r].direct as int);
         if direct >= 0 {
-            self.refs[r].bind = direct;
+            self.refs[r].bind = (direct) as i32;
             return;
         }
-        let name = self.refs[r].name.clone();
-        let scope = self.refs[r].scope;
+        let name = self.ref_name(r);
+        let scope = (self.refs[r].scope as int);
         let decl = self.refs[r].decl;
-        let seq = self.refs[r].seq;
+        let seq = (self.refs[r].seq as int);
         let b = self.lookup(scope, name.as_str());
         let global = b >= 0 && self.binds[b as usize].global;
         if self.has_with && !decl {
@@ -1632,14 +1780,14 @@ impl PComp {
             }
             if !list.is_empty() {
                 self.with_lists.push(list);
-                self.refs[r].with_list = (self.with_lists.len() as int) - 1;
+                self.refs[r].with_list = ((self.with_lists.len() as int) - 1) as i32;
             }
         }
         if b < 0 || global {
-            self.refs[r].bind = -1;
+            self.refs[r].bind = (-1) as i32;
             return;
         }
-        self.refs[r].bind = b;
+        self.refs[r].bind = (b) as i32;
         let kind = self.binds[b as usize].kind;
         let target = self.binds[b as usize].scope;
         let inited = seq >= self.binds[b as usize].init_seq;
@@ -1900,10 +2048,10 @@ impl PComp {
                 // goes in a scope object for it
                 let lo = dead[2 * i];
                 let hi = dead[2 * i + 1];
-                let name = self.refs[i].name.clone();
-                let x = self.lookup_here(self.refs[i].scope, name.as_str());
-                if self.refs[i].direct < 0 && (x < 0 || self.binds[x as usize].scope < lo || self.binds[x as usize].scope >= hi) {
-                    self.refs[i].bind = -1;
+                let name = self.ref_name(i);
+                let x = self.lookup_here((self.refs[i].scope as int), name.as_str());
+                if (self.refs[i].direct as int) < 0 && (x < 0 || self.binds[x as usize].scope < lo || self.binds[x as usize].scope >= hi) {
+                    self.refs[i].bind = (-1) as i32;
                 } else {
                     self.resolve_ref(i);
                 }
@@ -1916,6 +2064,7 @@ impl PComp {
             self.eval_captures();
         }
         let nf = self.fns.len() as int;
+        self.find_stored();
         let mut f: int = 0;
         while f < nf {
             self.place(f);
@@ -1926,6 +2075,106 @@ impl PComp {
             self.expand(f);
             f += 1;
         }
+        let mut j: usize = 0;
+        while j < self.lazy_stubs.len() {
+            // only the bindings the body names: a big function's inner
+            // stubs do not each list every binding around them
+            let mut only: Vec<String> = Vec::new();
+            let mut q0 = self.lazy_lo[j];
+            while q0 < self.lazy_hi[j] {
+                let rn = self.ref_name(self.lazy_refs[q0 as usize] as usize);
+                only.push(rn);
+                q0 += 1;
+            }
+            let mut desc = self.x_eval_desc(self.lazy_scopes[j], 0, true, &only);
+            // the script's let / const / class bindings the body names
+            // (global ones, read by name): their kinds, for the checks
+            let mut items: Vec<String> = Vec::new();
+            let mut q = self.lazy_lo[j];
+            while q < self.lazy_hi[j] {
+                let r = self.lazy_refs[q as usize] as usize;
+                let rn = self.ref_name(r);
+                let b = self.lookup(self.refs[r].scope as int, rn.as_str());
+                if b >= 0 && self.binds[b as usize].global {
+                    let k = self.binds[b as usize].kind;
+                    let nm = self.binds[b as usize].name.clone();
+                    if (k == K_LET || k == K_CONST || k == K_CLASS) && !nm.contains(",") && !nm.contains(":") && !nm.contains(";") && !nm.contains("|") && !nm.contains("%") && !nm.contains("\u{1}") {
+                        if self.binds[b as usize].tdz {
+                            items.push(format!("{}:{}:0", nm, k));
+                        } else {
+                            items.push(format!("{}:{}:0:1", nm, k));
+                        }
+                    }
+                }
+                q += 1;
+            }
+            if !items.is_empty() {
+                desc = format!("{};g|{}", desc, items.join(","));
+            }
+            if !self.lazy_privs[j].is_empty() {
+                desc = format!("{};{}", desc, self.lazy_privs[j]);
+            }
+            let pi = (self.lazy_stubs[j] - self.proto_base) as usize;
+            self.protos[pi].lazy_desc = desc;
+            // (slots for the parameters, as a unit's or a snapshot's checks
+            // of a proto want them; the compiled function has its own)
+            self.protos[pi].nslots = self.protos[pi].nparams;
+            j += 1;
+        }
+    }
+
+    /// bind_stored: the bindings some name reference stores to (anything
+    /// but a read, typeof or delete; a declaration's own first store
+    /// aside), and those a hoisted function declaration sets.
+    fn find_stored(&mut self) {
+        let mut st: Vec<bool> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.binds.len() {
+            st.push(false);
+            i += 1;
+        }
+        let nf = self.fns.len();
+        let mut f: usize = 0;
+        while f < nf {
+            let pi = self.fns[f].proto as usize;
+            let n = self.protos[pi].code.len();
+            let mut k: usize = 0;
+            while k < n {
+                let o = self.protos[pi].code[k];
+                if (o.code as int) == PH_REF {
+                    let m = o.b as int;
+                    let r = o.a as usize;
+                    let stores = m == M_STORE || m == M_UPD || m == M_ADDT_STORE || m == M_WSTORE || m == M_WREF || (m == M_INIT && !self.refs[r].decl);
+                    let b = (self.refs[r].bind as int);
+                    if stores && b >= 0 {
+                        st[b as usize] = true;
+                    }
+                }
+                k += 1;
+            }
+            f += 1;
+        }
+        // a lazy function's body may store to any name it has
+        for r in self.lazy_refs.iter() {
+            let b = self.refs[*r as usize].bind as int;
+            if b >= 0 {
+                st[b as usize] = true;
+            }
+        }
+        let ns = self.scopes.len();
+        let mut s: usize = 0;
+        while s < ns {
+            let hs = self.scopes[s].hoists.clone();
+            for h in hs.iter() {
+                let name = self.hoists[*h as usize].name.clone();
+                let b = self.lookup_here(s as int, name.as_str());
+                if b >= 0 {
+                    st[b as usize] = true;
+                }
+            }
+            s += 1;
+        }
+        self.bind_stored = st;
     }
 
     /// Direct evals: the bindings of the scopes around them go in the
@@ -1961,7 +2210,10 @@ impl PComp {
     /// "F" (in a function) or "G", then per environment, innermost first,
     /// ";" + "f" (a function's) or "b" + "|" + its bindings as
     /// "name:kind:slot", joined by ",".
-    fn x_eval_desc(&self, site: int, flags: int) -> String {
+    /// For a lazy function (`lazy`), a let / const / class binding no read
+    /// can find uninitialized has ":1" after its slot: its reads go
+    /// unchecked.
+    fn x_eval_desc(&self, site: int, flags: int, lazy: bool, only: &Vec<String>) -> String {
         let mut levels: Vec<String> = Vec::new();
         let mut in_fn = false;
         let mut nt = false;
@@ -1978,8 +2230,29 @@ impl PComp {
             }
             if self.scopes[si].has_env {
                 let mut items: Vec<String> = Vec::new();
-                for b in self.scopes[si].binds.iter() {
+                // a lazy function's: only the names it has (looked up, as a
+                // scope of a big script has many)
+                let mut cands: Vec<int> = Vec::new();
+                if lazy {
+                    let ev = String::from("%ev");
+                    match self.scopes[si].names.get(&ev) {
+                        Some(b) => cands.push(*b),
+                        None => {}
+                    }
+                    for nm in only.iter() {
+                        match self.scopes[si].names.get(nm) {
+                            Some(b) => cands.push(*b),
+                            None => {}
+                        }
+                    }
+                } else {
+                    cands = self.scopes[si].binds.clone();
+                }
+                for b in cands.iter() {
                     let bi = *b as usize;
+                    if lazy && (self.binds[bi].scope as int) != s {
+                        continue;
+                    }
                     if !self.binds[bi].in_env || self.binds[bi].global {
                         continue;
                     }
@@ -1987,7 +2260,12 @@ impl PComp {
                     if nm.is_empty() || nm.contains(",") || nm.contains(":") || nm.contains(";") || nm.contains("|") || (nm.contains("%") && nm != "%ev") || nm.contains("\u{1}") {
                         continue;
                     }
-                    items.push(format!("{}:{}:{}", nm, self.binds[bi].kind, self.binds[bi].slot));
+                    let k = self.binds[bi].kind;
+                    if lazy && (k == K_LET || k == K_CONST || k == K_CLASS) && !self.binds[bi].tdz {
+                        items.push(format!("{}:{}:{}:1", nm, k, self.binds[bi].slot));
+                    } else {
+                        items.push(format!("{}:{}:{}", nm, k, self.binds[bi].slot));
+                    }
                 }
                 let flag = if self.scopes[si].is_func && !self.scopes[si].is_program { "f" } else { "b" };
                 levels.push(format!("{}|{}", flag, items.join(",")));
@@ -2060,9 +2338,8 @@ impl PComp {
         let pi = self.fns[fi].proto as usize;
         self.protos[pi].nslots = next_slot;
         let fs = self.fns[fi].fscope;
-        if !self.fns[fi].is_program || self.local_program || self.local_if_strict {
-            self.protos[pi].env_size = self.scopes[fs as usize].env_size;
-        }
+        // (a script's own env: its let / const / class bindings)
+        self.protos[pi].env_size = self.scopes[fs as usize].env_size;
     }
 
     /// The function scope's `arguments` binding, or -1.
@@ -2220,18 +2497,18 @@ impl PComp {
 
     fn xwith_lookup(&mut self, r: usize, store: bool) -> Vec<int> {
         let mut ends: Vec<int> = Vec::new();
-        let li = self.refs[r].with_list;
+        let li = (self.refs[r].with_list as int);
         if li < 0 {
             return ends;
         }
-        let name = self.refs[r].name.clone();
-        let scope = self.refs[r].scope;
+        let name = self.ref_name(r);
+        let scope = (self.refs[r].scope as int);
         let at = self.atom(name.as_str());
         let list = self.with_lists[li as usize].clone();
         for wb in list.iter() {
             self.xpush_str(name.as_str());
             self.xload_bind(*wb, scope);
-            self.xop(OP_IN);
+            self.xemit(OP_IN, 1, 0);
             let jf = self.xemit(OP_JF, 0, 0);
             self.xfixed[jf as usize] = true;
             self.xload_bind(*wb, scope);
@@ -2250,8 +2527,8 @@ impl PComp {
     }
 
     fn xload_name_here(&mut self, r: usize) {
-        let name = self.refs[r].name.clone();
-        let b = self.refs[r].bind;
+        let name = self.ref_name(r);
+        let b = (self.refs[r].bind as int);
         if b < 0 {
             if name.as_str() == "undefined" {
                 self.xop(OP_UNDEF);
@@ -2267,7 +2544,7 @@ impl PComp {
             self.xemit(OP_CHECK_TDZ, c, 0);
             return;
         }
-        let scope = self.refs[r].scope;
+        let scope = (self.refs[r].scope as int);
         self.xload_bind(b, scope);
         if self.refs[r].tdz {
             let c = self.xstr(name.as_str());
@@ -2292,16 +2569,16 @@ impl PComp {
     }
 
     fn xstore_name_here(&mut self, r: usize, init: bool) {
-        let name = self.refs[r].name.clone();
-        let b = self.refs[r].bind;
-        let scope = self.refs[r].scope;
-        if self.refs[r].direct >= 0 {
+        let name = self.ref_name(r);
+        let b = (self.refs[r].bind as int);
+        let scope = (self.refs[r].scope as int);
+        if (self.refs[r].direct as int) >= 0 {
             self.xstore_bind(b, init, scope);
             return;
         }
         if b < 0 {
             let ps = if self.eval_prog >= 0 { self.eval_prog } else { 0 };
-            let gb = if self.scopes.is_empty() {
+            let mut gb = if self.scopes.is_empty() {
                 -1
             } else {
                 match self.scopes[ps as usize].names.get(&name) {
@@ -2309,6 +2586,20 @@ impl PComp {
                     None => -1,
                 }
             };
+            if gb < 0 && !self.scopes.is_empty() {
+                // a lazy function's: its script's (outer_scopes "g|")
+                let mut s = self.scopes[ps as usize].parent;
+                while s >= 0 && gb < 0 {
+                    let x = match self.scopes[s as usize].names.get(&name) {
+                        Some(x) => *x,
+                        None => -1,
+                    };
+                    if x >= 0 && self.binds[x as usize].global {
+                        gb = x;
+                    }
+                    s = self.scopes[s as usize].parent;
+                }
+            }
             if gb >= 0 && self.eval_ev >= 0 && self.binds[gb as usize].global && self.binds[gb as usize].scope == ps {
                 self.xstore_bind(gb, init, scope);
                 return;
@@ -2337,9 +2628,45 @@ impl PComp {
     }
 
     /// A plain slot of this frame: no scope object, no check, no `with`.
+    /// Whether the case tests from code[j] on (each one op and an
+    /// OP_CASE_JT, up to the default's OP_JUMP) all test a literal or a
+    /// const declared in one scope.
+    fn cases_fixed(&self, code: &Vec<Op>, j0: usize) -> bool {
+        let mut j = j0;
+        let mut scope: int = -1;
+        while j + 1 < code.len() {
+            let c = code[j].code as int;
+            if c == OP_JUMP {
+                return true;
+            }
+            if (code[j + 1].code as int) != OP_CASE_JT {
+                return false;
+            }
+            if c == PH_REF {
+                if (code[j].b as int) != M_LOAD {
+                    return false;
+                }
+                let r = code[j].a as usize;
+                let b = self.refs[r].bind as int;
+                if b < 0 || (self.refs[r].with_list as int) >= 0 {
+                    return false;
+                }
+                let bd = &self.binds[b as usize];
+                if bd.kind != K_CONST || bd.global || (scope >= 0 && bd.scope != scope) {
+                    return false;
+                }
+                scope = bd.scope;
+            } else if !(c == OP_UNDEF || c == OP_NULL || c == OP_TRUE || c == OP_FALSE || c == OP_INT || c == OP_CONST) {
+                return false;
+            }
+            j += 2;
+        }
+        false
+    }
+
     fn ref_local(&self, r: usize) -> bool {
-        let b = self.refs[r].bind;
-        b >= 0 && !self.binds[b as usize].in_env && !self.binds[b as usize].global && !self.refs[r].tdz && self.refs[r].with_list < 0 && !self.refs[r].param_tdz
+        let b = (self.refs[r].bind as int);
+        b >= 0 && !self.binds[b as usize].in_env && !self.binds[b as usize].global && !self.refs[r].tdz && (self.refs[r].with_list as int) < 0 && !self.refs[r].param_tdz
     }
 
     fn expand_ref(&mut self, op: Op, top_completion: bool) {
@@ -2358,18 +2685,18 @@ impl PComp {
             return;
         }
         if (mode as int) == M_WREF {
-            let li = self.refs[r].with_list;
+            let li = (self.refs[r].with_list as int);
             if li < 0 {
                 return;
             }
-            let name = self.refs[r].name.clone();
-            let scope = self.refs[r].scope;
+            let name = self.ref_name(r);
+            let scope = (self.refs[r].scope as int);
             let list = self.with_lists[li as usize].clone();
             let mut ends: Vec<int> = Vec::new();
             for wb in list.iter() {
                 self.xpush_str(name.as_str());
                 self.xload_bind(*wb, scope);
-                self.xop(OP_IN);
+                self.xemit(OP_IN, 1, 0);
                 let jf = self.xemit(OP_JF, 0, 0);
                 self.xfixed[jf as usize] = true;
                 self.xload_bind(*wb, scope);
@@ -2385,11 +2712,11 @@ impl PComp {
             return;
         }
         if (mode as int) == M_WLOAD {
-            if self.refs[r].with_list < 0 {
+            if (self.refs[r].with_list as int) < 0 {
                 self.xload_name_here(r);
                 return;
             }
-            let at = self.atom(self.refs[r].name.clone().as_str());
+            let at = self.atom(self.ref_name(r).as_str());
             self.xop(OP_DUP);
             let jf = self.xemit(OP_JF, 0, 0);
             self.xfixed[jf as usize] = true;
@@ -2403,17 +2730,17 @@ impl PComp {
             return;
         }
         if (mode as int) == M_WSTORE {
-            if self.refs[r].with_list < 0 {
+            if (self.refs[r].with_list as int) < 0 {
                 self.xstore_name_here(r, false);
                 return;
             }
-            let at = self.atom(self.refs[r].name.clone().as_str());
+            let at = self.atom(self.ref_name(r).as_str());
             self.xop(OP_OVER);
             let jf = self.xemit(OP_JF, 0, 0);
             self.xfixed[jf as usize] = true;
             if op.c == 1 {
                 // strict: the binding must still be there
-                let name = self.refs[r].name.clone();
+                let name = self.ref_name(r);
                 self.xop(OP_OVER);
                 self.xpush_str(name.as_str());
                 self.xop(OP_SWAP);
@@ -2435,9 +2762,9 @@ impl PComp {
             return;
         }
         if (mode as int) == M_TYPEOF {
-            let b = self.refs[r].bind;
-            let name = self.refs[r].name.clone();
-            if self.refs[r].with_list >= 0 {
+            let b = (self.refs[r].bind as int);
+            let name = self.ref_name(r);
+            if (self.refs[r].with_list as int) >= 0 {
                 let ends = self.xwith_lookup(r, false);
                 if b >= 0 {
                     self.xload_name_here(r);
@@ -2471,16 +2798,16 @@ impl PComp {
         if (mode as int) == M_DELETE {
             // inside `with`: the object that has the name loses it
             let mut ends: Vec<int> = Vec::new();
-            let li = self.refs[r].with_list;
+            let li = (self.refs[r].with_list as int);
             if li >= 0 {
-                let name = self.refs[r].name.clone();
-                let scope = self.refs[r].scope;
+                let name = self.ref_name(r);
+                let scope = (self.refs[r].scope as int);
                 let at = self.atom(name.as_str());
                 let list = self.with_lists[li as usize].clone();
                 for wb in list.iter() {
                     self.xpush_str(name.as_str());
                     self.xload_bind(*wb, scope);
-                    self.xop(OP_IN);
+                    self.xemit(OP_IN, 1, 0);
                     let jf = self.xemit(OP_JF, 0, 0);
                     self.xfixed[jf as usize] = true;
                     self.xload_bind(*wb, scope);
@@ -2491,10 +2818,10 @@ impl PComp {
                     self.xpatch(jf);
                 }
             }
-            if self.refs[r].bind >= 0 {
+            if (self.refs[r].bind as int) >= 0 {
                 self.xop(OP_FALSE);
             } else {
-                let name = self.refs[r].name.clone();
+                let name = self.ref_name(r);
                 let g = self.atom("globalThis");
                 self.xemit(OP_GET_GLOBAL, g, 0);
                 let at = self.atom(name.as_str());
@@ -2510,7 +2837,7 @@ impl PComp {
             let prefix = (flags & (U_PREFIX as i32)) != 0;
             let inc = (flags & (U_INC as i32)) != 0;
             let discard = (flags & (U_DISCARD as i32)) != 0;
-            let b = self.refs[r].bind;
+            let b = (self.refs[r].bind as int);
             if self.ref_local(r) && self.binds[b as usize].kind != K_CONST {
                 let slot = self.binds[b as usize].slot;
                 let delta = if inc { 1 } else { -1 };
@@ -2543,19 +2870,19 @@ impl PComp {
         }
         if (mode as int) == M_ADDT_LOAD || (mode as int) == M_ADDT_STORE {
             let sr = if (mode as int) == M_ADDT_LOAD { (op.c / 2) as usize } else { r };
-            let b = self.refs[sr].bind;
+            let b = (self.refs[sr].bind as int);
             let ok = b >= 0
                 && !self.binds[b as usize].global
                 && self.binds[b as usize].kind != K_CONST
                 && self.binds[b as usize].kind != K_CALLEE
                 && !self.refs[sr].tdz
-                && self.refs[sr].with_list < 0;
+                && (self.refs[sr].with_list as int) < 0;
             let in_env = ok && self.binds[b as usize].in_env;
             let pure = if (mode as int) == M_ADDT_LOAD { (op.c % 2) == 1 } else { op.c == 1 };
             if (mode as int) == M_ADDT_LOAD {
                 if ok && in_env {
                     let slot = self.binds[b as usize].slot;
-                    let depth = self.env_depth(self.refs[sr].scope, self.binds[b as usize].scope);
+                    let depth = self.env_depth((self.refs[sr].scope as int), self.binds[b as usize].scope);
                     self.xemit(OP_GET_ENV, depth, slot);
                 } else if ok && pure {
                     // nothing: ADD_LOCAL_POP reads x
@@ -2566,7 +2893,7 @@ impl PComp {
             }
             let slot = if b >= 0 { self.binds[b as usize].slot } else { 0 };
             if ok && in_env {
-                let depth = self.env_depth(self.refs[sr].scope, self.binds[b as usize].scope);
+                let depth = self.env_depth((self.refs[sr].scope as int), self.binds[b as usize].scope);
                 self.xemit(OP_ADD_ENV_POP, depth, slot);
             } else if ok && pure {
                 self.xemit(OP_ADD_LOCAL_POP, slot, 0);
@@ -2624,7 +2951,7 @@ impl PComp {
             if (c as int) == PH_REF {
                 // a local's property: fused
                 if (o.b as int) == M_LOAD && i + 1 < n && (code[i + 1].code as int) == OP_GET_PROP && !target[i + 1] && self.ref_local(o.a as usize) {
-                    let b = self.refs[o.a as usize].bind;
+                    let b = (self.refs[o.a as usize].bind as int);
                     let slot = self.binds[b as usize].slot;
                     self.xemit(OP_GET_LOCAL_PROP, slot, (code[i + 1].a as int));
                     map[i + 1] = map[i];
@@ -2659,6 +2986,19 @@ impl PComp {
                     self.x_ev_decls((o.a as int));
                 } else if !self.local_program {
                     let binds = self.scopes[o.a as usize].binds.clone();
+                    let script = !self.local_if_strict;
+                    if script {
+                        // a script's: every name checked before any is made
+                        for b in binds.iter() {
+                            let k = self.binds[*b as usize].kind;
+                            let lex = k == K_LET || k == K_CONST || k == K_CLASS;
+                            if lex || k == K_VAR || k == K_FUNC {
+                                let nm = self.binds[*b as usize].name.clone();
+                                let a = self.atom(nm.as_str());
+                                self.xemit(OP_DECL_GLOBAL, a, if lex { 2 } else { 3 });
+                            }
+                        }
+                    }
                     for b in binds.iter() {
                         let k = self.binds[*b as usize].kind;
                         if k == K_VAR || k == K_FUNC {
@@ -2666,6 +3006,18 @@ impl PComp {
                             let a = self.atom(nm.as_str());
                             // eval code's vars and functions can be deleted
                             self.xemit(OP_DECL_GLOBAL, a, if self.local_if_strict { 1 } else { 0 });
+                        }
+                    }
+                    if script {
+                        for b in binds.iter() {
+                            let k = self.binds[*b as usize].kind;
+                            if (k == K_LET || k == K_CONST || k == K_CLASS) && self.binds[*b as usize].in_env {
+                                let nm = self.binds[*b as usize].name.clone();
+                                let a = self.atom(nm.as_str());
+                                let kc = if k == K_CONST { 1 } else if k == K_CLASS { 2 } else { 0 };
+                                let slot = self.binds[*b as usize].slot;
+                                self.xemit(OP_DECL_GLOBAL, a, 4 + slot * 4 + kc);
+                            }
                         }
                     }
                 }
@@ -2697,11 +3049,18 @@ impl PComp {
             } else if (c as int) == PH_KEND {
                 // nothing
             } else if (c as int) == PH_EVAL {
-                let desc = self.x_eval_desc((o.a as int), (o.c as int));
+                let none: Vec<String> = Vec::new();
+                let desc = self.x_eval_desc((o.a as int), (o.c as int), false, &none);
                 let k = self.xstr(desc.as_str());
                 self.xemit(OP_CALL_EVAL, (o.b as int), k);
             } else if (c as int) == OP_POP {
                 self.xop(OP_POP);
+            } else if (c as int) == OP_NOP && o.b == 1 {
+                // a switch's head: 2 when every case is a literal or a
+                // const of one scope (their values never change there,
+                // so R_CASES may remember where a value went)
+                let b = if self.cases_fixed(&code, i + 1) { 2 } else { 1 };
+                self.xemit(OP_NOP, 0, b);
             } else {
                 let at = self.xemit((c as int), (o.a as int), (o.b as int));
                 if (c as int) == OP_TEMPLATE_OBJ || jumps_b((c as int)) {
@@ -2787,6 +3146,16 @@ impl PComp {
                 self.xstore_bind(*b, true, fscope);
                 self.xop(OP_POP);
                 if self.fns[f as usize].mapped {
+                    // parameters nothing assigns (and no direct eval could)
+                    // hold what the arguments object holds until it is
+                    // written itself: the mapping is made then (b's 1 << 30)
+                    let mut lazy = self.eval_sites.is_empty();
+                    for q in pb.iter() {
+                        if *q >= 0 && (*q as usize) < self.bind_stored.len() && self.bind_stored[*q as usize] {
+                            lazy = false;
+                        }
+                    }
+                    let lazy_bit: int = if lazy { 1 << 30 } else { 0 };
                     // the last parameter of a name is the mapped one
                     let mut j = (pb.len() as int) - 1;
                     while j >= 0 {
@@ -2802,7 +3171,7 @@ impl PComp {
                         if pbj >= 0 && !later && self.binds[pbj as usize].in_env {
                             let depth = self.env_depth(fscope, self.binds[pbj as usize].scope);
                             let slot = self.binds[pbj as usize].slot;
-                            self.xemit(OP_ARGUMENTS, 2 + j, slot * 256 + depth);
+                            self.xemit(OP_ARGUMENTS, 2 + j, slot * 256 + depth + lazy_bit);
                             self.xop(OP_POP);
                         }
                         j -= 1;
@@ -3027,6 +3396,8 @@ impl PComp {
     /// them. Answers what pop_tokens needs back.
     fn push_tokens(&mut self, src: &str) -> Vec<int> {
         let mut lx = lexer_for(src, self.jsx, self.jsx_factory.as_str(), self.jsx_fragment.as_str());
+        // the stack budget counts from where compiling began
+        lx.sp0 = self.sp0;
         let base = self.toks.len() as int;
         let xbase = self.xs.len() as int;
         let mut saved: Vec<int> = Vec::new();
@@ -3068,13 +3439,13 @@ impl PComp {
         let mut found = false;
         let mut k = self.pos;
         let n = self.tok_count();
-        while k < n && (self.toks[k as usize].kind as int) == T_STR {
+        while k < n && (self.toks[k as usize].kind() as int) == T_STR {
             if self.text_is(k, "use strict") && !self.tok_escaped(k) {
                 found = true;
                 self.strict = true;
             }
             k += 1;
-            if k < n && (self.toks[k as usize].kind as int) == T_PUNCT && self.text_is(k, ";") {
+            if k < n && (self.toks[k as usize].kind() as int) == T_PUNCT && self.text_is(k, ";") {
                 k += 1;
             } else if !(k < n && self.tok_nl(k)) {
                 break;
@@ -3097,7 +3468,7 @@ impl PComp {
             self.local_program = true;
         }
         let mut proto = Proto::new("<script>");
-        proto.strict = strict;
+        proto.strict = strict || self.lazy_proto_strict;
         let outer = if self.outer_desc.is_empty() { -1 } else { self.outer_scopes(strict) };
         // direct eval code takes its caller's context (eval_ctx); indirect
         // eval code is global code, where super is an early error
@@ -3109,9 +3480,7 @@ impl PComp {
         self.f().var_scope = s;
         self.cur_scope = s;
         self.eval_prog = s;
-        if self.local_program || self.local_if_strict {
-            self.emit(PH_ENTER, s, 1);
-        }
+        self.emit(PH_ENTER, s, 1);
         self.emit(PH_DECL_GLOBALS, s, 0);
         self.emit(PH_HOIST, s, 0);
         self.op(OP_UNDEF);
@@ -3131,6 +3500,9 @@ impl PComp {
         if !self.error.is_empty() {
             return -1;
         }
+        // the parse is over: its tokens are not read again (finish works
+        // on the code, the references and the scopes)
+        self.toks = Vec::new();
         self.finish();
         if !self.error.is_empty() {
             return -1;
@@ -3160,6 +3532,38 @@ impl PComp {
                 privs.insert(0, lv);
                 continue;
             }
+            if lv.starts_with("g|") {
+                // a lazy function's script's global let / const / class
+                // bindings (pcomp lazy_stub)
+                let gs = self.new_scope(parent, false, false);
+                let gn = lv.as_bytes().len();
+                let gitems = if gn > 2 { String::from(&lv[2..gn]) } else { String::new() };
+                for it in split_on(gitems.as_str(), 44).iter() {
+                    let f = split_on(it.as_str(), 58);
+                    if f.len() != 3 && f.len() != 4 {
+                        continue;
+                    }
+                    let kind = digits_int(f[1].as_str());
+                    let checked = f.len() == 3;
+                    self.binds.push(PBind {
+                        name: f[0].clone(),
+                        kind: kind,
+                        captured: false,
+                        slot: -1,
+                        in_env: false,
+                        scope: gs,
+                        global: true,
+                        placed: true,
+                        tdz: checked,
+                        init_seq: if checked { SEQ_NEVER } else { 0 },
+                    });
+                    let b = (self.binds.len() as int) - 1;
+                    self.scopes[gs as usize].names.insert(f[0].clone(), b);
+                    self.scopes[gs as usize].binds.push(b);
+                }
+                parent = gs;
+                continue;
+            }
             let s = self.new_scope(parent, false, false);
             self.scopes[s as usize].has_env = true;
             fn_level.insert(0, lv.starts_with("f"));
@@ -3169,12 +3573,13 @@ impl PComp {
             let entries = split_on(items.as_str(), 44);
             for it in entries.iter() {
                 let f = split_on(it.as_str(), 58);
-                if f.len() != 3 {
+                if f.len() != 3 && f.len() != 4 {
                     continue;
                 }
                 let kind = digits_int(f[1].as_str());
                 let slot = digits_int(f[2].as_str());
-                let lexical = kind == K_LET || kind == K_CONST || kind == K_CLASS;
+                // ":1": never read uninitialized (a lazy function's)
+                let lexical = (kind == K_LET || kind == K_CONST || kind == K_CLASS) && f.len() == 3;
                 self.binds.push(PBind {
                     name: f[0].clone(),
                     kind: kind,
@@ -3343,7 +3748,19 @@ impl PComp {
                 let fin = self.f().ctl[i as usize].fin;
                 if fin >= 0 {
                     let saved = self.split_ctl(i);
+                    // a return's value (and what lies above it) stays on
+                    // the stack through the finally block: a break or
+                    // continue there pops them on its way out
+                    let mut k: int = 0;
+                    while ret && k < above {
+                        self.f().ctl.push(new_ctl(CT_ITEM));
+                        k += 1;
+                    }
                     self.block_at(fin);
+                    while k > 0 {
+                        self.f().ctl.pop();
+                        k -= 1;
+                    }
                     self.join_ctl(saved);
                 } else if fin == -2 {
                     let un = self.f().ctl[i as usize].uname.clone();
@@ -3378,7 +3795,19 @@ impl PComp {
         self.is("let") && (self.peek_kind(1) == T_IDENT || self.peek_is(1, "[") || self.peek_is(1, "{"))
     }
 
+    /// Whether the nesting has used the native stack up: a SyntaxError.
+    fn too_nested(&mut self) -> bool {
+        if !crate::vm::stack_deeper_than(self.sp0, crate::vm::parse_stack_budget()) {
+            return false;
+        }
+        self.fail("Maximum call stack size exceeded");
+        true
+    }
+
     fn statement(&mut self) {
+        if self.too_nested() {
+            return;
+        }
         let in_list = self.list_stmt;
         self.list_stmt = false;
         let using_ok = self.using_here;
@@ -3427,7 +3856,7 @@ impl PComp {
                     return;
                 }
             }
-            if ws == "var" || ws == "const" || (ws == "let" && self.is_let_decl() && (in_list || !self.tok_nl(self.pos + 1) || !(self.peek_kind(1) == T_IDENT))) {
+            if ws == "var" || ws == "const" || (ws == "let" && self.is_let_decl() && (in_list || !self.tok_nl(self.pos + 1) || !(self.peek_kind(1) == T_IDENT || self.peek_is(1, "{")))) {
                 self.var_decl();
                 self.semicolon();
                 return;
@@ -3484,6 +3913,13 @@ impl PComp {
                 if bare {
                     // checked once the body is left: a finally may call super()
                     self.ctor_this_check();
+                } else if self.fs[self.fs.len() - 1].proto.derived && self.fs[self.fs.len() - 1].proto.class_ctor {
+                    // `return undefined` (or any expression that is): the
+                    // same check
+                    self.op(OP_DUP);
+                    let j = self.emit(OP_JNOT_UNDEF, 0, 0);
+                    self.ctor_this_check();
+                    self.patch(j);
                 }
                 self.op(OP_RETURN);
                 return;
@@ -3888,7 +4324,7 @@ impl PComp {
                 k = m + 1;
                 continue;
             }
-            if self.tok_is(k, "await") && self.tok_is(k + 1, "using") && (self.toks[(k + 2) as usize].kind as int) == T_IDENT {
+            if self.tok_is(k, "await") && self.tok_is(k + 1, "using") && (self.toks[(k + 2) as usize].kind() as int) == T_IDENT {
                 awaits = true;
             }
             k += 1;
@@ -3940,6 +4376,9 @@ impl PComp {
                 self.goto(ts);
                 self.pattern_target(kind);
                 self.goto(after);
+            } else if !single {
+                self.fail("Missing initializer in destructuring declaration");
+                return;
             } else if kind == K_CONST {
                 self.fail("Missing initializer in const declaration");
                 return;
@@ -4104,6 +4543,11 @@ impl PComp {
         if self.tok_is(k, "of") && k == head + 1 && (self.tok_is(head, "var") || self.tok_is(head, "let") || self.tok_is(head, "const") || (self.tok_is(head, "async") && self.tok_is(k + 1, "=>"))) {
             k = self.scan_to(k + 1, ";", true);
         }
+        // `of` after a punctuator other than ) ] } is a name, as in
+        // `for (var e = of(x); …)` of minified code
+        while k < close && k > head && self.of_is_name(k) {
+            k = self.scan_to(k + 1, ";", true);
+        }
         if k < close && (self.tok_is(k, "in") || self.tok_is(k, "of")) && !self.in_cond_middle(head, k) {
             self.forin_statement(head, k, close, is_await);
             return;
@@ -4178,8 +4622,8 @@ impl PComp {
         let of = self.tok_is(kw, "of");
         let labels = self.take_labels();
         // `for (using x of …)` / `for (await using x of …)`
-        let using_sync = of && self.tok_is(head, "using") && kw == head + 2 && (self.toks[(head + 1) as usize].kind as int) == T_IDENT;
-        let using_async = of && self.tok_is(head, "await") && (self.in_async || !self.module_path.is_empty()) && self.tok_is(head + 1, "using") && kw == head + 3 && (self.toks[(head + 2) as usize].kind as int) == T_IDENT;
+        let using_sync = of && self.tok_is(head, "using") && kw == head + 2 && (self.toks[(head + 1) as usize].kind() as int) == T_IDENT;
+        let using_async = of && self.tok_is(head, "await") && (self.in_async || !self.module_path.is_empty()) && self.tok_is(head + 1, "using") && kw == head + 3 && (self.toks[(head + 2) as usize].kind() as int) == T_IDENT;
         let using = if using_async { 2 } else if using_sync { 1 } else { 0 };
         let decl = using > 0 || self.tok_is(head, "var") || self.tok_is(head, "const") || (self.tok_is(head, "let") && head + 1 < kw);
         if of && !decl && !is_await && kw == head + 1 && self.tok_is(head, "async") && !self.tok_escaped(head) {
@@ -4207,7 +4651,7 @@ impl PComp {
             }
             let eq = self.scan_to(head + 1, "=", false);
             if eq < kw && self.tok_is(eq, "=") {
-                let ident = eq == head + 2 && (self.toks[(head + 1) as usize].kind as int) == T_IDENT;
+                let ident = eq == head + 2 && (self.toks[(head + 1) as usize].kind() as int) == T_IDENT;
                 if of || kind != K_VAR || self.strict || !ident {
                     self.fail("for-in or for-of loop variable declaration may not have an initializer");
                     return;
@@ -4432,11 +4876,14 @@ impl PComp {
             self.next();
             let mut t2: int = -1;
             if fin >= 0 {
+                // the caught value stays on the stack under the catch
+                // block (its handler's depth includes it); a copy is bound
                 t2 = self.emit(OP_TRY, 0, 0);
                 let mut c2 = new_ctl(CT_TRY);
                 c2.fin = fin;
                 c2.installed = true;
                 self.f().ctl.push(c2);
+                self.f().ctl.push(new_ctl(CT_ITEM));
             }
             let saved = self.cur_scope;
             let s = self.new_scope(saved, false, false);
@@ -4445,10 +4892,13 @@ impl PComp {
                 if !(self.kind() == T_IDENT && self.peek_is(1, ")")) {
                     self.catch_patterns.push(s);
                 }
+                if fin >= 0 {
+                    self.op(OP_DUP);
+                }
                 self.pattern_target(K_CATCH);
                 self.skip_annotation();
                 self.expect(")");
-            } else {
+            } else if fin < 0 {
                 self.op(OP_POP);
             }
             self.emit(PH_HOIST, s, 0);
@@ -4465,11 +4915,17 @@ impl PComp {
             self.leave_block(s, saved);
             if fin >= 0 {
                 self.f().ctl.pop();
+                self.f().ctl.pop();
                 self.op(OP_END_TRY);
+                self.op(OP_POP);
                 self.block_at(fin);
                 let j2 = self.emit(OP_JUMP, 0, 0);
                 self.patch(t2);
+                // under the new exception lies the caught value: one
+                // more item a break or continue in the finally pops
+                self.f().ctl.push(new_ctl(CT_ITEM));
                 self.finally_on_exception(fin);
+                self.f().ctl.pop();
                 self.patch(j2);
             }
         } else {
@@ -4495,17 +4951,17 @@ impl PComp {
         let mut k = i;
         while k < end {
             let t = &self.toks[k as usize];
-            if (t.kind as int) == T_PUNCT {
+            if (t.kind() as int) == T_PUNCT {
                 let s = self.names[t.v as usize].as_str();
                 if s == "(" || s == "[" || s == "{" {
-                    let m = self.mate[k as usize];
+                    let m = self.mate[k as usize] as int;
                     if m < 0 {
                         return end;
                     }
                     k = m + 1;
                     continue;
                 }
-            } else if (t.kind as int) == T_IDENT && (t.flags & PT_ESCAPED) == 0 && (self.names[t.v as usize].as_str() == "case" || self.names[t.v as usize].as_str() == "default") {
+            } else if (t.kind() as int) == T_IDENT && (t.flags() & PT_ESCAPED) == 0 && (self.names[t.v as usize].as_str() == "case" || self.names[t.v as usize].as_str() == "default") {
                 if !(self.tok_is(k - 1, ".") || self.tok_is(k - 1, "?.")) {
                     return k;
                 }
@@ -4536,6 +4992,9 @@ impl PComp {
         sw.labels = labels;
         self.f().ctl.push(sw);
         self.emit(PH_HOIST, s, 0);
+        // the tests' head (regs.rs case_runs): an OP_NOP marked b 1 when
+        // there are at least four cases, else nothing
+        let head = self.emit(OP_NOP, 0, 1);
         // the tests first, then the statements
         let mut jumps: Vec<int> = Vec::new();
         let mut bodies: Vec<int> = Vec::new();
@@ -4566,6 +5025,11 @@ impl PComp {
             idx += 1;
         }
         let j_default = self.emit(OP_JUMP, 0, 0);
+        let ncases = if default_case >= 0 { idx - 1 } else { idx };
+        if ncases < 4 {
+            let fi = self.fs.len() - 1;
+            self.fs[fi].proto.code[head as usize].code = PH_NOP as i32;
+        }
         let mut i: int = 0;
         while i < idx && self.error.is_empty() {
             if i == default_case {
@@ -4694,7 +5158,7 @@ impl PComp {
     fn pattern_elem(&mut self, pk: int) {
         let ts = self.pos;
         self.skip_target(pk);
-        let single = self.pos - ts == 1 && (self.toks[ts as usize].kind as int) == T_IDENT;
+        let single = self.pos - ts == 1 && (self.toks[ts as usize].kind() as int) == T_IDENT;
         if pk == K_PARAM {
             self.skip_annotation();
         }
@@ -4808,7 +5272,7 @@ impl PComp {
         }
         let last = self.last_op();
         if e.k == E_IDENT && (last.code as int) == PH_REF {
-            let name = self.refs[e.a as usize].name.clone();
+            let name = self.ref_name(e.a as usize);
             if self.strict && (name.as_str() == "eval" || name.as_str() == "arguments") {
                 self.fail("Unexpected eval or arguments in strict mode");
                 return;
@@ -5037,7 +5501,7 @@ impl PComp {
 
     fn check_strict_target(&mut self, e: Ex) {
         if self.strict && e.k == E_IDENT {
-            let s = self.refs[e.a as usize].name.clone();
+            let s = self.ref_name(e.a as usize);
             if s.as_str() == "eval" || s.as_str() == "arguments" {
                 self.fail("Unexpected eval or arguments in strict mode");
             }
@@ -5099,7 +5563,7 @@ impl PComp {
                 return false;
             }
             k = e;
-        } else if (self.toks[k as usize].kind as int) == T_IDENT && !self.tok_is(k, "(") {
+        } else if (self.toks[k as usize].kind() as int) == T_IDENT && !self.tok_is(k, "(") {
             return k == self.pos && self.tok_is(k + 1, "=>") && !self.tok_nl(k + 1);
         }
         if !self.tok_is(k, "(") {
@@ -5196,7 +5660,7 @@ impl PComp {
     }
 
     fn assign(&mut self) -> Ex {
-        if !self.error.is_empty() {
+        if !self.error.is_empty() || self.too_nested() {
             return ex(E_OTHER);
         }
         if self.arrow_ahead() {
@@ -5250,7 +5714,7 @@ impl PComp {
         if left.k == E_IDENT && (last.code as int) == PH_REF && left.b == n - 1 {
             self.check_strict_target(left);
             let r = left.a;
-            let name = self.refs[r as usize].name.clone();
+            let name = self.ref_name(r as usize);
             if self.has_with && !logical {
                 // the reference is resolved before the right side
                 self.pop_op();
@@ -5275,7 +5739,7 @@ impl PComp {
                 let e = self.assign();
                 self.name_anonymous(e, name.as_str());
                 let st = self.emit3(PH_REF, r, M_STORE, 0);
-                if e.k == E_ADD && e.a >= 0 && self.refs[e.a as usize].name == name {
+                if e.k == E_ADD && e.a >= 0 && self.ref_name(e.a as usize) == name {
                     return Ex { k: E_ADDASSIGN, a: e.b, b: st, c: e.c };
                 }
                 return ex(E_OTHER);
@@ -5435,7 +5899,12 @@ impl PComp {
     }
 
     fn binary(&mut self, min: int) -> Ex {
+        let pc0 = self.pc();
         let mut left = self.unary();
+        // `"a" + x + "b"`: how many values the string the last op (at
+        // cat_at) makes is joined from; 0 when left is not known to be one
+        let mut cat: int = if self.is_str_const(pc0, self.pc()) { 1 } else { 0 };
+        let mut cat_at: int = -1;
         // `??` mixed with `&&` / `||` without parentheses: an early error
         let mut had_logic = false;
         let mut had_coal = false;
@@ -5491,9 +5960,21 @@ impl PComp {
                 }
                 self.patch(j);
                 left = ex(E_OTHER);
+                cat = 0;
                 continue;
             }
             let cnt = self.assigns;
+            let adds = o == "+" && cat > 0;
+            if adds && cat > 1 {
+                // the string made so far is not needed: its last value
+                // joins with the next one's
+                if cat_at == self.pc() - 1 && cat < MAX_CONCAT {
+                    self.set_op(cat_at, OP_TOSTR, 0, 1);
+                } else {
+                    cat = 1;
+                }
+            }
+            let rhs = self.pc();
             if o == "**" {
                 self.binary(prec);
             } else {
@@ -5502,8 +5983,18 @@ impl PComp {
             let code = binary_code(o);
             if code == OP_IN && left.k == E_PRIVNAME {
                 self.emit(OP_HAS_PRIVATE, left.a, left.b);
+            } else if adds && cat > 1 {
+                self.emit(OP_CONCAT, cat + 1, 0);
             } else {
                 self.op(code);
+            }
+            if adds {
+                cat += 1;
+                cat_at = self.pc() - 1;
+            } else if o == "+" && self.is_str_const(rhs, self.pc() - 1) {
+                cat = 1;
+            } else {
+                cat = 0;
             }
             if is_compare(code) {
                 left = ex(E_CMP);
@@ -5574,6 +6065,10 @@ impl PComp {
     }
 
     fn unary(&mut self) -> Ex {
+        // `!!!!…x` recurses here without passing assign
+        if self.too_nested() {
+            return ex(E_OTHER);
+        }
         if self.ts && !self.jsx && self.is("<") {
             // TypeScript's `<T>x` (not in TSX, where it opens an element)
             let e = self.type_args_end(self.pos);
@@ -5764,7 +6259,7 @@ impl PComp {
         let n = self.call_args();
         if n < 0 {
             self.op(OP_CALL_SPREAD);
-        } else if !optional && e.k == E_IDENT && self.refs[e.a as usize].name.as_str() == "eval" {
+        } else if !optional && e.k == E_IDENT && self.ref_name(e.a as usize).as_str() == "eval" {
             let site = self.cur_scope;
             let mut s = site;
             while s >= 0 {
@@ -5951,7 +6446,7 @@ impl PComp {
             } else if self.ts && self.is("<") {
                 // `f<T>(…)`; else a comparison
                 let a = self.type_args_end(self.pos);
-                if a >= 0 && (self.tok_is(a, "(") || (a < self.tok_count() && (self.toks[a as usize].kind as int) == T_TEMPLATE)) {
+                if a >= 0 && (self.tok_is(a, "(") || (a < self.tok_count() && (self.toks[a as usize].kind() as int) == T_TEMPLATE)) {
                     self.goto(a);
                 } else {
                     break;
@@ -6024,7 +6519,7 @@ impl PComp {
     }
 
     fn template(&mut self) -> Ex {
-        let xi = (self.toks[self.pos as usize].x as int) as usize;
+        let xi = (self.toks[self.pos as usize].x() as int) as usize;
         let parts = self.xs[xi].parts.clone();
         let exprs = self.xs[xi].exprs.clone();
         let oks = self.xs[xi].cooked_ok.clone();
@@ -6035,20 +6530,45 @@ impl PComp {
                 return ex(E_OTHER);
             }
         }
-        self.push_str(parts[0].as_str());
+        // the texts and values one after the other, joined at the end
+        // (every MAX_CONCAT of them, for the frame's size)
+        let mut n: int = 0;
+        if !parts[0].is_empty() || exprs.is_empty() || (exprs.len() == 1 && parts[1].is_empty()) {
+            self.push_str(parts[0].as_str());
+            n = 1;
+        }
         let mut i: usize = 0;
         for src in exprs.iter() {
             self.sub_expression(src.as_str());
             self.op(OP_TOSTR);
-            self.op(OP_ADD);
+            n += 1;
             if i + 1 < parts.len() && !parts[i + 1].is_empty() {
                 let s = parts[i + 1].clone();
                 self.push_str(s.as_str());
-                self.op(OP_ADD);
+                n += 1;
+            }
+            if n >= MAX_CONCAT {
+                self.emit(OP_CONCAT, n, 0);
+                n = 1;
             }
             i += 1;
         }
+        if n == 2 && exprs.len() == 1 {
+            self.op(OP_ADD);
+        } else if n > 1 {
+            self.emit(OP_CONCAT, n, 0);
+        }
         ex(E_OTHER)
+    }
+
+    /// Whether the code from `from` up to `to` is one string constant.
+    fn is_str_const(&self, from: int, to: int) -> bool {
+        if to != from + 1 {
+            return false;
+        }
+        let p = &self.fs[self.fs.len() - 1].proto;
+        let o = p.code[from as usize];
+        (o.code as int) == OP_CONST && p.consts[o.a as usize].is_str()
     }
 
     fn tagged(&mut self, e: Ex) {
@@ -6064,7 +6584,7 @@ impl PComp {
         } else {
             self.op(OP_UNDEF);
         }
-        let xi = (self.toks[self.pos as usize].x as int) as usize;
+        let xi = (self.toks[self.pos as usize].x() as int) as usize;
         let parts = self.xs[xi].parts.clone();
         let exprs = self.xs[xi].exprs.clone();
         let raws = self.xs[xi].raws.clone();
@@ -6072,7 +6592,7 @@ impl PComp {
         self.next();
         let fi = self.fs.len() - 1;
         let slot = self.fs[fi].proto.consts.len() as int;
-        self.fs[fi].proto.consts.push(Val::Undef);
+        self.fs[fi].proto.consts.push(Val::Undef());
         let cnt = parts.len() as int;
         let site = self.emit(OP_TEMPLATE_OBJ, 0, slot);
         let mut i: usize = 0;
@@ -6140,7 +6660,7 @@ impl PComp {
         }
         if k == T_REGEX {
             let s = self.text();
-            let fx = self.toks[self.pos as usize].x as int;
+            let fx = self.toks[self.pos as usize].x() as int;
             let f = if fx >= 0 { self.xs[fx as usize].flags.clone() } else { String::new() };
             // a literal that is not a regular expression is an early error
             let rerr = crate::regex::check(s.as_str(), f.as_str());
@@ -6523,9 +7043,9 @@ impl PComp {
         let mut i = a;
         while i < b {
             let t = &self.toks[i as usize];
-            let k = t.kind as int;
+            let k = t.kind() as int;
             if k == T_IDENT {
-                if (t.flags & PT_ESCAPED) != 0 {
+                if (t.flags() & PT_ESCAPED) != 0 {
                     return false;
                 }
                 let w = self.names[t.v as usize].as_str();
@@ -6536,7 +7056,7 @@ impl PComp {
                         return false;
                     }
                     let p1 = p - 1;
-                    if self.tok_is(p, ":") && p1 >= a && (self.toks[p1 as usize].kind as int) == T_IDENT {
+                    if self.tok_is(p, ":") && p1 >= a && (self.toks[p1 as usize].kind() as int) == T_IDENT {
                         let q = p - 2;
                         if q < a || self.tok_is(q, ";") || self.tok_is(q, "{") || self.tok_is(q, "}") || self.tok_is(q, ")") {
                             return false;
@@ -6547,7 +7067,7 @@ impl PComp {
                     if self.tok_is(j, "*") {
                         j += 1;
                     }
-                    if j < b && (self.toks[j as usize].kind as int) == T_IDENT && !self.tok_is(j, "(") {
+                    if j < b && (self.toks[j as usize].kind() as int) == T_IDENT && !self.tok_is(j, "(") {
                         j += 1;
                     }
                     if !self.tok_is(j, "(") {
@@ -6569,7 +7089,7 @@ impl PComp {
                     return false;
                 }
             } else if k == T_TEMPLATE {
-                let xi = t.x;
+                let xi = t.x();
                 if xi >= 0 {
                     for e in self.xs[xi as usize].exprs.iter() {
                         let es = e.as_str();
@@ -6596,7 +7116,7 @@ impl PComp {
     fn iife_start(&self) -> bool {
         // cheap: a word of 8 letters or a one-letter punctuator
         let t = &self.toks[self.pos as usize];
-        let tk = t.kind as int;
+        let tk = t.kind() as int;
         let tl = self.names[t.v as usize].as_bytes().len();
         (tk == T_IDENT && tl == 8) || (tk == T_PUNCT && tl == 1)
     }
@@ -6618,11 +7138,16 @@ impl PComp {
         let mut j = f0 + 2;
         while j < pc {
             let t = &self.toks[j as usize];
-            if (t.kind as int) != T_IDENT || (t.flags & PT_ESCAPED) != 0 {
+            if (t.kind() as int) != T_IDENT || (t.flags() & PT_ESCAPED) != 0 {
                 return false;
             }
             let w = self.names[t.v as usize].clone();
             if is_reserved(w.as_str()) || is_strict_reserved(w.as_str()) || w.as_str() == "eval" || w.as_str() == "arguments" || w.as_str() == "let" || w.as_str() == "yield" || w.as_str() == "await" || w.as_str() == "async" {
+                return false;
+            }
+            // inlined calls are small: a long list is left to a real call
+            // (and its duplicate check here would be quadratic)
+            if params.len() >= 64 {
                 return false;
             }
             for q in params.iter() {
@@ -6669,7 +7194,7 @@ impl PComp {
         }
         // a directive prologue may make the body strict
         let b1 = bo + 1;
-        if (self.toks[b1 as usize].kind as int) == T_STR {
+        if (self.toks[b1 as usize].kind() as int) == T_STR {
             return false;
         }
         if !self.inline_ok(b1, bc) {
@@ -6741,7 +7266,7 @@ impl PComp {
     /// `f(…)`: a call by a plain name, which `kcall_here` looks at.
     fn kcall_start(&self) -> bool {
         let t = &self.toks[self.pos as usize];
-        if (t.kind as int) != T_IDENT {
+        if (t.kind() as int) != T_IDENT {
             return false;
         }
         let p1 = self.pos + 1;
@@ -6756,7 +7281,7 @@ impl PComp {
             let mut j: int = 0;
             while j < self.main_toks {
                 let t = &self.toks[j as usize];
-                let k = t.kind as int;
+                let k = t.kind() as int;
                 if k == T_IDENT {
                     let w = self.names[t.v as usize].as_str();
                     if w == "with" || w == "eval" {
@@ -6768,7 +7293,7 @@ impl PComp {
                         }
                     }
                 } else if k == T_TEMPLATE {
-                    let xi = t.x;
+                    let xi = t.x();
                     if xi >= 0 {
                         for e in self.xs[xi as usize].exprs.iter() {
                             if e.contains("eval") || e.contains("with") {
@@ -6798,10 +7323,7 @@ impl PComp {
     }
 
     fn kcallee_scan(&mut self, name: &str) -> int {
-        let nid = match self.name_ids.get(name) {
-            Some(i) => *i,
-            None => -1,
-        };
+        let nid = self.name_find(name);
         if nid < 0 || is_reserved(name) || is_strict_reserved(name) || name == "async" || name == "eval" || name == "arguments" || name == "let" {
             return -1;
         }
@@ -6809,9 +7331,9 @@ impl PComp {
         let mut j: int = 0;
         while j < self.main_toks {
             let t = &self.toks[j as usize];
-            let k = t.kind as int;
+            let k = t.kind() as int;
             if k == T_TEMPLATE {
-                let xi = t.x;
+                let xi = t.x();
                 if xi >= 0 {
                     for e in self.xs[xi as usize].exprs.iter() {
                         if e.contains(name) {
@@ -6820,7 +7342,7 @@ impl PComp {
                     }
                 }
             } else if k == T_IDENT && (t.v as int) == nid {
-                if (t.flags & PT_ESCAPED) != 0 {
+                if (t.flags() & PT_ESCAPED) != 0 {
                     return -1;
                 }
                 let p = j - 1;
@@ -6855,7 +7377,7 @@ impl PComp {
         let mut i = po + 1;
         while i < pc {
             let t = &self.toks[i as usize];
-            if (t.kind as int) != T_IDENT || (t.flags & PT_ESCAPED) != 0 {
+            if (t.kind() as int) != T_IDENT || (t.flags() & PT_ESCAPED) != 0 {
                 return -1;
             }
             let w = self.names[t.v as usize].clone();
@@ -6882,7 +7404,7 @@ impl PComp {
         }
         let bc = self.mate_of(bo);
         let b1 = bo + 1;
-        if bc - bo > 120 || (self.toks[b1 as usize].kind as int) == T_STR {
+        if bc - bo > 120 || (self.toks[b1 as usize].kind() as int) == T_STR {
             return -1;
         }
         if !self.inline_ok(b1, bc) {
@@ -6892,7 +7414,7 @@ impl PComp {
         i = b1;
         while i < bc {
             let t = &self.toks[i as usize];
-            let k = t.kind as int;
+            let k = t.kind() as int;
             if k == T_IDENT && (self.tok_is(i, "function") || self.tok_is(i, "class")) {
                 return -1;
             }
@@ -6900,7 +7422,7 @@ impl PComp {
                 return -1;
             }
             if k == T_TEMPLATE {
-                let xi = t.x;
+                let xi = t.x();
                 if xi >= 0 {
                     for e in self.xs[xi as usize].exprs.iter() {
                         if e.contains("=>") || e.contains("class") {
@@ -7016,12 +7538,12 @@ impl PComp {
         let mut k = cb;
         while k < ce {
             let t = &self.toks[k as usize];
-            let tk = t.kind as int;
+            let tk = t.kind() as int;
             if tk == T_IDENT && (self.tok_is(k, "yield") || self.tok_is(k, "await")) {
                 return false;
             }
             if tk == T_TEMPLATE {
-                let xi = t.x;
+                let xi = t.x();
                 if xi >= 0 {
                     for e in self.xs[xi as usize].exprs.iter() {
                         if e.contains("yield") || e.contains("await") {
@@ -7044,7 +7566,7 @@ impl PComp {
             if i != ci {
                 let mut q = starts[i as usize];
                 while q < ends[i as usize] {
-                    let tk = self.toks[q as usize].kind as int;
+                    let tk = self.toks[q as usize].kind() as int;
                     if tk == T_TEMPLATE || self.tok_is(q, "function") || self.tok_is(q, "class") || self.tok_is(q, "=>") || self.tok_is(q, "yield") || self.tok_is(q, "await") {
                         return false;
                     }
@@ -7074,7 +7596,7 @@ impl PComp {
         let mut j = bo + 1;
         while j < bc {
             let t = &self.toks[j as usize];
-            if (t.kind as int) == T_IDENT && self.names[t.v as usize].as_str() == pname.as_str() {
+            if (t.kind() as int) == T_IDENT && self.names[t.v as usize].as_str() == pname.as_str() {
                 let p = j - 1;
                 let n1 = j + 1;
                 let n2 = j + 2;
@@ -7219,7 +7741,7 @@ impl PComp {
             return false;
         }
         let t = &self.toks[at as usize];
-        if (t.kind as int) != T_IDENT || self.names[t.v as usize].as_str() != self.ksubs[top].name.as_str() {
+        if (t.kind() as int) != T_IDENT || self.names[t.v as usize].as_str() != self.ksubs[top].name.as_str() {
             return false;
         }
         let a1 = at + 1;
@@ -7329,10 +7851,11 @@ impl PComp {
                 e += 2;
             }
             let ref_ = &self.refs[r as usize];
-            if !skip && ref_.direct < 0 {
-                let x = self.lookup_here(ref_.scope, ref_.name.as_str());
+            if !skip && (ref_.direct as int) < 0 {
+                let nm = self.names[ref_.nid as usize].as_str();
+                let x = self.lookup_here((ref_.scope as int), nm);
                 let inner = x >= 0 && self.binds[x as usize].scope >= s0;
-                if !inner && x != self.lookup_here(ds, ref_.name.as_str()) {
+                if !inner && x != self.lookup_here(ds, nm) {
                     return false;
                 }
             }
@@ -7370,6 +7893,12 @@ impl PComp {
 
     /// Parameters and body; answers the proto.
     fn function_rest(&mut self, flags: int, name: &str, first: int) -> int {
+        if self.lazy_toks > 0 && (flags & (F_CTOR | F_DERIVED)) == 0 {
+            let p = self.lazy_stub(flags, name, first);
+            if p >= 0 {
+                return p;
+            }
+        }
         let arrow = (flags & F_ARROW) != 0;
         let mut proto = Proto::new(name);
         proto.arrow = arrow;
@@ -7561,6 +8090,9 @@ impl PComp {
             self.no_in = saved_no_in;
             self.op(OP_RETURN);
         } else {
+            // (`in` is an operator again in a body inside a for head)
+            let saved_body_no_in = self.no_in;
+            self.no_in = false;
             let body_end = self.mate_of(self.pos);
             self.expect("{");
             own_strict = self.directives();
@@ -7602,6 +8134,7 @@ impl PComp {
             if !props.is_empty() {
                 self.ts_fail();
             }
+            self.no_in = saved_body_no_in;
             self.expect("}");
             self.ctor_this_check();
             self.op(OP_RETURN_UNDEF);
@@ -7627,6 +8160,324 @@ impl PComp {
         if self.error.is_empty() {
             self.set_span(p, first);
         }
+        if self.first_fn < 0 && self.fs.len() == 1 {
+            self.first_fn = p;
+        }
+        p
+    }
+
+    /// A plain function (at its `(`) left for its first call: a stub proto
+    /// with what is seen of the function before it runs (its length, rest
+    /// parameter, kind, strictness, text) and references to the names its
+    /// text has, which keep those bindings in scope objects where the
+    /// compiled body finds them. -1 when it is compiled now: a small body,
+    /// one that may see more than names and private names (a direct eval,
+    /// `import`, JSX), in a `with`, TypeScript or a module.
+    fn lazy_stub(&mut self, flags: int, name: &str, first: int) -> int {
+        if self.ts || self.module_code || self.in_params || !self.error.is_empty() || self.fs.is_empty() || (self.lazy_body && self.fs.len() == 1) {
+            return -1;
+        }
+        // `(function` and `!function`: most often called at once (an IIFE,
+        // or an argument), so compiled with the script
+        let arrow = (flags & F_ARROW) != 0;
+        let method = (flags & (F_METHOD | F_GETTER | F_SETTER)) != 0;
+        if (flags & F_DECL) == 0 && !method && first > 0 {
+            let pf = first - 1;
+            if self.tok_is(pf, "(") || self.tok_is(pf, "!") {
+                return -1;
+            }
+        }
+        let po = self.pos;
+        if po >= self.main_toks || !self.is("(") {
+            return -1;
+        }
+        let pc = self.mate_of(po);
+        let mut bo = pc + 1;
+        if arrow {
+            if !self.tok_is(bo, "=>") {
+                return -1;
+            }
+            bo += 1;
+        }
+        if !self.tok_is(pc, ")") || !self.tok_is(bo, "{") {
+            return -1;
+        }
+        let bc = self.mate_of(bo);
+        if bc >= self.main_toks || !self.tok_is(bc, "}") || bc - bo < self.lazy_toks {
+            return -1;
+        }
+        let mut sc = self.cur_scope;
+        while sc >= 0 {
+            if self.scopes[sc as usize].with_bind >= 0 {
+                return -1;
+            }
+            sc = self.scopes[sc as usize].parent;
+        }
+        let mut names: Vec<String> = Vec::new();
+        let mut seen: HashMap<String, bool> = HashMap::new();
+        // name ids done with (kept, or a reserved word): name_stamp ==
+        // this stub's stamp
+        self.lazy_stamp += 1;
+        let stamp = self.lazy_stamp;
+        while self.name_stamp.len() < self.names.len() {
+            self.name_stamp.push(0);
+        }
+        let mut privs = false;
+        let mut i = po;
+        while i <= bc {
+            let t = &self.toks[i as usize];
+            let k = t.kind() as int;
+            // JSX: the lexer's tokens of an element have no width (the
+            // body is compiled again without JSX)
+            if self.jsx && t.end <= t.start {
+                return -1;
+            }
+            if k == T_PRIVATE {
+                privs = true;
+            }
+            if k == T_IDENT {
+                if (t.flags() & PT_ESCAPED) != 0 {
+                    return -1;
+                }
+                let wv = t.v as int;
+                if self.name_stamp[wv as usize] == stamp {
+                    i += 1;
+                    continue;
+                }
+                let w = self.names[wv as usize].as_str();
+                let im = i - 1;
+                let prop = i > 0 && (self.tok_is(im, ".") || self.tok_is(im, "?."));
+                // (`super` in a plain function is a method's inside it, or
+                // an early error its compile reports)
+                if !prop && (w == "eval" || w == "import" || (i < pc && w == "arguments")) {
+                    return -1;
+                }
+                // an arrow's `this`, `arguments`, `super` and `new.target`
+                // are the function's around it
+                if arrow && !prop && (w == "this" || w == "arguments" || w == "super" || (w == "new" && self.tok_is(i + 1, "."))) {
+                    return -1;
+                }
+                let mut done_id = false;
+                if !prop && !is_reserved(w) && w != "arguments" {
+                    let ws = String::from(w);
+                    if !seen.contains_key(&ws) {
+                        seen.insert(ws.clone(), true);
+                        names.push(ws);
+                    }
+                    // (a name seen as a property may be a binding elsewhere)
+                    done_id = true;
+                } else if !prop && is_reserved(w) && w != "new" && w != "import" {
+                    done_id = true;
+                }
+                if done_id {
+                    self.name_stamp[wv as usize] = stamp;
+                }
+            } else if k == T_TEMPLATE {
+                let xi = t.x();
+                if xi >= 0 {
+                    let exprs = self.xs[xi as usize].exprs.clone();
+                    for e in exprs.iter() {
+                        if arrow && (e.contains("this") || e.contains("arguments") || e.contains("super") || e.contains("new")) {
+                            return -1;
+                        }
+                        if !lazy_sub_names(e.as_str(), &mut names, &mut seen, 0) {
+                            return -1;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        // the parameters: `length` counts those before the first default
+        // or rest one (pnames: the plain ones' names)
+        let mut nparams: int = 0;
+        let mut length: int = 0;
+        let mut counting = true;
+        let mut rest: int = -1;
+        let mut q = po + 1;
+        let mut pnames: HashMap<String, bool> = HashMap::new();
+        while q < pc {
+            // one parameter: to the next `,` at its depth
+            let mut plain = true;
+            if (self.toks[q as usize].kind() as int) == T_IDENT {
+                // a name given twice: an early error in some functions
+                let w = self.names[self.toks[q as usize].v as usize].clone();
+                if pnames.contains_key(&w) {
+                    return -1;
+                }
+                pnames.insert(w, true);
+            }
+            if self.tok_is(q, "...") {
+                rest = nparams;
+                plain = false;
+                let q1 = q + 1;
+                if (self.toks[q1 as usize].kind() as int) == T_IDENT {
+                    let w = self.names[self.toks[q1 as usize].v as usize].clone();
+                    pnames.insert(w, true);
+                }
+            }
+            while q < pc && !self.tok_is(q, ",") {
+                if self.tok_is(q, "(") || self.tok_is(q, "[") || self.tok_is(q, "{") {
+                    q = self.mate_of(q);
+                } else if self.tok_is(q, "=") {
+                    plain = false;
+                }
+                q += 1;
+            }
+            nparams += 1;
+            if !plain {
+                counting = false;
+            }
+            if counting {
+                length += 1;
+            }
+            q += 1;
+        }
+        // names the function declares itself (its parameters, and in its
+        // body outside any braces its vars, functions, let / const / class)
+        // are never the ones around it: those are not kept in scope
+        // objects for it. (A var inside braces may be a method's.)
+        let mut own = pnames.clone();
+        if (flags & F_DECL) == 0 && !arrow && !method && !name.is_empty() {
+            own.insert(String::from(name), true);
+        }
+        let mut k = bo + 1;
+        let mut depth: int = 0;
+        while k < bc {
+            let kk = self.toks[k as usize].kind() as int;
+            let k1 = k + 1;
+            if kk == T_PUNCT {
+                let pv = self.toks[k as usize].v as usize;
+                let ps = self.names[pv].as_str();
+                if ps == "{" {
+                    depth += 1;
+                } else if ps == "}" {
+                    depth -= 1;
+                } else if ps == "=>" && self.tok_is(k1, "{") {
+                    // an arrow's body: its declarations are its own
+                    k = self.mate_of(k1);
+                }
+            } else if kk == T_IDENT {
+                let wv = self.toks[k as usize].v as usize;
+                let w = self.names[wv].as_str();
+                let decl_word = w == "function" || w == "var" || w == "let" || w == "const" || w == "class";
+                let km = k - 1;
+                let at_stmt = decl_word && (self.tok_is(km, ";") || self.tok_is(km, "{") || self.tok_is(km, "}"));
+                if w == "function" {
+                    let mut n1 = k1;
+                    if self.tok_is(n1, "*") {
+                        n1 += 1;
+                    }
+                    let decl = depth == 0 && (at_stmt || (self.tok_is(k - 1, "async") && (self.tok_is(k - 2, ";") || self.tok_is(k - 2, "{") || self.tok_is(k - 2, "}"))));
+                    if decl && (self.toks[n1 as usize].kind() as int) == T_IDENT && self.tok_is(n1 + 1, "(") {
+                        let fnm = self.names[self.toks[n1 as usize].v as usize].clone();
+                        own.insert(fnm, true);
+                    }
+                    // past the inner function: its declarations are its own
+                    let mut f = n1;
+                    while f < bc && !self.tok_is(f, "(") {
+                        f += 1;
+                    }
+                    let fc = self.mate_of(f);
+                    let fb = fc + 1;
+                    if f < bc && self.tok_is(fb, "{") {
+                        k = self.mate_of(fb);
+                    }
+                } else if (self.toks[k1 as usize].kind() as int) == T_IDENT && depth == 0 && (w == "var" || (at_stmt && (w == "let" || w == "const" || w == "class"))) {
+                    let dn = self.names[self.toks[k1 as usize].v as usize].clone();
+                    if !is_reserved(dn.as_str()) {
+                        own.insert(dn, true);
+                    }
+                }
+            }
+            k += 1;
+        }
+        if !own.is_empty() {
+            let mut kept: Vec<String> = Vec::new();
+            for nm in names.iter() {
+                let nk = nm.clone();
+                if !own.contains_key(&nk) {
+                    kept.push(nk);
+                }
+            }
+            names = kept;
+        }
+        // "use strict" in the body's directives
+        let mut own_strict = false;
+        let mut d = bo + 1;
+        while d < bc && (self.toks[d as usize].kind() as int) == T_STR {
+            if self.text_is(d, "use strict") && !self.tok_escaped(d) {
+                own_strict = true;
+            }
+            d += 1;
+            if self.tok_is(d, ";") {
+                d += 1;
+            } else if !(d < bc && self.tok_nl(d)) {
+                break;
+            }
+        }
+        let outer_strict = self.fs[self.fs.len() - 1].proto.strict;
+        let parser_strict = self.strict;
+        let mut proto = Proto::new(name);
+        proto.strict = outer_strict || own_strict || (flags & (F_STRICT | F_METHOD)) != 0;
+        proto.generator = (flags & F_GENERATOR) != 0;
+        proto.is_async = (flags & F_ASYNC) != 0;
+        proto.arrow = arrow;
+        proto.method = (flags & F_METHOD) != 0;
+        proto.getter_setter = (flags & (F_GETTER | F_SETTER)) != 0;
+        proto.nparams = nparams;
+        proto.length = length;
+        proto.rest = rest;
+        let pn = po - 1;
+        let named = (flags & F_DECL) == 0 && !arrow && !method && !name.is_empty() && pn >= 0 && (self.toks[pn as usize].kind() as int) == T_IDENT && !self.tok_is(pn, "function");
+        let mut lz: int = 1;
+        if named {
+            lz += 2;
+        }
+        if parser_strict {
+            lz += 4;
+        }
+        if outer_strict {
+            lz += 8;
+        }
+        if method {
+            lz += 16;
+        }
+        if (flags & F_GETTER) != 0 {
+            lz += 32;
+        }
+        if (flags & F_SETTER) != 0 {
+            lz += 64;
+        }
+        if arrow {
+            lz += 128;
+        }
+        proto.lazy = lz;
+        let at_tok = if named { pn } else { po };
+        proto.lazy_at = self.toks[at_tok as usize].start as int;
+        let outer = self.cur_scope;
+        let fnid = self.push_fn(proto, false, 0);
+        let g = self.new_scope(outer, true, arrow);
+        self.scopes[g as usize].decl_fn = (flags & F_DECL) != 0;
+        self.fns[fnid as usize].fscope = g;
+        self.cur_scope = g;
+        self.lazy_lo.push(self.lazy_refs.len() as int);
+        for nm in names.iter() {
+            let r = self.new_ref(nm.as_str(), false, -1);
+            self.lazy_refs.push(r);
+        }
+        self.lazy_hi.push(self.lazy_refs.len() as int);
+        self.goto(bc + 1);
+        let p = self.pop_fn();
+        self.set_span(p, first);
+        self.lazy_stubs.push(p);
+        self.lazy_scopes.push(outer);
+        // private names: the classes around, as a direct eval's
+        let pv = if privs { self.priv_env_desc() } else { String::new() };
+        self.lazy_privs.push(pv);
+        if self.first_fn < 0 && self.fs.len() == 1 {
+            self.first_fn = p;
+        }
         p
     }
 
@@ -7638,7 +8489,7 @@ impl PComp {
         if p + 10 + semi != end {
             return;
         }
-        if !(self.tok_is(p, "this") && self.tok_is(p + 1, ".") && self.toks[(p + 2) as usize].kind as int == T_IDENT && self.tok_is(p + 3, ".") && self.tok_is(p + 4, "apply")) {
+        if !(self.tok_is(p, "this") && self.tok_is(p + 1, ".") && self.toks[(p + 2) as usize].kind() as int == T_IDENT && self.tok_is(p + 3, ".") && self.tok_is(p + 4, "apply")) {
             return;
         }
         if !(self.tok_is(p + 5, "(") && self.tok_is(p + 6, "this") && self.tok_is(p + 7, ",") && self.tok_is(p + 8, "arguments") && self.tok_is(p + 9, ")")) {
@@ -7669,16 +8520,15 @@ impl PComp {
                 }
             }
         }
+        let mut seen: HashMap<String, int> = HashMap::new();
         let mut i: usize = 0;
         while i < names.len() {
-            let mut j = i + 1;
-            while j < names.len() {
-                if names[i] == names[j] {
-                    self.fail("Duplicate parameter name not allowed in this context");
-                    return;
-                }
-                j += 1;
+            let nm = names[i].clone();
+            if seen.contains_key(&nm) {
+                self.fail("Duplicate parameter name not allowed in this context");
+                return;
             }
+            seen.insert(nm, 1);
             i += 1;
         }
     }
@@ -7860,7 +8710,7 @@ impl PComp {
                 continue;
             }
             let mut flags = 0;
-            if self.is("static") && !self.peek_is(1, "(") && !self.peek_is(1, "=") {
+            if self.is("static") && !self.peek_is(1, "(") && !self.peek_is(1, "=") && !self.peek_is(1, ";") && !self.peek_is(1, "}") {
                 self.next();
                 flags |= F_STATIC;
                 if self.ts && self.ts_member_skipped() {
@@ -7879,7 +8729,7 @@ impl PComp {
             }
             let mut fflags = 0;
             let ms = self.pos;
-            if self.is("async") && !self.peek_is(1, "(") && !self.peek_is(1, "=") && !self.tok_nl(self.pos + 1) {
+            if self.is("async") && !self.peek_is(1, "(") && !self.peek_is(1, "=") && !self.peek_is(1, ";") && !self.peek_is(1, "}") && !self.tok_nl(self.pos + 1) {
                 self.next();
                 fflags |= F_ASYNC;
             }
@@ -8062,6 +8912,11 @@ impl PComp {
             }
             let p = self.function_rest(mf, name.as_str(), -1);
             self.pop_tokens(&saved_tok);
+            if derived {
+                // `new` of the class may enter its parent (Vm::ctor_target)
+                let pi = (p - self.proto_base) as usize;
+                self.protos[pi].fwd_atom = -2;
+            }
             self.set_op(c_at, OP_CLOSURE, p, 0);
             ctor = p;
         }
@@ -8114,7 +8969,7 @@ impl PComp {
         if self.tp >= self.tok_count() {
             return T_EOF;
         }
-        self.toks[self.tp as usize].kind as int
+        self.toks[self.tp as usize].kind() as int
     }
 
     fn t_is(&self, s: &str) -> bool {
@@ -8130,7 +8985,7 @@ impl PComp {
         if i >= self.tok_count() {
             return T_EOF;
         }
-        self.toks[i as usize].kind as int
+        self.toks[i as usize].kind() as int
     }
 
     fn t_nl(&self) -> bool {
@@ -8172,7 +9027,7 @@ impl PComp {
 
     /// A closing `>`, one of a `>>` / `>>>` too.
     fn t_eat_gt(&mut self) {
-        if self.tbad || self.tp >= self.tok_count() || (self.toks[self.tp as usize].kind as int) != T_PUNCT {
+        if self.tbad || self.tp >= self.tok_count() || (self.toks[self.tp as usize].kind() as int) != T_PUNCT {
             self.tbad = true;
             return;
         }
@@ -8592,7 +9447,7 @@ impl PComp {
         while k < close {
             // each entry starts with `type`
             let k1 = k + 1;
-            let named = (self.toks[k1 as usize].kind as int) == T_IDENT && !self.tok_is(k1, "as");
+            let named = (self.toks[k1 as usize].kind() as int) == T_IDENT && !self.tok_is(k1, "as");
             if !(self.tok_is(k, "type") && named) {
                 return false;
             }
@@ -8651,7 +9506,7 @@ impl PComp {
     /// Past the `{ … }` that ends a declaration (`interface I extends A {`).
     fn skip_to_body(&mut self) {
         let mut k = self.pos;
-        while k < self.tok_count() && !self.tok_is(k, "{") && (self.toks[k as usize].kind as int) != T_EOF {
+        while k < self.tok_count() && !self.tok_is(k, "{") && (self.toks[k as usize].kind() as int) != T_EOF {
             if self.tok_is(k, "(") || self.tok_is(k, "[") {
                 let a = self.after_mate(k);
                 if a < 0 {
@@ -8684,7 +9539,7 @@ impl PComp {
         if self.tok_is(k, "*") {
             k += 1;
         }
-        if k < self.tok_count() && (self.toks[k as usize].kind as int) == T_IDENT && !self.tok_is(k, "(") {
+        if k < self.tok_count() && (self.toks[k as usize].kind() as int) == T_IDENT && !self.tok_is(k, "(") {
             k += 1;
         }
         self.sig_rest_end(k)
@@ -8969,7 +9824,7 @@ impl PComp {
                     // plain names only: `export const a = 1, b = 2`
                     let mut n = j + 1;
                     loop {
-                        if (self.toks[n as usize].kind as int) != T_IDENT {
+                        if (self.toks[n as usize].kind() as int) != T_IDENT {
                             self.ts_fail();
                             return;
                         }
@@ -9029,7 +9884,7 @@ impl PComp {
                 let n = self.text();
                 let a = self.pos + 2;
                 let mut e = a;
-                while e < self.tok_count() && (self.toks[e as usize].kind as int) != T_EOF && !self.tok_is(e, ";") && !(e > a && self.tok_nl(e)) {
+                while e < self.tok_count() && (self.toks[e as usize].kind() as int) != T_EOF && !self.tok_is(e, ";") && !(e > a && self.tok_nl(e)) {
                     e += 1;
                 }
                 if e == a {
@@ -9518,43 +10373,115 @@ pub fn compile_unit_with(src: &str, ts: bool) -> crate::unit::Unit {
 /// compile_unit: TypeScript's types skipped with `ts`, JSX read with `jsx`
 /// (`factory`, `fragment` its names).
 pub fn compile_unit_syntax(src: &str, ts: bool, jsx: bool, factory: &str, fragment: &str) -> crate::unit::Unit {
-    compile_unit_full(src, ts, jsx, factory, fragment, false)
+    compile_unit_full(src, ts, jsx, factory, fragment, false, 0)
 }
 
 /// A host's script (CErXes `Engine::compile`): compile_unit_syntax, and
 /// its `import`s read the host's modules (`script_imports`).
 pub fn compile_script(src: &str, ts: bool, jsx: bool, factory: &str, fragment: &str) -> crate::unit::Unit {
-    compile_unit_full(src, ts, jsx, factory, fragment, true)
+    compile_unit_full(src, ts, jsx, factory, fragment, true, 0)
 }
 
-fn compile_unit_full(src: &str, ts: bool, jsx: bool, factory: &str, fragment: &str, imports: bool) -> crate::unit::Unit {
-    let names = crate::vm::first_atoms();
-    let mut atoms: HashMap<String, int> = HashMap::new();
-    let mut i: int = 0;
-    for n in names.iter() {
-        atoms.insert(n.clone(), i);
-        i += 1;
-    }
-    let mut c = PComp::new_syntax(src, atoms, names, 0, jsx, factory, fragment);
+/// compile_script, its functions compiled lazily (PComp.lazy_toks).
+pub fn compile_script_lazy(src: &str, ts: bool, jsx: bool, factory: &str, fragment: &str, lazy_toks: int) -> crate::unit::Unit {
+    compile_unit_full(src, ts, jsx, factory, fragment, true, lazy_toks)
+}
+
+fn compile_unit_full(src: &str, ts: bool, jsx: bool, factory: &str, fragment: &str, imports: bool, lazy_toks: int) -> crate::unit::Unit {
+    let tab = AtomTab::of(crate::vm::first_atoms());
+    let mut c = PComp::new_syntax(src, tab, 0, jsx, factory, fragment);
     c.ts = ts;
     c.script_imports = imports;
+    c.lazy_toks = lazy_toks;
     let entry = c.compile_program();
     let mut u = crate::unit::Unit::new();
     if !c.error.is_empty() || entry < 0 {
         u.error = if c.error.is_empty() { String::from("SyntaxError") } else { c.error.clone() };
         return u;
     }
-    u.atom_names = c.atom_names;
+    u.atom_names = c.tab.names;
     u.protos = c.protos;
     u.entry = entry;
     u.source = String::from(src);
     u
 }
 
+/// A name's hash: its length, first 8 bytes and last byte (most names
+/// are short; a longer one is told apart by comparing).
+fn name_hash_of(s: &str) -> int {
+    let n = s.as_bytes().len();
+    let mut h: int = n as int;
+    let mut i: usize = 0;
+    while i < n && i < 8 {
+        h = (h * 131 + (s.as_bytes()[i] as int)) & 16777215;
+        i += 1;
+    }
+    if n > 8 {
+        h = (h * 131 + (s.as_bytes()[n - 1] as int)) & 16777215;
+    }
+    h ^ (h >> 11)
+}
+
+/// PComp.name_mask for a source: 16 K entries for 64 K bytes or more, at
+/// least 256.
+fn cache_mask(src: &str) -> int {
+    let n = (src.as_bytes().len() as int) / 4;
+    let mut m: int = 255;
+    while m < n && m < 16383 {
+        m = m * 2 + 1;
+    }
+    m
+}
+
+/// lazy_stub: the names a template substitution's source `src` has (in
+/// `out`, once each); false when it has what a stub cannot have.
+fn lazy_sub_names(src: &str, out: &mut Vec<String>, seen: &mut HashMap<String, bool>, depth: int) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let mut lx = lexer_for(src, false, "", "");
+    let mut after_dot = false;
+    loop {
+        let t = next_tok(&mut lx);
+        if t.kind == T_EOF {
+            break;
+        }
+        if t.kind == T_PRIVATE || t.escaped {
+            return false;
+        }
+        if t.kind == T_IDENT {
+            let w = t.text.clone();
+            if w == "eval" || w == "super" || w == "import" {
+                return false;
+            }
+            if !after_dot && !is_reserved(w.as_str()) && w != "arguments" && !seen.contains_key(&w) {
+                seen.insert(w.clone(), true);
+                out.push(w);
+            }
+        } else if t.kind == T_TEMPLATE && t.x >= 0 {
+            let exprs = lx.xs[t.x as usize].exprs.clone();
+            for e in exprs.iter() {
+                if !lazy_sub_names(e.as_str(), out, seen, depth + 1) {
+                    return false;
+                }
+            }
+        }
+        after_dot = t.kind == T_PUNCT && (t.text == "." || t.text == "?.");
+    }
+    lx.error.is_empty()
+}
+
 /// Rust: the script's tokens without the room their doubling left.
 #[ranger::target(rust)]
 fn trim_toks(v: &mut Vec<PTok>) {
-    v.shrink_to_fit();
+    // a quarter left over: the tokens push_tokens reads later (a class
+    // body's fields) go after these, and an exact fit would have them
+    // copy the whole script's tokens into a table twice its size. On WASM
+    // that big passing block fragments memory, which never shrinks.
+    let room = v.len() + v.len() / 4 + 16;
+    if v.capacity() > room {
+        v.shrink_to(room);
+    }
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]

@@ -200,6 +200,11 @@ var s = ''; for (var i = 0; i < 1000; i++) s += i % 10; s.length + ':' + s.slice
 ----
 1000:012345678901
 
+==== js template substitutions with regular expressions, comments and nested templates
+var n = "a\"b'c"; `x${n.replace(/"/g, "%22").replace(/'/g, "%27")}y${`in${ {a: 1}.a }`}z${1 / 2}/${/\}/.source}${ /* } */ 1 }`
+----
+xa%22b%27cyin1z0.5/\}1
+
 ==== js tagged templates
 function t(s, ...v) { return s.raw.join('|') + v.join(','); } t`a${1}b${2}c`
 ----
@@ -468,6 +473,16 @@ var t; try { for (var j = 0; j < 100; j++) t = notDeclaredAnywhere2; } catch (e)
 out.join() + '|' + t
 ----
 0:undefinedundefinedundefinedundefined,50:undefinedundefinedundefinedundefined,100:undefinedundefinedundefinedundefined,150:undefinedundefinedundefinedundefined,200:pundefinedundefinedundefined,201:pundefinedundefinedundefined,250:pundefinedzundefined,251:pundefinedzundefined,300:oundefinedzundefined,301:oundefinedzundefined,350:obzundefined,351:obzundefined|ReferenceError
+
+==== js `in` in a function body inside a for head: an operator there, not the for-in's
+var l = { a: 1 }, r = []; for (var has = function (e) { return e in l; }, k = 0; k < 1; k++) r.push(has('a'), has('b')); for (var f2 = () => { return 'a' in l; }; ;) { r.push(f2()); break; } for (var g = [function () { for (var p in l) return p; }], j = 0; j < 1; j++) r.push(g[0]()); r.join()
+----
+true,false,true,a
+
+==== js new of a plain function and of a class: the object made, unless the constructor returns one
+function F() { this.x = 1; } function G() { this.x = 2; return { y: 3 }; } function H() { this.x = 4; return 5; } class A { constructor() { this.z = 6; } } class B extends A { constructor() { super(); this.w = 7; } } [new F().x, new G().y, new G().x, new H().x, new A().z, new B().w, new B().z].join()
+----
+1,3,,4,6,7,6
 
 ==== js for-in in hot code: keys in order, hidden and symbol keys skipped, a key deleted or added in the loop, inherited keys, numeric keys
 function keys(o) { var r = []; for (var k in o) { r.push(k); if (k === 'b' && o.del) delete o.c; if (k === 'a' && o.add) o.z = 1; } return r.join(''); }
@@ -1084,3 +1099,196 @@ r.push(m(/(?:ab|cd|ef|gh)/i, "xEFx"), m(/(?<=(?:ab|a|abc|b))x/g, "abx ax bx cx")
 r.join("|")
 ----
 ab,ab,a|a|abc,ab|abc|abc|cart|ca|xy,xay,xaby,xby|one,two,three,thr,t|aaaab|f,baz,bar,ba,foo|éeéeü|😀,c,b|_C|true|true|false|false|EF|x,x,x|a-b-
+
+==== js A literal every match holds lets exec skip ahead: at a fixed or bounded offset, behind optional parts, repeats and back references, ignore-case and unicode left as they are, lastIndex
+var r = [];
+function m(re, s) { var x = s.match(re); return x === null ? "null" : x.join(","); }
+var js = '{"a":"\\/Qngr(12)\\/","b":"x\\/Qngr(-3)\\/","c":"\\\\\\/Qngr(5)\\/"}';
+r.push(js.replace(/(^|[^\\])\"\\\/Qngr\((-?[0-9]+)\)\\\/\"/g, "$1new Date($2)"), m(/(^|[^\\])\"\\\/Qngr\((-?[0-9]+)\)\\\/\"/, '"\\/Qngr(7)\\/"'));
+r.push(m(/[a-z]+@example\.com/g, "x bob@example.com, eve@example.co, al@example.com"), m(/\d{2,4}-abc/g, "1-abc 12-abc 12345-abc"), m(/.*end/, "no en d"));
+r.push(m(/(?:ab)?cd/g, "cd abcd acd"), m(/x(?:foo|bar)yz/g, "xfooyz xbaryz xyz"), m(/a(b|c)*de/g, "ade abcbde abd"), m(/(\w)\1xy/g, "aaxy abxy bbxy"));
+r.push(m(/[^"]"key"/g, ' "key" x"key"'), m(/A.BC/gi, "a-bc A_BC"), m(/(?<=q)abc/g, "qabc abc"), m(/.\u{1F600}ok/gu, "x\u{1F600}ok \u{1F600}\u{1F600}ok"));
+r.push("aXbXc".split(/X/).join("-"), "aa--bb--".split(/-{2}/).join("|"), /\s*;\s*/.test("a ; b"), m(/^.{3}tail$/, "abctail"), m(/^.{3}tail$/m, "x\nabctail"));
+var re = /k=(\d+);/g; re.lastIndex = 5; r.push(re.exec("k=1; k=22; k=3;")[1], re.lastIndex);
+r.join("|")
+----
+{"a":new Date(12),"b":"x\/Qngr(-3)\/","c":"\\\/Qngr(5)\/"}|"\/Qngr(7)\/",,7|bob@example.com,al@example.com|12-abc,2345-abc|null|cd,abcd,cd|xfooyz,xbaryz|ade,abcbde|aaxy,bbxy| "key",x"key"|a-bc,A_BC|abc|x😀ok,😀😀ok|a-b-c|aa|bb||true|abctail|abctail|22|10
+
+==== js new of classes: default derived constructors, fields, super getters
+var log = [];
+class A { constructor(a, b) { this.a = a; this.b = b; this.nt = new.target.name; } get g() { return this.a + 1; } static s() { return "As"; } }
+class B extends A {}
+class C extends B { x = 5; }
+class D extends C {}
+var d = new D(1, 2);
+log.push(d.a, d.b, d.nt, d.x, d instanceof D, Object.getPrototypeOf(d) === D.prototype);
+var b = new B(7); log.push(b.a, b.b, b.nt, b.g);
+function Old(v) { this.v = v; this.nt = new.target === E; }
+class E extends Old {}
+var e = new E(3); log.push(e.v, e.nt, e instanceof E);
+class F extends A { constructor() { super(1, 2); } get g() { return super.g * 10; } m() { return super.g; } static s() { return super.s() + "F"; } get z() { return super.zz; } }
+var f = new F(); log.push(f.g, f.m(), F.s(), f.z);
+class R { constructor() { return { r: 1 }; } }
+class S extends R {}
+log.push(new S().r, new S() instanceof S);
+class T extends Array {}
+var t = new T(3); log.push(t.length, t instanceof T, Array.isArray(t));
+class U extends A {}
+Object.setPrototypeOf(U, function (q) { this.q = q; });
+var u = new U(9); log.push(u.q, u.a);
+class V { f = log.push("field"); constructor() { log.push("ctor"); } }
+class W extends V {}
+new W();
+class X { constructor() { throw new Error("boom"); } }
+class Y extends X {}
+try { new Y(); } catch (err) { log.push(err.message); }
+class Z { y = (() => { throw new Error("fld"); })(); }
+for (var i = 0; i < 3; i++) { try { new Z(); } catch (err) { log.push(err.message); } }
+try { B(); } catch (err) { log.push(err instanceof TypeError); }
+class N0 extends null {}
+try { new N0(); } catch (err) { log.push(err instanceof TypeError); }
+class P1 { #p = 4; gp() { return this.#p; } }
+class P2 extends P1 {}
+log.push(new P2().gp());
+class G1 { get v() { return 1; } }
+class G2 extends G1 { get v() { return super.v + 1; } }
+class G3 extends G2 { get v() { return super.v + 1; } }
+var s = 0; for (var i = 0; i < 100; i++) s += new G3().v; log.push(s);
+var o = { __proto__: { get k() { return this.j; }, d: 4 }, j: 8, r() { return super.k + super.d; } }; log.push(o.r());
+log.push(Reflect.construct(B, [5, 6], D).nt, Reflect.construct(B, [5, 6], D) instanceof D);
+log.join(",")
+----
+1,2,D,5,true,true,7,,B,8,3,true,true,20,2,AsF,,1,false,3,true,true,9,,field,ctor,boom,fld,fld,fld,true,true,4,300,12,D,true
+
+==== js Typed array length without its getter call (own length, a prototype's getter, the getter put back), charCodeAt answered with its call (out of range, fractions, surrogates, an overridden method), Uint8Array stores, >>> of int32s
+var log = [];
+function L(x) { return x.length; }
+var a = new Uint8Array(5), b = new Int32Array(3), c = new Float64Array(2), d = new Uint8Array(new ArrayBuffer(8), 2, 4);
+for (var i = 0; i < 3; i++) log.push(L(a) + L(b) + L(c) + L(d));
+Object.defineProperty(b, 'length', { value: 42 }); log.push(L(b), L(a));
+Object.defineProperty(Uint8Array.prototype, 'length', { get() { return 7; }, configurable: true }); log.push(L(a), L(c), L(d));
+delete Uint8Array.prototype.length; log.push(L(a));
+var TA = Object.getPrototypeOf(Int8Array.prototype), g = Object.getOwnPropertyDescriptor(TA, 'length').get;
+Object.defineProperty(TA, 'length', { get() { return -g.call(this); }, configurable: true }); log.push(L(c), L(new Int16Array(9)));
+Object.defineProperty(TA, 'length', { get: g, configurable: true }); log.push(L(c));
+var s = 'aé€😀', u = [];
+for (var i = -1; i <= s.length; i++) u.push(s.charCodeAt(i), s.charCodeAt(i + 0.5));
+log.push(u.join(' '));
+var old = String.prototype.charCodeAt; String.prototype.charCodeAt = function (i) { return 'x' + i; };
+var w = []; for (var i = 0; i < 2; i++) w.push('ab'.charCodeAt(i)); String.prototype.charCodeAt = old; for (var i = 0; i < 2; i++) w.push('ab'.charCodeAt(i));
+log.push(w.join(' '));
+var o8 = new Uint8Array(4), v = [-1, 256.7, -0, 300];
+for (var i = 0; i < 4; i++) o8[i] = v[i];
+log.push(o8.join(' '), 1 / o8[2]);
+var x = -1, r = [];
+for (var i = 0; i < 4; i++) { r.push(x >>> (i * 8), x >>> 0 ^ 5, (x ^ 0xEDB88320) >>> 1); x = x * 3 + 7; }
+log.push(r.join(' '));
+log.join(',')
+----
+14,14,14,42,5,7,2,7,5,-2,-9,2,NaN 97 97 97 233 233 8364 8364 55357 55357 56832 56832 NaN NaN,x0 x1 97 98,255 0 0 44,Infinity,4294967295 -6 153337455 0 1 1994146194 0 22 1994146201 0 69 1994146224
+
+==== js Prototype-chain caches: a method twelve classes up, shadowed and unshadowed on the way; a dictionary prototype losing, regaining and redefining a key; dictionaries that are no one's prototype changing beside cached reads; a sticky regexp over a long input between tests of short words
+var log = [];
+class L0 { m() { return "a"; } get g() { return "g"; } }
+var C = L0;
+for (var d = 1; d < 12; d++) C = class extends C {};
+var o = new C(), Mid = Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf(o)))));
+function call() { return o.m() + o.g; }
+for (var i = 0; i < 3; i++) log.push(call());
+Mid.m = function () { return "b"; };
+for (i = 0; i < 3; i++) log.push(call());
+delete Mid.m;
+log.push(call());
+var base = { f() { return 1; } }, mid = Object.create(base);
+for (i = 0; i < 100; i++) mid["k" + i] = i;
+mid.f = function () { return 2; };
+var c = Object.create(mid), s = "";
+for (i = 0; i < 3; i++) s += c.f();
+delete mid.f;
+for (i = 0; i < 3; i++) s += c.f();
+mid.f = function () { return 3; };
+for (i = 0; i < 3; i++) s += c.f();
+Object.defineProperty(mid, "f", { get() { return function () { return 4; }; }, configurable: true });
+for (i = 0; i < 3; i++) s += c.f();
+log.push(s);
+var p = {};
+for (i = 0; i < 100; i++) p["k" + i] = i;
+p.v = 1;
+var q = Object.create(p), t = [];
+function rd() { return q.v; }
+for (i = 0; i < 3; i++) t.push(rd());
+Object.defineProperty(p, "v", { get() { return 9; } });
+t.push(rd());
+var junk = [];
+for (i = 0; i < 50; i++) { var x = { a: 1, b: 2 }; for (var k = 0; k < 80; k++) x["z" + k] = k; delete x.a; Object.defineProperty(x, "b", { enumerable: false }); junk.push(rd() + x.b); }
+log.push(t.join(""), junk.length, junk[49]);
+var big = "ab cd ".repeat(3000), ws = /\s+/y, word = /^[a-z]+$/, n = 0, pos = 0, m;
+while (pos < big.length) { ws.lastIndex = pos; if ((m = ws.exec(big))) { pos = ws.lastIndex; continue; } var e = big.indexOf(" ", pos); if (e < 0) e = big.length; if (word.test(big.slice(pos, e)) && /^.$/.test(big[pos])) n++; pos = e; }
+log.push(n);
+log.join(",")
+----
+ag,ag,ag,bg,bg,bg,ag,222111333444,1119,50,11,6000
+
+==== js Counted repetitions too big to write out run as loops with a count register: nested {0,1000} (linkify-it's path pattern) compiles, bounds and laziness hold, optional iterations that match nothing stop, groups reset per iteration, lookbehind
+var r = [];
+r.push(/^(?:a|b){0,1000}c/.exec("ababababc")[0]);
+r.push(/((?:\[(?:[^\[\]]|\[(?:[^\[\]]|\[(?:[^\[\]]){0,1000}\]){0,1000}\]){0,1000}\]))/.exec("x[a[b[c]]d]y")[1]);
+r.push(/(?:x?){0,1000}y/.exec("xxy")[0]);
+r.push(/(?:ab){3,600}?b/.exec("abababababb")[0]);
+r.push(/(?:ab){600,}/.test("ab".repeat(599)), /(?:ab){600,}/.test("ab".repeat(600)));
+r.push(/(?:a|bc){10,700}d/.exec("aaaaaaaaaabcd") + "", /(?:a|bc){10,700}d/.exec("aaaaaaaaabcd") + "");
+r.push(/(?<=(?:ab){0,700})c/.exec("ababc").index);
+r.push(/(?:(a)|(b)){5,600}/.exec("ababab") + "");
+r.push("aaa".replace(/(?:a|q){0,1000}/g, "X"));
+r.join("|")
+----
+ababababc|[a[b[c]]d]|xxy|abababababb|false|true|aaaaaaaaaabcd|aaaaaaaaabcd|4|ababab,,b|XX
+
+==== js String chains and template literals join in one step: order of conversions, hints, long ends
+var L=[];function o(n,v,s){return {valueOf:function(){L.push(n+".v");return v},toString:function(){L.push(n+".s");return s}}}
+function f(x){L.push("f");return x}
+var r=[];
+function t(g){try{r.push(typeof g()+":"+g())}catch(e){r.push(e.name+":"+e.message.slice(0,24))}}
+function big(k){var s="";for(var i=0;i<k;i++)s+="ab";return s}
+function all() {
+var a=1,b=2,u,n=null,T=true,B=5n,d=-0,x=o("x",7,"X"),y=o("y",8,"Y"),sym=Symbol("q"),e="",s=big(700);
+t(()=>"a"+a+b); t(()=>a+b+"c"+a+b); t(()=>a+"l"+b+u+n+T+B+d); t(()=>"("+x+","+f(1)+","+y+")"); t(()=>`(${x},${f(1)},${y})`);
+t(()=>`${a}${b}`); t(()=>`${a}`); t(()=>`${e}${e}`); t(()=>`${x}`); t(()=>""+x); t(()=>"a"+sym+"b"); t(()=>`a${sym}b`);
+t(()=>"a"+(a>0?"q":1)+(b>5?2:"z")+"w"); t(()=>"a"+(b+1)*2+"c"+-a+"d"); t(()=>"a"+"b"+"c"+1.5+1e21+NaN+1/0);
+t(()=>"a"+[1,[2,3]]+{}+new Date(0).getTime()+/x/g); t(()=>e+e+e); t(()=>""+e+a);
+t(()=>{var q=s+"x"+a+"y";return q.length+q.slice(-4)}); t(()=>{var q="x"+a+"y"+s;return q.length+q.slice(0,5)});t(()=>{var q=`${a}${b}${s}`;return q.length+q.slice(0,5)});
+t(()=>{var z="";for(var i=0;i<300;i++)z="<"+i+">"+z;return z.length+z.slice(0,20)}); t(()=>{var z="";for(var i=0;i<300;i++)z=z+"<"+i+">";return z.length+z.slice(-20)}); t(()=>{var z="";for(var i=0;i<300;i++)z+="<"+i+">";return z.length});
+t(()=>{var i=0;return "a"+i+++i+(i=9)+i}); t(()=>{var i=1;return "a"+i+(i="z")+i+"e"}); t(()=>{var i=1;return `${i}${i=2}${i}`});
+t(()=>"1"+2-3); t(()=>"a"+1 in {a1:1}); t(()=>"a"+1+"b"==="a1b"); t(()=>{var w="q";w+="a"+a+"b";return w}); t(()=>{var w={p:"q"};w.p+="a"+a+"b";return w.p});
+t(()=>`${1}${2}${3}${4}${5}${6}${7}${8}${9}${10}${11}${12}${13}${14}${15}${16}${17}${18}${19}${20}${21}${22}${23}${24}${25}${26}${27}${28}${29}${30}${31}${32}${33}${34}${35}`);
+t(()=>"a"+1+2+3+4+5+6+7+8+9+1+2+3+4+5+6+7+8+9+1+2+3+4+5+6+7+8+9+1+2+3+4+5+6+7+8+9);
+}
+all(); all();
+(r.join("|") + "#" + L.join()).replace(/\n */g, "~").replace(/[^ -~]/g, function (c) { return "<" + c.charCodeAt(0).toString(16) + ">"; })
+----
+string:a12|string:3c12|string:1l2undefinednulltrue50|string:(7,1,8)|string:(X,1,Y)|string:12|string:1|string:|string:X|string:7|TypeError:Cannot convert a Symbol |TypeError:Cannot convert a Symbol |string:aqzw|string:a6c-1d|string:abc1.51e+21NaNInfinity|string:a1,2,3[object Object]0/x/g|string:|string:1|string:1403bx1y|string:1403x1yab|string:140212aba|string:1390<299><298><297><296>|string:1390<296><297><298><299>|number:1390|string:a0199|string:a1zze|string:122|number:9|boolean:true|boolean:true|string:qa1b|string:qa1b|string:1234567891011121314151617181920212223242526272829303132333435|string:a123456789123456789123456789123456789|string:a12|string:3c12|string:1l2undefinednulltrue50|string:(7,1,8)|string:(X,1,Y)|string:12|string:1|string:|string:X|string:7|TypeError:Cannot convert a Symbol |TypeError:Cannot convert a Symbol |string:aqzw|string:a6c-1d|string:abc1.51e+21NaNInfinity|string:a1,2,3[object Object]0/x/g|string:|string:1|string:1403bx1y|string:1403x1yab|string:140212aba|string:1390<299><298><297><296>|string:1390<296><297><298><299>|number:1390|string:a0199|string:a1zze|string:122|number:9|boolean:true|boolean:true|string:qa1b|string:qa1b|string:1234567891011121314151617181920212223242526272829303132333435|string:a123456789123456789123456789123456789#x.v,f,y.v,x.v,f,y.v,x.s,f,y.s,x.s,f,y.s,x.s,x.s,x.v,x.v,x.v,f,y.v,x.v,f,y.v,x.s,f,y.s,x.s,f,y.s,x.s,x.s,x.v,x.v
+
+==== js JSON.stringify of rows of one shape: escapes, skipped values, nested rows, cycles, toJSON, changes on the way
+var L=[];function o(n,v,s){return {valueOf:function(){L.push(n+".v");return v},toString:function(){L.push(n+".s");return s}}}
+function f(x){L.push("f");return x}
+var r=[];
+function t(g){try{r.push(typeof g()+":"+g())}catch(e){r.push(e.name+":"+e.message.slice(0,24))}}
+function big(k){var s="";for(var i=0;i<k;i++)s+="ab";return s}
+function all() {
+var a=1,b=2,u,n=null,T=true,B=5n,d=-0,x=o("x",7,"X"),y=o("y",8,"Y"),sym=Symbol("q"),e="",s=big(700);
+t(()=>JSON.stringify([{a:1,b:"x\"y",c:null},{a:-0,b:"\u2028é",c:undefined},{a:1/0,b:"12345678\\",c:()=>1},{a:1.5,b:"12345\n78",c:[1,"2",{a:1,b:2,c:{}}]}]));
+t(()=>JSON.stringify([{a:1,b:[2]},3,"s",true,null,u,f,sym],null,2)); t(()=>{var c={a:1};c.b=[c];return JSON.stringify([c])}); t(()=>{var c={a:1};c.b=c;return JSON.stringify(c)});
+t(()=>JSON.stringify([{a:B}])); t(()=>JSON.stringify([{a:new Date(0),b:{toJSON(k){return k+"!"}},c:new String("z"),d:new Number(3)}])); t(()=>JSON.stringify([{a:1,b:2}],["b"])); t(()=>JSON.stringify([{a:1,b:2}],(k,v)=>k=="a"?undefined:v));
+t(()=>JSON.stringify([1,,3])); t(()=>{var p={a:{toJSON(){p.z=1;delete p.b;return 1}},b:2,c:3};return JSON.stringify([p,p])}); t(()=>JSON.stringify(["p","\x7f\x1f"]));
+t(()=>{String.prototype.toJSON=function(){return "J"+this};Number.prototype.toJSON=function(){return 42};try{return JSON.stringify([{a:"x",b:1},"y",2])}finally{delete String.prototype.toJSON;delete Number.prototype.toJSON}});
+}
+all(); all();
+(r.join("|") + "#" + L.join()).replace(/\n */g, "~").replace(/[^ -~]/g, function (c) { return "<" + c.charCodeAt(0).toString(16) + ">"; })
+----
+string:[{"a":1,"b":"x\"y","c":null},{"a":0,"b":"<2028><e9>"},{"a":null,"b":"12345678\\"},{"a":1.5,"b":"12345\n78","c":[1,"2",{"a":1,"b":2,"c":{}}]}]|string:[~{~"a": 1,~"b": [~2~]~},~3,~"s",~true,~null,~null,~null,~null~]|TypeError:Converting circular stru|TypeError:Converting circular stru|TypeError:Do not know how to seria|string:[{"a":"1970-01-01T00:00:00.000Z","b":"b!","c":"z","d":3}]|string:[{"b":2}]|string:[{"b":2}]|string:[1,null,3]|string:[{"a":1,"c":3},{"a":1,"c":3,"z":1}]|string:["p","<7f>\u001f"]|string:[{"a":"x","b":1},"y",2]|string:[{"a":1,"b":"x\"y","c":null},{"a":0,"b":"<2028><e9>"},{"a":null,"b":"12345678\\"},{"a":1.5,"b":"12345\n78","c":[1,"2",{"a":1,"b":2,"c":{}}]}]|string:[~{~"a": 1,~"b": [~2~]~},~3,~"s",~true,~null,~null,~null,~null~]|TypeError:Converting circular stru|TypeError:Converting circular stru|TypeError:Do not know how to seria|string:[{"a":"1970-01-01T00:00:00.000Z","b":"b!","c":"z","d":3}]|string:[{"b":2}]|string:[{"b":2}]|string:[1,null,3]|string:[{"a":1,"c":3},{"a":1,"c":3,"z":1}]|string:["p","<7f>\u001f"]|string:[{"a":"x","b":1},"y",2]#
+
+==== js split of text that is not ASCII
+var s = 'ä--b---€\u{1F600}--\u{100001}-', r = [s.split('--').join('|'), s.split('--', 2).length, s.split('€').length, s.split('\u{1F600}').map(function (x) { return x.length; }).join(), s.split('-').length, 'aäaäa'.split('äa').join('|'), 'ä'.split('ä').length];
+var long = ''; for (var i = 0; i < 20000; i++) long += 'ö' + i + '\u0001'; r.push(long.split('\u0001').length); r.join(';')
+----
+ä|b|-€😀|􀀁-;2;2;8,5;9;a||;2;20001

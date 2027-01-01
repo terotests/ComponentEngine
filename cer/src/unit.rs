@@ -26,7 +26,7 @@ use crate::vm::*;
 
 /// Bumped when the text, the ops or what they mean change: older texts
 /// are then not read.
-pub const UNIT_FORMAT: int = 2;
+pub const UNIT_FORMAT: int = 3;
 
 pub struct Unit {
     pub atom_names: Vec<String>,
@@ -81,22 +81,16 @@ pub fn atom_operand(code: int) -> int {
 
 /// A parsed script compiled as a unit.
 pub fn compile(ast: Ast, root: int) -> Unit {
-    let names = first_atoms();
-    let mut atoms: HashMap<String, int> = HashMap::new();
-    let mut i: int = 0;
-    for n in names.iter() {
-        atoms.insert(n.clone(), i);
-        i += 1;
-    }
+    let tab = AtomTab::of(first_atoms());
     let source = ast.source.clone();
-    let mut c = Compiler::new(ast, atoms, names, 0);
+    let mut c = Compiler::new(ast, tab, 0);
     let entry = c.compile_program(root);
     let mut u = Unit::new();
     if !c.error.is_empty() || entry < 0 {
         u.error = if c.error.is_empty() { String::from("SyntaxError") } else { c.error.clone() };
         return u;
     }
-    u.atom_names = c.atom_names;
+    u.atom_names = c.tab.names;
     u.protos = c.protos;
     u.entry = entry;
     u.source = source;
@@ -140,7 +134,7 @@ pub fn link(vm: &mut Vm, u: Unit) -> int {
                 let kb = p.code[ci].b as usize;
                 let mut si: usize = p.cstrs.len();
                 if kb < p.consts.len() {
-                    if let Val::Str(k) = p.consts[kb] {
+                    if let Some(k) = p.consts[kb].as_str() {
                         si = k as usize;
                     }
                 }
@@ -150,6 +144,10 @@ pub fn link(vm: &mut Vm, u: Unit) -> int {
                 }
             }
             ci += 1;
+        }
+        // a lazy function's desc too (pcomp lazy_stub)
+        if p.lazy != 0 && p.lazy_desc.contains(";p|") {
+            p.lazy_desc = remap_priv_ids(p.lazy_desc.as_str(), &mut ids, vm);
         }
         vm.link_strs(&mut p);
         if p.fwd_atom >= 0 {
@@ -175,6 +173,7 @@ pub fn link(vm: &mut Vm, u: Unit) -> int {
         pack_code(&mut p);
         vm.protos.push(p);
     }
+    vm.link_done();
     base + u.entry
 }
 
@@ -219,16 +218,19 @@ fn remap_priv_ids(s: &str, ids: &mut HashMap<String, int>, vm: &mut Vm) -> Strin
 // ---- the text
 
 pub fn put_num(out: &mut String, v: int) {
-    let mut z: int = if v >= 0 { v * 2 } else { -v * 2 - 1 };
-    loop {
-        let d = z % 32;
-        z = z / 32;
-        if z == 0 {
-            out.push(char_of(48 + d));
-            return;
-        }
+    // the sign is the first digit's lowest bit. Split off before anything
+    // is doubled: where `int` has 32 bits (Ranger's C++), v * 2 does not
+    // fit for a v of 2^30 and up (a hash, the random state)
+    let neg = v < 0;
+    let m: int = if neg { -(v + 1) } else { v };
+    let mut d: int = (m % 16) * 2 + (if neg { 1 } else { 0 });
+    let mut z: int = m / 16;
+    while z != 0 {
         out.push(char_of(80 + d));
+        d = z % 32;
+        z = z / 32;
     }
+    out.push(char_of(48 + d));
 }
 
 pub fn char_of(c: int) -> char {
@@ -239,12 +241,13 @@ pub fn char_of(c: int) -> char {
 }
 
 pub fn put_str(out: &mut String, s: &str) {
-    // printable ASCII as it is (the text stays ASCII, so a reader can cut
+    // printable ASCII, with line ends and tabs (a program's source), as
+    // it is (the text stays ASCII, so a reader can cut
     // it by position), anything else as code points
     let mut plain = true;
     for c in s.chars() {
         let k = c as int;
-        if k < 32 || k > 126 {
+        if k > 126 || (k < 32 && k != 10 && k != 9) {
             plain = false;
             break;
         }
@@ -307,41 +310,42 @@ pub fn encode(u: &Unit, input: &str) -> String {
         put_bool(&mut out, p.generator);
         put_bool(&mut out, p.is_async);
         put_bool(&mut out, p.lexical_ctor);
+        put_num(&mut out, p.lazy);
+        if p.lazy != 0 {
+            put_num(&mut out, p.lazy_at);
+            put_str(&mut out, p.lazy_desc.as_str());
+        }
         // where the function's text is: none, in the source, its own
-        match &p.src {
-            Val::Undef => put_num(&mut out, 0),
-            Val::Str(k) => {
-                let s = &p.cstrs[*k as usize];
+        if (&p.src).is_undef() { put_num(&mut out, 0) } else if let Some(k) = (&p.src).as_str() {
+                let s = &p.cstrs[k as usize];
                 if s.as_str() == u.source.as_str() {
                     put_num(&mut out, 1);
                 } else {
                     put_num(&mut out, 2);
                     put_str(&mut out, s.as_str());
                 }
-            }
-            _ => return String::new(),
-        }
+            } else { return String::new() }
         put_num(&mut out, p.src_start);
         put_num(&mut out, p.src_end);
         put_num(&mut out, p.consts.len() as int);
         for c in p.consts.iter() {
-            match c {
-                Val::Undef => put_num(&mut out, 0),
-                Val::Null => put_num(&mut out, 1),
-                Val::Bool(b) => put_num(&mut out, if *b { 3 } else { 2 }),
-                Val::Num(x) => {
+            match c.kind() {
+                VK::Undef => put_num(&mut out, 0),
+                VK::Null => put_num(&mut out, 1),
+                VK::Bool(b) => put_num(&mut out, if b { 3 } else { 2 }),
+                VK::Num(x) => {
                     put_num(&mut out, 4);
-                    put_double(&mut out, *x);
+                    put_double(&mut out, x);
                 }
-                Val::Str(k) => {
+                VK::Str(k) => {
                     put_num(&mut out, 5);
-                    put_str(&mut out, p.cstrs[*k as usize].as_str());
+                    put_str(&mut out, p.cstrs[k as usize].as_str());
                 }
-                Val::Big(x) => {
+                VK::Big(x) => {
                     put_num(&mut out, 6);
-                    put_num(&mut out, *x as int);
+                    put_num(&mut out, x as int);
                 }
-                Val::Obj(_) => return String::new(),
+                VK::Obj(_) => return String::new(),
             }
         }
         put_num(&mut out, p.code.len() as int);
@@ -366,33 +370,58 @@ impl Reader {
         Reader { s: String::from(text), pos: 0, len: text.as_bytes().len() as int, bad: false }
     }
 
-    pub fn num(&mut self) -> int {
-        let mut v: int = 0;
-        let mut scale: int = 1;
-        loop {
-            if self.pos >= self.len {
-                self.bad = true;
-                return 0;
-            }
-            let c = self.s.as_bytes()[self.pos as usize] as int;
-            self.pos += 1;
-            if c >= 48 && c < 80 {
-                v += (c - 48) * scale;
-                break;
-            }
-            if c >= 80 && c < 112 {
-                v += (c - 80) * scale;
-                scale = scale * 32;
-                continue;
-            }
+    /// The next digit: 0..31 a number's last, 32..63 one that more follow;
+    /// -1, and `bad`, when there is none.
+    fn digit(&mut self) -> int {
+        if self.pos >= self.len {
             self.bad = true;
+            return -1;
+        }
+        let c = self.s.as_bytes()[self.pos as usize] as int;
+        self.pos += 1;
+        if c < 48 || c >= 112 {
+            self.bad = true;
+            return -1;
+        }
+        c - 48
+    }
+
+    pub fn num(&mut self) -> int {
+        // the first digit's lowest bit is the sign, the rest of it the
+        // number's lowest four bits (put_num): the number is never held
+        // doubled, which a 32-bit `int` has no room for
+        let mut c = self.digit();
+        if c < 0 {
             return 0;
         }
-        if v % 2 == 0 {
-            v / 2
-        } else {
-            -((v + 1) / 2)
+        let mut more = c >= 32;
+        if more {
+            c -= 32;
         }
+        let neg = c % 2 == 1;
+        let mut v: int = c / 2;
+        let mut scale: int = 16;
+        while more {
+            c = self.digit();
+            if c < 0 {
+                return 0;
+            }
+            more = c >= 32;
+            if more {
+                c -= 32;
+            }
+            v += c * scale;
+            if more {
+                if scale > 0x1000000000000 {
+                    // more digits than any number the writer makes (damaged
+                    // text); the next step would overflow i64
+                    self.bad = true;
+                    return 0;
+                }
+                scale = scale * 32;
+            }
+        }
+        if neg { -v - 1 } else { v }
     }
 
     pub fn string(&mut self) -> String {
@@ -402,6 +431,16 @@ impl Reader {
             if n < 0 || self.pos + n > self.len {
                 self.bad = true;
                 return String::new();
+            }
+            // the writer's plain text is ASCII; a damaged text may cut a
+            // character in two
+            let mut j = self.pos;
+            while j < self.pos + n {
+                if (self.s.as_bytes()[j as usize] as int) >= 128 {
+                    self.bad = true;
+                    return String::new();
+                }
+                j += 1;
             }
             let out = String::from(&self.s[(self.pos as usize)..((self.pos + n) as usize)]);
             self.pos += n;
@@ -460,6 +499,11 @@ pub fn decode(text: &str, input: &str) -> Unit {
         p.generator = r.flag();
         p.is_async = r.flag();
         p.lexical_ctor = r.flag();
+        p.lazy = r.num();
+        if p.lazy != 0 {
+            p.lazy_at = r.num();
+            p.lazy_desc = r.string();
+        }
         let sk = r.num();
         if sk == 1 {
             p.src = Val::Str(p.cstrs.len() as int);
@@ -475,7 +519,7 @@ pub fn decode(text: &str, input: &str) -> Unit {
         while j < nc && !r.bad {
             let t = r.num();
             let v = if t == 1 {
-                Val::Null
+                Val::Null()
             } else if t == 2 {
                 Val::Bool(false)
             } else if t == 3 {
@@ -489,7 +533,7 @@ pub fn decode(text: &str, input: &str) -> Unit {
             } else if t == 6 {
                 Val::Big((r.num() as double) + 0.0)
             } else {
-                Val::Undef
+                Val::Undef()
             };
             p.consts.push(v);
             j += 1;
@@ -514,25 +558,68 @@ pub fn decode(text: &str, input: &str) -> Unit {
     u
 }
 
-/// Every atom and closure operand in range (a damaged text must not index
+/// Every function's code passes code_ok (a damaged text must not index
 /// past the tables).
 fn valid(u: &Unit) -> bool {
     let na = u.atom_names.len() as int;
     let np = u.protos.len() as int;
     for p in u.protos.iter() {
-        let nc = p.consts.len() as int;
-        for op in p.code.iter() {
-            let k = atom_operand((op.code as int));
-            if ((k == 1 || k == 3) && (op.a < 0 || (op.a as int) >= na)) || (k == 2 && (op.b < 0 || (op.b as int) >= na)) || (k == 3 && (op.b as int) >= na) {
-                return false;
-            }
-            if (op.code as int) == OP_CLOSURE && (op.a < 0 || (op.a as int) >= np) {
-                return false;
-            }
-            if ((op.code as int) == OP_CONST || (op.code as int) == OP_SET_NAME || (op.code as int) == OP_CHECK_TDZ) && (op.a < 0 || (op.a as int) >= nc) {
-                return false;
-            }
+        if !code_ok(p, na, np) {
+            return false;
         }
     }
     true
+}
+
+/// A function's code read from a text (a code cache unit, a snapshot) is
+/// one the interpreters can run without indexing past their tables: its
+/// counts are sane; every atom, closure, constant and local operand is in
+/// range; and the stack depth is the same on every path to an op, never
+/// below the frame, from known ops only (regs::Tr::flow, as the register
+/// translation checks it). `na` atoms, `np` functions.
+pub fn code_ok(p: &Proto, na: int, np: int) -> bool {
+    let n = p.code.len() as int;
+    let ns = p.nslots;
+    if ns < 0 || ns > 1000000 || p.nparams < 0 || p.nparams > ns || p.env_size < 0 || p.env_size > 1000000 || p.rest < -1 || p.rest > ns {
+        return false;
+    }
+    let nc = p.consts.len() as int;
+    for op in p.code.iter() {
+        let c = op.code as int;
+        let k = atom_operand(c);
+        if ((k == 1 || k == 3) && (op.a < 0 || (op.a as int) >= na)) || (k == 2 && (op.b < 0 || (op.b as int) >= na)) || (k == 3 && (op.b as int) >= na) {
+            return false;
+        }
+        if c == OP_CLOSURE && (op.a < 0 || (op.a as int) >= np) {
+            return false;
+        }
+        if (c == OP_CONST || c == OP_SET_NAME || c == OP_CHECK_TDZ) && (op.a < 0 || (op.a as int) >= nc) {
+            return false;
+        }
+        let local_a = c == OP_GET_LOCAL || c == OP_SET_LOCAL || c == OP_SET_LOCAL_POP || c == OP_INC_LOCAL || c == OP_POSTINC_LOCAL || c == OP_PREINC_LOCAL || c == OP_GET_LOCAL_PROP || c == OP_ADD_LOCAL_POP || c == OP_GET_LOCAL2;
+        if local_a && (op.a < 0 || (op.a as int) >= ns) {
+            return false;
+        }
+        if c == OP_GET_LOCAL2 && (op.b < 0 || (op.b as int) >= ns) {
+            return false;
+        }
+        if c == OP_LOCAL_NULL_JF && (op.b < 0 || ((op.b / 256) as int) >= ns) {
+            return false;
+        }
+        if (c == OP_CALL || c == OP_CALL_EVAL || c == OP_NEW || c == OP_SUPER_CALL || c == OP_NEW_ARRAY || c == OP_CONCAT || c == OP_OBJ_REST) && (op.a < 0 || op.a > 1048576) {
+            return false;
+        }
+        if c == OP_OBJ_REST && (op.b < 0 || op.b > 1048576) {
+            return false;
+        }
+        if (c == OP_GET_ENV || c == OP_SET_ENV || c == OP_GET_ENV_UNDEF || c == OP_ADD_ENV_POP) && (op.a < 0 || op.b < 0) {
+            return false;
+        }
+    }
+    if n == 0 {
+        return true;
+    }
+    let mut f = crate::regs::Fl::new(n);
+    f.run(&p.code);
+    f.err.is_empty()
 }

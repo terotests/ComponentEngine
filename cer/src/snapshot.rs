@@ -26,11 +26,25 @@ use crate::vm::*;
 pub const SNAPSHOT_FORMAT: int = 3;
 
 struct Strings {
+    /// by handle: a text many values share (a program's source, which
+    /// every function of it holds) is hashed once
+    by_handle: HashMap<int, int>,
     index: HashMap<String, int>,
     list: Vec<String>,
 }
 
 impl Strings {
+    fn id_of(&mut self, vm: &Vm, h: int) -> int {
+        match self.by_handle.get(&h) {
+            Some(i) => *i,
+            None => {
+                let i = self.id(vm.sref(h));
+                self.by_handle.insert(h, i);
+                i
+            }
+        }
+    }
+
     fn id(&mut self, s: &str) -> int {
         match self.index.get(s) {
             Some(i) => *i,
@@ -45,29 +59,30 @@ impl Strings {
 }
 
 fn put_val(out: &mut String, st: &mut Strings, vm: &Vm, v: &Val) {
-    match v {
-        Val::Undef => put_num(out, 0),
-        Val::Null => put_num(out, 1),
-        Val::Bool(b) => put_num(out, if *b { 3 } else { 2 }),
-        Val::Num(x) => put_number(out, *x),
-        Val::Str(s) => {
+    match v.kind() {
+        VK::Undef => put_num(out, 0),
+        VK::Null => put_num(out, 1),
+        VK::Bool(b) => put_num(out, if b { 3 } else { 2 }),
+        VK::Num(x) => put_number(out, x),
+        VK::Str(s) => {
             put_num(out, 5);
-            put_num(out, st.id(vm.sref(*s)));
+            put_num(out, st.id_of(vm, s));
         }
-        Val::Obj(o) => {
+        VK::Obj(o) => {
             put_num(out, 6);
-            put_num(out, *o);
+            put_num(out, o);
         }
-        Val::Big(n) => {
+        VK::Big(n) => {
             put_num(out, 8);
-            put_num(out, *n as int);
+            put_num(out, n as int);
         }
     }
 }
 
-/// A number: 7 and the integer for a small whole one, else 4 and its text.
+/// A number: 7 and the integer for a small whole one (one `int` holds on
+/// every target: Ranger's C++ has 32 bits), else 4 and its text.
 fn put_number(out: &mut String, x: double) {
-    if x == x && x >= -9007199254740991.0 && x <= 9007199254740991.0 && x == x.floor() && !(x == 0.0 && 1.0 / x < 0.0) {
+    if x == x && x >= -2147483647.0 && x <= 2147483647.0 && x == x.floor() && !(x == 0.0 && 1.0 / x < 0.0) {
         put_num(out, 7);
         put_num(out, x as int);
     } else {
@@ -79,9 +94,9 @@ fn put_number(out: &mut String, x: double) {
 fn get_val(r: &mut Reader, strs: &Vec<Val>) -> Val {
     let t = r.num();
     if t == 0 {
-        Val::Undef
+        Val::Undef()
     } else if t == 1 {
-        Val::Null
+        Val::Null()
     } else if t == 2 {
         Val::Bool(false)
     } else if t == 3 {
@@ -92,19 +107,54 @@ fn get_val(r: &mut Reader, strs: &Vec<Val>) -> Val {
         let i = r.num();
         if i < 0 || i >= strs.len() as int {
             r.bad = true;
-            return Val::Undef;
+            return Val::Undef();
         }
         strs[i as usize].clone()
     } else if t == 6 {
-        Val::Obj(r.num())
+        // whether the object exists is checked once every object is back
+        // (in_objs); a number that is no index at all is refused here
+        let o = r.num();
+        if o < 0 || o > 0xFFFF_FFFF {
+            r.bad = true;
+            return Val::Undef();
+        }
+        Val::Obj(o)
     } else if t == 7 {
         Val::Num(r.num() as double)
     } else if t == 8 {
         Val::Big((r.num() as double) + 0.0)
     } else {
         r.bad = true;
-        Val::Undef
+        Val::Undef()
     }
+}
+
+/// A map's keys in the order of their values (object or symbol handles:
+/// BigInts, the symbol registry), so that the same state gives the same
+/// text whatever order the hash map keeps.
+fn keys_by_value_str(m: &HashMap<String, int>) -> Vec<String> {
+    let mut by_v: HashMap<int, String> = HashMap::new();
+    let mut vs: Vec<int> = Vec::new();
+    for (k, v) in m.iter() {
+        by_v.insert(*v, k.clone());
+        vs.push(*v);
+    }
+    let mut out: Vec<String> = Vec::new();
+    if by_v.len() != m.len() {
+        // two keys with one value: keep the hash map's order
+        for (k, _v) in m.iter() {
+            out.push(k.clone());
+        }
+        return out;
+    }
+    vs.sort();
+    for v in vs.iter() {
+        match by_v.get(v) {
+            Some(k) => out.push(k.clone()),
+            None => {}
+        }
+    }
+    out
 }
 
 fn put_ints(out: &mut String, v: &Vec<int>) {
@@ -153,10 +203,7 @@ fn get_str(r: &mut Reader, texts: &Vec<Rc<String>>) -> String {
 }
 
 fn in_objs(v: &Val, no: int) -> bool {
-    match v {
-        Val::Obj(o) => *o >= 0 && *o < no,
-        _ => true,
-    }
+    if let Some(o) = v.as_obj() { o >= 0 && o < no } else { true }
 }
 
 /// The engine's state as text; "" when it is not idle (a script running,
@@ -168,7 +215,7 @@ pub fn snapshot(vm: &Vm) -> String {
     if !(idle || vm.suspended) || vm.throwing || vm.native_depth != 0 || !vm.temp_roots.is_empty() {
         return String::new();
     }
-    let mut st = Strings { index: HashMap::new(), list: Vec::new() };
+    let mut st = Strings { by_handle: HashMap::new(), index: HashMap::new(), list: Vec::new() };
     let mut b = String::new();
     put_num(&mut b, vm.atom_names.len() as int);
     for a in vm.atom_names.iter() {
@@ -198,7 +245,7 @@ pub fn snapshot(vm: &Vm) -> String {
         put_num(&mut b, p.env_size);
         put_num(&mut b, p.rest);
         let mut flags: int = 0;
-        let fl = vec![p.uses_args, p.arrow, p.strict, p.class_ctor, p.derived, p.method, p.getter_setter, p.generator, p.is_async, p.lexical_ctor];
+        let fl = vec![p.uses_args, p.arrow, p.strict, p.class_ctor, p.derived, p.method, p.getter_setter, p.generator, p.is_async, p.lexical_ctor, p.lazy != 0];
         let mut bit: int = 1;
         for f in fl.iter() {
             if *f {
@@ -210,6 +257,11 @@ pub fn snapshot(vm: &Vm) -> String {
         put_val(&mut b, &mut st, vm, &p.src);
         put_num(&mut b, p.src_start);
         put_num(&mut b, p.src_end);
+        if p.lazy != 0 {
+            put_num(&mut b, p.lazy);
+            put_num(&mut b, p.lazy_at);
+            put_num(&mut b, st.id(p.lazy_desc.as_str()));
+        }
         put_vals(&mut b, &mut st, vm, &p.consts);
         let ops = proto_ops(p);
         put_num(&mut b, ops.len() as int);
@@ -256,24 +308,62 @@ pub fn snapshot(vm: &Vm) -> String {
         put_vals(&mut b, &mut st, vm, &vm.evecs[o.elems as usize].v);
         let cold = &vm.colds[o.cold as usize];
         put_vals(&mut b, &mut st, vm, &cold.elems2);
-        put_num(&mut b, cold.nums.len() as int);
-        for x in cold.nums.iter() {
-            put_number(&mut b, *x);
+        if o.class == C_ARRAYBUFFER && (cold.home < 0 || cold.home == crate::typed::TK_BYTES) {
+            // a buffer's bytes, each a number as an element would be
+            put_num(&mut b, cold.bytes.len() as int);
+            for x in cold.bytes.iter() {
+                put_number(&mut b, *x as double);
+            }
+        } else {
+            put_num(&mut b, cold.nums.len() as int);
+            for x in cold.nums.iter() {
+                put_number(&mut b, *x);
+            }
         }
         put_num(&mut b, o.func as int);
         put_num(&mut b, o.env as int);
         put_val(&mut b, &mut st, vm, &cold.prim);
         put_num(&mut b, cold.home);
         put_num(&mut b, o.pos as int);
+        if o.class == C_ITER && (o.pos & 3) == 3 {
+            // a for-in walking a shape (Vm::for_in_iter): shapes are made
+            // again on restore, so the keys it has left go in the text
+            put_ints(&mut b, &for_in_rest(vm, o.env as int, o.func as int, (o.pos >> 2) as int));
+        }
         put_num(&mut b, if o.extensible { 1 } else { 0 });
         // a Map's or Set's index (by map_key) is kept; an object's is
         // made again from its keys
         if o.class == C_MAP || o.class == C_SET {
-            put_num(&mut b, cold.index.len() as int);
+            // in key order: a hash map's order changes from map to map,
+            // and the same state must give the same text
+            // by entry: each key has its own (value.rs Cold::index)
+            let mut ents: Vec<int> = Vec::new();
+            let mut by_ent: HashMap<int, int> = HashMap::new();
             for (k, v) in cold.index.iter() {
-                put_num(&mut b, *k);
-                put_num(&mut b, *v);
+                ents.push(*v);
+                by_ent.insert(*v, *k);
             }
+            put_num(&mut b, ents.len() as int);
+            if by_ent.len() != ents.len() {
+                // two keys on one entry: the hash map's order
+                for (k, v) in cold.index.iter() {
+                    put_num(&mut b, *k);
+                    put_num(&mut b, *v);
+                }
+            } else {
+                ents.sort();
+                for v in ents.iter() {
+                    put_num(&mut b, *by_ent.get(v).unwrap_or(&0));
+                    put_num(&mut b, *v);
+                }
+            }
+            put_ints(&mut b, &cold.marks);
+        }
+        if o.class == C_SARGS {
+            // a sloppy function's arguments mapped to its parameters
+            // (map_arg / slow_args): which element reads which env slot.
+            // Left out, a restored `arguments[1]` no longer followed
+            // `b = …` (JSC parameter-scoping.js under the snapshot oracle)
             put_ints(&mut b, &cold.marks);
         }
     }
@@ -324,13 +414,16 @@ pub fn snapshot(vm: &Vm) -> String {
         if vm.idx_protos { 1 } else { 0 },
         if vm.pcomp { 1 } else { 0 },
         vm.priv_seq,
+        vm.glex_rec,
     ];
     put_ints(&mut b, &ints);
     // the table of large BigInts (objects) by their text
-    put_num(&mut b, vm.bigints.len() as int);
-    for (k, v) in vm.bigints.iter() {
+    // (by handle, not in the hash map's order)
+    let big = keys_by_value_str(&vm.bigints);
+    put_num(&mut b, big.len() as int);
+    for k in big.iter() {
         put_num(&mut b, st.id(k.as_str()));
-        put_num(&mut b, *v);
+        put_num(&mut b, *vm.bigints.get(k).unwrap_or(&-1));
     }
     put_ints(&mut b, &vm.roots);
     put_num(&mut b, vm.out.len() as int);
@@ -338,10 +431,11 @@ pub fn snapshot(vm: &Vm) -> String {
         put_num(&mut b, st.id(l.as_str()));
     }
     put_ints(&mut b, &vm.symbols);
-    put_num(&mut b, vm.symbol_registry.len() as int);
-    for (k, v) in vm.symbol_registry.iter() {
+    let reg = keys_by_value_str(&vm.symbol_registry);
+    put_num(&mut b, reg.len() as int);
+    for k in reg.iter() {
         put_num(&mut b, st.id(k.as_str()));
-        put_num(&mut b, *v);
+        put_num(&mut b, *vm.symbol_registry.get(k).unwrap_or(&-1));
     }
     put_vals(&mut b, &mut st, vm, &vm.pending_jobs());
     put_num(&mut b, vm.del_count);
@@ -390,6 +484,41 @@ pub fn snapshot(vm: &Vm) -> String {
 /// An engine's state from a snapshot's text, into `vm` (a new Vm); false
 /// when the text is not one, and `vm` is then not to be used.
 pub fn restore(vm: &mut Vm, text: &str) -> bool {
+    restore_as(vm, text, true, false)
+}
+
+/// restore of a text the engine itself carries (the prelude's): its code
+/// is not checked again (unit::code_ok).
+pub fn restore_built_in(vm: &mut Vm, text: &str) -> bool {
+    restore_as(vm, text, false, false)
+}
+
+/// `restore` with `keep_tables`: `vm.objs` and `vm.colds` are emptied and
+/// filled again in the room they have, tables a host kept from a dropped
+/// engine (Engine::from_snapshot_with).
+pub fn restore_with(vm: &mut Vm, text: &str, keep_tables: bool) -> bool {
+    restore_as(vm, text, true, keep_tables)
+}
+
+/// A table's room for `n` items (a count read from the text). Each item
+/// takes at least one character of the text, so a damaged count past what
+/// is left does not ask for more memory than the text can fill.
+fn room(n: int, r: &Reader) -> usize {
+    let left = r.len - r.pos;
+    if n <= 0 || left <= 0 {
+        return 0;
+    }
+    if n > left {
+        left as usize
+    } else {
+        n as usize
+    }
+}
+
+/// restore; `check`: every function's code passes unit::code_ok. The
+/// tables are made to their size at once (the counts come first), so a
+/// restore does not grow them step by step.
+fn restore_as(vm: &mut Vm, text: &str, check: bool, keep_tables: bool) -> bool {
     let mut r = Reader::new(text);
     if r.num() != SNAPSHOT_FORMAT {
         return false;
@@ -398,8 +527,8 @@ pub fn restore(vm: &mut Vm, text: &str) -> bool {
     // the snapshot's strings stay (pinned): constants and names mostly
     vm.reset_strs();
     vm.type_vals = Vec::new();
-    let mut strs: Vec<Val> = Vec::new();
-    let mut texts: Vec<Rc<String>> = Vec::new();
+    let mut strs: Vec<Val> = Vec::with_capacity(room(ns, &r));
+    let mut texts: Vec<Rc<String>> = Vec::with_capacity(room(ns, &r));
     let mut i: int = 0;
     while i < ns && !r.bad {
         let t = Rc::new(r.string());
@@ -408,13 +537,12 @@ pub fn restore(vm: &mut Vm, text: &str) -> bool {
         strs.push(v);
         i += 1;
     }
-    vm.atoms = HashMap::new();
+    vm.tab = Vec::new();
     vm.idx_pending = Vec::new();
     vm.fa_tab = Vec::new();
     vm.atom_hash = Vec::new();
     vm.fa_seen = 0;
     vm.fa_count = 0;
-    vm.atom_names = Vec::new();
     vm.atom_cache = Vec::new();
     vm.idx_keys = Vec::new();
     vm.idx_vals = Vec::new();
@@ -423,10 +551,11 @@ pub fn restore(vm: &mut Vm, text: &str) -> bool {
     vm.atom_vals = Vec::new();
     vm.char_vals = Vec::new();
     let na = r.num();
+    vm.atom_names = Vec::with_capacity(room(na, &r));
     i = 0;
     while i < na && !r.bad {
         let a = get_str(&mut r, &texts);
-        vm.atoms.insert(a.clone(), i);
+        vm.idx_pending.push(i);
         vm.atom_names.push(a);
         i += 1;
     }
@@ -442,7 +571,6 @@ pub fn restore(vm: &mut Vm, text: &str) -> bool {
         vm.symbol_atoms.insert(k, v);
         i += 1;
     }
-    vm.protos = Vec::new();
     vm.rcode = Vec::new();
     vm.kvals = Vec::new();
     vm.rtab = Vec::new();
@@ -450,8 +578,11 @@ pub fn restore(vm: &mut Vm, text: &str) -> bool {
     vm.ic2 = Vec::new();
     vm.mcache = Vec::new();
     vm.pic = Vec::new();
+    vm.pic_mega = -1;
     vm.shape_epoch += 1;
+    vm.chain_epoch += 1;
     let np = r.num();
+    vm.protos = Vec::with_capacity(room(np, &r));
     i = 0;
     while i < np && !r.bad {
         let name = get_str(&mut r, &texts);
@@ -475,6 +606,11 @@ pub fn restore(vm: &mut Vm, text: &str) -> bool {
         p.src = get_val(&mut r, &strs);
         p.src_start = r.num();
         p.src_end = r.num();
+        if (flags / 1024) % 2 == 1 {
+            p.lazy = r.num();
+            p.lazy_at = r.num();
+            p.lazy_desc = get_str(&mut r, &texts);
+        }
         p.consts = get_vals(&mut r, &strs);
         let nc = r.num();
         let mut k: int = 0;
@@ -485,12 +621,19 @@ pub fn restore(vm: &mut Vm, text: &str) -> bool {
             p.code.push(Op { code: (code as i32), a: (a as i32), b: (b as i32), c: -1 });
             k += 1;
         }
+        if check && !r.bad && !crate::unit::code_ok(&p, na, np) {
+            r.bad = true;
+        }
         pack_code(&mut p);
         vm.protos.push(p);
         i += 1;
     }
-    vm.objs = Vec::new();
-    vm.colds = Vec::new();
+    if keep_tables {
+        vm.objs.clear();
+        vm.colds.clear();
+    } else {
+        vm.colds = Vec::new();
+    }
     vm.colds.push(Cold::new());
     vm.free_colds = Vec::new();
     vm.evecs = Vec::new();
@@ -501,7 +644,12 @@ pub fn restore(vm: &mut Vm, text: &str) -> bool {
     vm.shapes = Vec::new();
     vm.shapes.push(Shape::new());
     vm.free_shapes = Vec::new();
+    vm.t_far = TFar::new();
     let no = r.num();
+    if !keep_tables {
+        vm.objs = Vec::with_capacity(room(no, &r));
+    }
+    let mut for_ins: Vec<(int, Vec<int>)> = Vec::new();
     i = 0;
     while i < no && !r.bad {
         let class = r.num();
@@ -530,20 +678,26 @@ pub fn restore(vm: &mut Vm, text: &str) -> bool {
         while k < nn && !r.bad {
             let x = get_val(&mut r, &strs);
             has_cold = true;
-            cold.nums.push(match x {
-                Val::Num(d) => d,
-                _ => 0.0,
-            });
+            cold.nums.push(if let Some(d) = x.as_num() { d } else { 0.0 });
             k += 1;
         }
         o.func = r.num() as i32;
         o.env = r.num() as i32;
         cold.prim = get_val(&mut r, &strs);
         cold.home = r.num();
-        if !matches!(cold.prim, Val::Undef) || cold.home != -1 {
+        if !cold.prim.is_undef() || cold.home != -1 {
             has_cold = true;
         }
+        if class == C_ARRAYBUFFER as int {
+            buffer_contents(&mut cold);
+        }
         o.pos = r.num() as i32;
+        if class == C_ITER as int && (o.pos & 3) == 3 {
+            // the keys a shape-walking for-in had left: made a key list
+            // below, once every object is back
+            let rest = get_ints(&mut r);
+            for_ins.push(((vm.objs.len() as int), rest));
+        }
         let bits = r.num();
         o.extensible = bits % 2 == 1;
         if class == C_MAP as int || class == C_SET as int {
@@ -557,6 +711,12 @@ pub fn restore(vm: &mut Vm, text: &str) -> bool {
             }
             cold.marks = get_ints(&mut r);
             has_cold = true;
+        }
+        if class == C_SARGS as int {
+            cold.marks = get_ints(&mut r);
+            if !cold.marks.is_empty() {
+                has_cold = true;
+            }
         }
         if has_cold {
             o.cold = (vm.colds.len() as int) as i32;
@@ -573,16 +733,50 @@ pub fn restore(vm: &mut Vm, text: &str) -> bool {
             while j < keys.len() {
                 // the value straight in: the objects it names may come
                 // later, and recount() counts them at the end
-                let slot = vm.add_own(oi, keys[j], Val::Undef, attrs[j]);
+                let slot = vm.add_own(oi, keys[j], Val::Undef(), attrs[j]);
                 vm.objs[oi as usize].set_slot(slot as usize, vals[j].clone());
                 j += 1;
             }
         }
         i += 1;
     }
-    vm.free_list = get_ints(&mut r);
+    // the free list is checked with the rest of the state: until then the
+    // key lists below are made at the end of the objects, never in a slot
+    // the text names
+    let free_list = get_ints(&mut r);
+    vm.free_list = Vec::new();
+    // each shape-walking for-in iterator becomes one over a key list (as
+    // OP_ITER_KEYS makes for any object): env the list, home the object,
+    // every key checked against the object, since it may have changed
+    let na = vm.atom_names.len() as int;
+    for (it, rest) in for_ins.iter() {
+        if r.bad {
+            break;
+        }
+        let src = vm.objs[*it as usize].env as int;
+        let mut keys: Vec<Val> = Vec::new();
+        for a in rest.iter() {
+            if *a < 0 || *a >= na {
+                r.bad = true;
+                break;
+            }
+            keys.push(vm.atom_val(*a));
+        }
+        let arr = vm.new_array(keys);
+        let ob = &mut vm.objs[*it as usize];
+        ob.env = arr as i32;
+        ob.func = 0;
+        ob.pos = 0;
+        let c = vm.cold_id(*it) as usize;
+        vm.colds[c].home = if src >= 0 { src } else { -1 };
+        vm.colds[c].prim = Val::Undef();
+        if src < 0 {
+            vm.objs[*it as usize].env = -1;
+        }
+    }
+    vm.free_list = free_list;
     let ints = get_ints(&mut r);
-    if ints.len() != 45 {
+    if ints.len() != 46 {
         return false;
     }
     vm.global = ints[0];
@@ -634,6 +828,7 @@ pub fn restore(vm: &mut Vm, text: &str) -> bool {
     vm.idx_protos = ints[42] == 1;
     vm.pcomp = ints[43] == 1;
     vm.priv_seq = ints[44];
+    vm.glex_rec = ints[45];
     vm.bigints = HashMap::new();
     let nb = r.num();
     i = 0;
@@ -744,8 +939,8 @@ pub fn restore(vm: &mut Vm, text: &str) -> bool {
             let mut j: usize = 0;
             while j < vm.evecs[e].v.len() && j < vm.colds[c].marks.len() {
                 if vm.colds[c].marks[j] == 0 {
-                    if let Val::Str(h) = &vm.evecs[e].v[j] {
-                        let hash = jsstr::str_hash(vm.sref(*h));
+                    if let Some(h) = (&vm.evecs[e].v[j]).as_str() {
+                        let hash = jsstr::str_hash(vm.sref(h));
                         vm.stab_add(o as int, j as int, hash);
                     }
                 }
@@ -754,9 +949,84 @@ pub fn restore(vm: &mut Vm, text: &str) -> bool {
         }
         o += 1;
     }
+    // a buffer that held a kind's elements which this target keeps as
+    // bytes (a snapshot of another target or an older engine): bytes
+    let mut ob: usize = 0;
+    while ob < vm.objs.len() {
+        if !vm.objs[ob].free && vm.objs[ob].class == C_ARRAYBUFFER && vm.objs[ob].cold > 0 {
+            let home = vm.colds[vm.objs[ob].cold as usize].home;
+            if home >= 0 && home != crate::typed::TK_BYTES && !crate::typed::elem_kind(home) {
+                vm.buf_to_bytes(ob as int);
+            }
+        }
+        ob += 1;
+    }
     // the counts are not in the text: made again from the heap
     vm.recount();
     true
+}
+
+/// An ArrayBuffer's contents as read (in `nums`) moved where `home` says
+/// they live: bytes (-1, TK_BYTES; a one-byte kind's elements or bytes four
+/// to a number from an older engine made bytes too).
+fn buffer_contents(cold: &mut Cold) {
+    let home = cold.home;
+    if home == crate::typed::TK_OLD_WORDS {
+        let mut bs: Vec<u8> = vec![0u8; cold.nums.len() * 4];
+        let mut i: usize = 0;
+        while i < cold.nums.len() {
+            let mut w = cold.nums[i];
+            let mut k: usize = 0;
+            while k < 4 {
+                let q = (w / 256.0).floor();
+                bs[i * 4 + k] = (w - q * 256.0) as u8;
+                w = q;
+                k += 1;
+            }
+            i += 1;
+        }
+        cold.bytes = bs;
+        cold.nums = Vec::new();
+        cold.home = crate::typed::TK_BYTES;
+        return;
+    }
+    if home < 0 || home == crate::typed::TK_BYTES || home <= crate::typed::TK_UINT8C {
+        let mut bs: Vec<u8> = vec![0u8; cold.nums.len()];
+        let mut i: usize = 0;
+        while i < cold.nums.len() {
+            // an Int8's -1 is byte 255
+            let x = cold.nums[i];
+            bs[i] = (if x < 0.0 { x + 256.0 } else { x }) as u8;
+            i += 1;
+        }
+        cold.bytes = bs;
+        cold.nums = Vec::new();
+        if home >= 0 {
+            cold.home = crate::typed::TK_BYTES;
+        }
+    }
+}
+
+/// The keys a shape-walking for-in (Vm::for_in_next) has left from index
+/// `i` of shape `sh`: hidden keys, symbols and private names skipped.
+fn for_in_rest(vm: &Vm, src: int, i: int, sh: int) -> Vec<int> {
+    let mut out: Vec<int> = Vec::new();
+    if src < 0 || sh <= 0 || sh >= vm.shapes.len() as int {
+        return out;
+    }
+    let nk = vm.shapes[sh as usize].nkeys;
+    let hk = vm.holder(sh);
+    let mut k = i;
+    while k < nk {
+        let a = vm.shapes[hk].keys[k as usize];
+        let attr = vm.shapes[hk].attrs[k as usize];
+        k += 1;
+        if (attr & P_HIDDEN) != 0 || vm.atom_names[a as usize].starts_with('\u{1}') || vm.symbol_atoms.contains_key(&a) {
+            continue;
+        }
+        out.push(a);
+    }
+    out
 }
 
 /// A suspended script's frames name protos, objects and stack places that
@@ -765,13 +1035,35 @@ fn valid_frames(vm: &Vm) -> bool {
     let np = vm.protos.len() as int;
     let no = vm.objs.len() as int;
     let ns = vm.stack.len() as int;
+    if !vm.frames.is_empty() && !vm.suspended {
+        return false;
+    }
+    let mut lens: Vec<int> = Vec::new();
     for f in vm.frames.iter() {
-        if f.proto < 0 || f.proto >= np || f.fobj >= no || f.env >= no || f.args_obj >= no || f.bp < 0 || f.bp > ns || f.pc < 0 {
+        if f.proto < 0 || f.proto >= np || f.fobj < -1 || f.fobj >= no || f.env < -1 || f.env >= no || f.args_obj < -1 || f.args_obj >= no || f.gen < -1 || f.gen >= no || f.bp < 2 || f.bp > ns || f.pc < 0 {
+            return false;
+        }
+        // the pc on an op of the function, its locals on the stack
+        let p = &vm.protos[f.proto as usize];
+        let n = proto_ops(p).len() as int;
+        if f.pc >= n || f.bp + p.nslots > ns || f.ret < -1 || f.ret >= ns || f.mv_from < -1 || f.mv_from >= ns || f.mv_to < -1 || f.mv_to >= ns {
+            return false;
+        }
+        if !in_objs(&f.this_val, no) || !in_objs(&f.new_target, no) {
+            return false;
+        }
+        lens.push(n);
+    }
+    for h in vm.handlers.iter() {
+        if h.frame < 0 || h.frame >= vm.frames.len() as int || h.sp < 0 || h.sp > ns || h.env < -1 || h.env >= no {
+            return false;
+        }
+        if h.catch_pc < 0 || h.catch_pc >= lens[h.frame as usize] || h.sp < vm.frames[h.frame as usize].bp - 2 {
             return false;
         }
     }
-    for h in vm.handlers.iter() {
-        if h.frame < 0 || h.frame >= vm.frames.len() as int || h.sp < 0 || h.sp > ns || h.env >= no {
+    for v in vm.stack.iter() {
+        if !in_objs(v, no) {
             return false;
         }
     }
@@ -822,5 +1114,63 @@ fn valid_heap(vm: &Vm) -> bool {
             }
         }
     }
-    vm.global >= 0 && vm.global < no
+    // the free list names free objects; the roots, the built-in objects,
+    // the symbols and the pending jobs live ones
+    for f in vm.free_list.iter() {
+        if *f < 0 || *f >= no || !vm.objs[*f as usize].free {
+            return false;
+        }
+    }
+    let builtins = vec![
+        vm.object_proto, vm.function_proto, vm.array_proto, vm.string_proto, vm.number_proto, vm.boolean_proto, vm.symbol_proto,
+        vm.error_proto, vm.type_error_proto, vm.range_error_proto, vm.reference_error_proto, vm.syntax_error_proto, vm.regexp_proto,
+        vm.date_proto, vm.map_proto, vm.set_proto, vm.iter_proto, vm.promise_proto, vm.iterator_proto, vm.map_iter_proto,
+        vm.set_iter_proto, vm.string_iter_proto, vm.generator_proto, vm.generator_function_proto, vm.async_function_proto,
+        vm.async_generator_proto, vm.async_generator_function_proto, vm.async_from_sync, vm.proxy_hooks, vm.thrower, vm.tdz_obj,
+        vm.bigint_proto, vm.array_values_fn, vm.array_generic,
+    ];
+    for b in builtins.iter() {
+        if *b != -1 && !live_obj(vm, *b) {
+            return false;
+        }
+    }
+    if vm.prelude_protos < 0 || vm.prelude_protos > np {
+        return false;
+    }
+    for x in vm.roots.iter() {
+        if !live_obj(vm, *x) {
+            return false;
+        }
+    }
+    for x in vm.symbols.iter() {
+        if !live_obj(vm, *x) {
+            return false;
+        }
+    }
+    for (_, x) in vm.symbol_atoms.iter() {
+        if !live_obj(vm, *x) {
+            return false;
+        }
+    }
+    for (_, x) in vm.symbol_registry.iter() {
+        if !live_obj(vm, *x) {
+            return false;
+        }
+    }
+    for (_, x) in vm.bigints.iter() {
+        if !live_obj(vm, *x) {
+            return false;
+        }
+    }
+    for v in vm.jobs.iter() {
+        if !in_objs(v, no) {
+            return false;
+        }
+    }
+    live_obj(vm, vm.global)
+}
+
+/// `o` names an object that is not free.
+fn live_obj(vm: &Vm, o: int) -> bool {
+    o >= 0 && o < vm.objs.len() as int && !vm.objs[o as usize].free
 }

@@ -1,0 +1,59 @@
+# Known findings, not fixed yet (known.rs has the format). A run counts
+# them as `known <class>` and lists the hits per line in summary.txt; an
+# entry whose hits stay 0 may be fixed: check with `cerxes-fuzz known`
+# and remove the line once its fix is merged. Columns are TAB-separated.
+#
+# class	text in the signature or detail	note
+#
+# A panic's signature is its message without numbers and the engine
+# function it happened in (`… @ cerxes::vm::Vm::put_elem`), so an entry
+# survives edits elsewhere in the file.
+
+# --- first fuzz runs (2026-11-12): all four fixed in #154 (lone backslash,
+# RegExp source after restore, tree compiler idx -1, Map proto stack
+# overflow), with frame / native stack / string / array limits. Their
+# cases stay in this directory as regression cases (`cerxes-fuzz known`).
+# There is still no total heap limit: --heavy may still report oom.
+oom	*	no total heap limit (many arrays just under the 2^25 element cap)
+
+# --- audit 2026-11-13 (/mnt/project-files/cerxes-audit), being fixed in "Audit CErXes code and fuzzing"
+# A1/A2: decode (unit::code_ok) and from_snapshot check counts, operands,
+# stack flow, frames and heap references, so a forged input no longer
+# crashes. An opcode swapped for one of the same shape can still pass the
+# checks and hit a value of the wrong type: a panic, never a SIGSEGV.
+# Keep units and snapshots in a store the host trusts.
+hostile-unit	index out of bounds	A1 opcode swap passes the checks, type confusion panics
+hostile-snapshot	index out of bounds	A2 an env shorter than the code that reads it passes the checks: a panic
+# A3: a slice cannot stop a loop under a native Rust frame (getter,
+# comparator, valueOf, ...): the frame cannot be suspended. The host time
+# limit (Engine::set_time_limit) stops them all; the oracle checks that
+# as class `deadline`, which has no known row. Promise jobs and async
+# bodies after an await yield at slices now. A two-deep program fails when
+# either form does. Forms not listed here yield.
+preempt	Map.forEach	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	Reflect.apply	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	async-await	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	async	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	defineProperty	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	eval	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	generator	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	getter	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	hasInstance	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	iterator	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	join	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	reduce	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	replace	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	reviver	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	sort	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	spread	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	then	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	toJSON	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	toPrimitive	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	toString	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	valueOf	A3 loop under a native frame: no slice stop (time limit stops it)
+preempt	proxy-get	A3 (one of the two VMs)
+preempt	setter	A3 (one of the two VMs)
+preempt	native:	A4 long natives check the time limit, not the slice
+
+# --- known V8 bug classes (thread "Test CErXes against known V8 bugs", /mnt/project-files/v8-bugs/classes.md)
+panic	num::quick_radix	(1e300).toString(3): radix conversion of a big number

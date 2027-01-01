@@ -6,8 +6,11 @@
 //
 //   node cerxes/bench/cases.mjs                     # JavaScript (bin/Cerxes.cjs)
 //   node cerxes/bench/cases.mjs --targets=js,cpp,go # also C++ and Go
+//   node cerxes/bench/cases.mjs --targets=cs        # .NET (bench/dotnet.mjs)
 //   node cerxes/bench/cases.mjs --targets=cer-js    # CEr's cases on CEr's JS build
+//   CER_REGS=1 node cerxes/bench/cases.mjs --targets=cer-js   # … on its register VM
 //   node cerxes/bench/cases.mjs --build             # rebuild first
+//   CERXES_LAZY=all node cerxes/bench/cases.mjs     # functions compiled lazily
 //
 // js is `rgrc -es6 -nodemodule src/lib.rs`; cpp and go are
 // bench/CerxesMain.rgr through `rgrc -l=cpp|go`, then g++ / go build.
@@ -18,6 +21,7 @@ import { spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import { createRequire } from "module";
 import { compile } from "../../scripts/compiler.mjs";
+import { buildDotnet } from "./dotnet.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CRATE = path.resolve(HERE, "..");
@@ -45,6 +49,12 @@ for (const t of targets) {
       e.through_text = process.env.CER_THROUGH_TEXT === "1";
       // CER_RC_CHECK=1: a reclaim at every safe point, checked
       if (RC) e.vm.rc_stress();
+      // CERXES_LAZY=all: every function that can be is compiled at its
+      // first call (Vm.lazy_toks, Vm.lazy_src)
+      if (process.env.CERXES_LAZY === "all") {
+        e.vm.lazy_toks = 1;
+        e.vm.lazy_src = 0;
+      }
       e.set_syntax(mode.includes("ts"), mode.includes("x"));
       try {
         const r = e.eval(src);
@@ -61,14 +71,17 @@ for (const t of targets) {
     engines["cer-js"] = (mode, src) => {
       if (mode !== "js") return null;
       try {
-        return Engine.new_().eval(src);
+        const e = Engine.new_();
+        // CER_REGS=1: on the register VM (Vm.regs)
+        if (process.env.CER_REGS === "1") e.vm.regs = true;
+        return e.eval(src);
       } catch (ex) {
         return "host exception: " + ex;
       }
     };
-  } else if (t === "cpp" || t === "go") {
-    const bin = path.join(BIN, "cerxes_main_" + t);
-    if (rebuild || !fs.existsSync(bin)) {
+  } else if (t === "cpp" || t === "go" || t === "cs") {
+    const bin = t === "cs" ? buildDotnet(BIN, rebuild) : path.join(BIN, "cerxes_main_" + t);
+    if (t !== "cs" && (rebuild || !fs.existsSync(bin))) {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cerxes-" + t + "-"));
       const src = "cerxes_main." + t;
       compile(["-l=" + t, "cerxes/bench/CerxesMain.rgr", "-d=" + dir, "-o=" + src]);

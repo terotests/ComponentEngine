@@ -118,6 +118,8 @@ pub const R_CMP_JTK: int = 44;
 /// table is in Vm.rtab (its size n, n targets, the default), w3 the key of
 /// the table's first target
 pub const R_SWITCH: int = 45;
+/// the most slots an R_SWITCH table has when its keys are spread out
+pub const SWITCH_TAB: int = 256;
 /// w1 dst, w2 x
 pub const R_TYPEOF: int = 46;
 /// w1 the iterator, w2 where to go when it is done, w3 the value's slot
@@ -135,7 +137,8 @@ pub const R_ADD_ENV: int = 51;
 /// w1 dst (f; the receiver in dst + 1), w2 obj, w3 key: `o[k](...)`
 pub const R_GET_METHOD_ELEM: int = 52;
 /// w1 the value (it stays), sub 0: a let/const read before its
-/// declaration (w2 the name's constant), sub 1: destructuring null/undefined
+/// declaration (w2 the name's constant), sub 1: destructuring null/undefined,
+/// sub 2: a second super(…) (the value is `this`, bound already)
 pub const R_CHECK: int = 53;
 /// w1 x, w2 where to go when x is not undefined (a default's test)
 pub const R_JNU: int = 54;
@@ -151,6 +154,43 @@ pub const R_NEW: int = 56;
 /// `[a, b, c, …]`: w1 the first item's slot (the array goes there), w2
 /// the count
 pub const R_NEW_ARRAY: int = 57;
+/// w1 dst, w2 obj: obj.#x (the stack op's a the key, b the brand); w3 the
+/// inline cache of an own data field (shape * 65536 + slot)
+pub const R_GET_PRIVATE: int = 58;
+/// w1 obj (and then the value: the op's result), w2 the value: obj.#x = v
+/// for a field or accessor (the stack op's a, b, c); w3 the inline cache
+/// of an own data field
+pub const R_SET_PRIVATE: int = 59;
+/// `o.p += v;` as a statement (OP_ADD_PROP_POP, the stack op's a the
+/// atom): w1 o + old * 65536 (o and the old value o.p in registers below
+/// 32768), w2 v; w3 the inline cache of an own writable data property
+/// (shape * 65536 + slot)
+pub const R_ADD_PROP: int = 60;
+/// A class field (OP_DEFINE_FIELD): w1 the object (it stays there), w2 the
+/// value, w3 the key's atom, sub 1 for a private one; the stack op's c
+/// caches the transition (shape before * 65536 + after)
+pub const R_DEFINE_FIELD: int = 61;
+/// OP_SWAP / OP_ROT3 / OP_ROT4 on values in their own slots: the top of w1
+/// .. w1 + sub (sub 1, 2, 3) goes to w1 and the others one up
+pub const R_PERM: int = 62;
+/// a switch's run of case tests done in one op (case_runs): w1 the value
+/// switched on, w2 where the run's table is in Vm.rtab: CASES_HEAD ints
+/// (the length n, the cache's size cap, the depth of the scope its consts
+/// are in or -1, the scope the cache was filled in, its entry count), n
+/// tests of CASES_W ints (kind, p1, p2, target, check, register), the pc
+/// after the run, then cap keys (case_key, -1 empty) and cap test
+/// indexes: the cache, only when every case is a fixed value (pcomp
+/// cases_fixed), of which test a value matched last time. Kinds: CK_ENV (p1 depth, p2 slot: R_GET_ENV), CK_OPND
+/// (p1 an operand: a constant or a local), CK_INT (p1 the number:
+/// R_CASE_INT_JT). check: the pc of the test's R_CHECK (-1 none), where
+/// the op goes on with the value in register when the binding is not yet
+/// initialized, so that the check throws as it would have.
+pub const R_CASES: int = 63;
+pub const CASES_W: int = 6;
+pub const CASES_HEAD: int = 5;
+pub const CK_ENV: int = 0;
+pub const CK_OPND: int = 1;
+pub const CK_INT: int = 2;
 
 const BAD: int = 1000000;
 
@@ -173,7 +213,7 @@ pub fn net_effect(op: &Op) -> int {
         OP_YIELD => 1,
         OP_CALL | OP_CALL_EVAL => ((-op.a - 1) as int),
         OP_NEW => (-op.a as int),
-        OP_SUPER_CALL | OP_NEW_ARRAY => (1 - op.a as int),
+        OP_SUPER_CALL | OP_NEW_ARRAY | OP_CONCAT => (1 - op.a as int),
         OP_OBJ_REST => (1 - op.a as int - op.b as int),
         OP_CLASS => {
             if op.a == 1 {
@@ -186,74 +226,25 @@ pub fn net_effect(op: &Op) -> int {
     }
 }
 
-/// The translation of one function.
-pub struct Tr {
-    pub code: Vec<Op>,
-    pub consts: Vec<Val>,
+/// The stack depth flow of a function's code (Tr::flow, unit::code_ok).
+pub struct Fl {
     pub n: int,
-    pub nslots: int,
-    /// the stack depth before each op, -1 where no path reaches
     pub depth: Vec<int>,
-    /// reached by a jump, a handler or a join: the abstract stack starts
-    /// over there with every value in its own slot
     pub label: Vec<bool>,
     pub maxd: int,
-    pub rc: Vec<Op>,
-    pub kv: Vec<Val>,
-    /// where kv starts in Vm.kvals
-    pub kbase: int,
-    /// switch tables, and where they start in Vm.rtab
-    pub tab: Vec<int>,
-    pub tbase: int,
-    /// kv index of consts[i] + 1, 0 when not yet in kv
-    pub kc: Vec<int>,
-    /// the abstract stack: where each value is read from (a register),
-    /// the load that copies it into its own slot when it must be there (-1
-    /// when it is), and the op whose result it is (-1 if none or unknown)
-    pub es: Vec<int>,
-    pub el: Vec<int>,
-    pub ep: Vec<int>,
     pub err: String,
-    /// the first instruction that does something
-    pub entry: int,
 }
 
-impl Tr {
-    pub fn new(p: &Proto, kbase: int, tbase: int) -> Tr {
-        let n = p.code.len() as int;
-        let mut t = Tr {
-            code: p.code.clone(),
-            consts: p.consts.clone(),
-            n: n,
-            nslots: p.nslots,
-            depth: Vec::new(),
-            label: Vec::new(),
-            maxd: 0,
-            rc: Vec::new(),
-            kv: Vec::new(),
-            kbase: kbase,
-            tab: Vec::new(),
-            tbase: tbase,
-            kc: Vec::new(),
-            es: Vec::new(),
-            el: Vec::new(),
-            ep: Vec::new(),
-            err: String::new(),
-            entry: 0,
-        };
+impl Fl {
+    pub fn new(n: int) -> Fl {
+        let mut f = Fl { n: n, depth: Vec::new(), label: Vec::new(), maxd: 0, err: String::new() };
         let mut i: int = 0;
         while i < n {
-            t.depth.push(-1);
-            t.label.push(false);
-            t.rc.push(Op { code: (R_NOP as i32), a: 0, b: 0, c: 0 });
+            f.depth.push(-1);
+            f.label.push(false);
             i += 1;
         }
-        let mut k: usize = 0;
-        while k < t.consts.len() {
-            t.kc.push(0);
-            k += 1;
-        }
-        t
+        f
     }
 
     fn fail(&mut self, what: &str, at: int) {
@@ -263,7 +254,7 @@ impl Tr {
     }
 
     fn edge(&mut self, to: int, d: int, jump: bool, work: &mut Vec<int>, from: int) {
-        if to < 0 || to >= self.n || d < 0 {
+        if to < 0 || to >= self.n || d < 0 || d > 1048576 {
             self.fail("bad edge", from);
             return;
         }
@@ -282,8 +273,10 @@ impl Tr {
         }
     }
 
-    /// The stack depth at every op (a worklist over the edges).
-    pub fn flow(&mut self) {
+    /// The stack depth before every op, -1 where no path reaches (a
+    /// worklist over the edges); err when two paths disagree, a depth goes
+    /// below the frame or an op is unknown.
+    pub fn run(&mut self, code: &Vec<Op>) {
         if self.n == 0 {
             return;
         }
@@ -293,7 +286,7 @@ impl Tr {
         while !work.is_empty() && self.err.is_empty() {
             let i = work.pop().unwrap();
             let d = self.depth[i as usize];
-            let op = self.code[i as usize];
+            let op = code[i as usize];
             let c = op.code;
             if (c as int) == OP_JUMP {
                 self.edge((op.a as int), d, true, &mut work, i);
@@ -368,7 +361,7 @@ impl Tr {
         // a store that steps over its POP joins the POP's path after it
         let mut i: int = 0;
         while i + 2 < self.n {
-            let c = self.code[i as usize].code;
+            let c = code[i as usize].code;
             if ((c as int) == OP_SET_LOCAL_POP || (c as int) == OP_SET_PROP_POP || (c as int) == OP_SET_ELEM_POP) && self.depth[i as usize] >= 0 && self.depth[(i + 1) as usize] >= 0 {
                 self.label[(i + 2) as usize] = true;
             }
@@ -376,7 +369,105 @@ impl Tr {
         }
     }
 
+}
+
+/// The translation of one function.
+pub struct Tr {
+    pub code: Vec<Op>,
+    pub consts: Vec<Val>,
+    pub n: int,
+    pub nslots: int,
+    /// the stack depth before each op, -1 where no path reaches
+    pub depth: Vec<int>,
+    /// reached by a jump, a handler or a join: the abstract stack starts
+    /// over there with every value in its own slot
+    pub label: Vec<bool>,
+    pub maxd: int,
+    pub rc: Vec<Op>,
+    pub kv: Vec<Val>,
+    /// where kv starts in Vm.kvals
+    pub kbase: int,
+    /// switch tables, and where they start in Vm.rtab
+    pub tab: Vec<int>,
+    pub tbase: int,
+    /// where in tab the R_CASES tables start (finish moves their pcs)
+    pub runs: Vec<int>,
+    /// kv index of consts[i] + 1, 0 when not yet in kv
+    pub kc: Vec<int>,
+    /// the abstract stack: where each value is read from (a register),
+    /// the load that copies it into its own slot when it must be there (-1
+    /// when it is), and the op whose result it is (-1 if none or unknown)
+    pub es: Vec<int>,
+    pub el: Vec<int>,
+    pub ep: Vec<int>,
+    pub err: String,
+    /// the first instruction that does something
+    pub entry: int,
+}
+
+impl Tr {
+    pub fn new(p: &Proto, kbase: int, tbase: int) -> Tr {
+        let n = p.code.len() as int;
+        let mut t = Tr {
+            code: p.code.clone(),
+            consts: p.consts.clone(),
+            n: n,
+            nslots: p.nslots,
+            depth: Vec::new(),
+            label: Vec::new(),
+            maxd: 0,
+            rc: Vec::new(),
+            kv: Vec::new(),
+            kbase: kbase,
+            tab: Vec::new(),
+            tbase: tbase,
+            runs: Vec::new(),
+            kc: Vec::new(),
+            es: Vec::new(),
+            el: Vec::new(),
+            ep: Vec::new(),
+            err: String::new(),
+            entry: 0,
+        };
+        let mut i: int = 0;
+        while i < n {
+            t.depth.push(-1);
+            t.label.push(false);
+            t.rc.push(Op { code: (R_NOP as i32), a: 0, b: 0, c: 0 });
+            i += 1;
+        }
+        let mut k: usize = 0;
+        while k < t.consts.len() {
+            t.kc.push(0);
+            k += 1;
+        }
+        t
+    }
+
+    fn fail(&mut self, what: &str, at: int) {
+        if self.err.is_empty() {
+            self.err = format!("register code: {} at {}", what, at);
+        }
+    }
+
+    /// The stack depth at every op (Fl::run).
+    pub fn flow(&mut self) {
+        let mut f = Fl::new(self.n);
+        f.run(&self.code);
+        self.depth = f.depth;
+        self.label = f.label;
+        self.maxd = f.maxd;
+        if !f.err.is_empty() && self.err.is_empty() {
+            self.err = f.err;
+        }
+    }
+
     fn set(&mut self, i: int, rop: int, sub: int, a: int, b: int, c: int) {
+        if sub < 0 || sub > 255 {
+            // the sub-op shares the code word with the op and its length
+            self.fail("operand out of range", i);
+            return;
+        }
         self.rc[i as usize] = Op { code: (rop + 256 * sub) as i32, a: (a as i32), b: (b as i32), c: (c as i32) };
     }
 
@@ -387,11 +478,11 @@ impl Tr {
     fn kval(&mut self, v: Val) -> int {
         let mut i: usize = 0;
         while i < self.kv.len() && i < 32 {
-            let same = match (&self.kv[i], &v) {
-                (Val::Undef, Val::Undef) => true,
-                (Val::Null, Val::Null) => true,
-                (Val::Bool(x), Val::Bool(y)) => *x == *y,
-                (Val::Num(x), Val::Num(y)) => *x == *y && (1.0 / *x) == (1.0 / *y),
+            let same = match ((&self.kv[i]).kind(), (&v).kind()) {
+                (VK::Undef, VK::Undef) => true,
+                (VK::Null, VK::Null) => true,
+                (VK::Bool(x), VK::Bool(y)) => x == y,
+                (VK::Num(x), VK::Num(y)) => x == y && (1.0 / x) == (1.0 / y),
                 _ => false,
             };
             if same {
@@ -444,7 +535,12 @@ impl Tr {
         }
     }
 
-    fn opnd(&self, k: int) -> int {
+    fn opnd(&mut self, k: int) -> int {
+        if k < 0 || k >= self.es.len() as int {
+            // code no compiler writes (a damaged code cache unit)
+            self.fail("operand below the stack", k);
+            return 0;
+        }
         self.es[k as usize]
     }
 
@@ -575,8 +671,8 @@ impl Tr {
             let mut next = i + 1;
             if (c as int) == OP_UNDEF || (c as int) == OP_NULL || (c as int) == OP_TRUE || (c as int) == OP_FALSE || (c as int) == OP_INT {
                 let v = match (c as int) {
-                    OP_UNDEF => Val::Undef,
-                    OP_NULL => Val::Null,
+                    OP_UNDEF => Val::Undef(),
+                    OP_NULL => Val::Null(),
                     OP_TRUE => Val::Bool(true),
                     OP_FALSE => Val::Bool(false),
                     _ => Val::Num(op.a as double),
@@ -631,6 +727,9 @@ impl Tr {
             } else if (c as int) == OP_GET_PROP {
                 let o = self.opnd(d - 1);
                 self.result(i, R_GET_PROP, 0, 1, o, -1);
+            } else if (c as int) == OP_GET_PRIVATE && op.b != -2 {
+                let o = self.opnd(d - 1);
+                self.result(i, R_GET_PRIVATE, 0, 1, o, -1);
             } else if (c as int) == OP_GET_LOCAL_PROP {
                 self.result(i, R_GET_PROP, 0, 0, (op.a as int), -1);
             } else if (c as int) == OP_GET_THIS_PROP {
@@ -641,6 +740,12 @@ impl Tr {
                 self.popn(2);
                 self.set(i, R_SET_PROP, 0, o, v, -1);
                 next = i + 2;
+            } else if (c as int) == OP_ADD_PROP_POP && d >= 3 && self.es[(d - 3) as usize] >= 0 && self.es[(d - 3) as usize] < 32768 && self.es[(d - 2) as usize] >= 0 && self.es[(d - 2) as usize] < 32768 {
+                let o = self.opnd(d - 3);
+                let old = self.opnd(d - 2);
+                let v = self.opnd(d - 1);
+                self.popn(3);
+                self.set(i, R_ADD_PROP, 0, o + old * 65536, v, -1);
             } else if (c as int) == OP_GET_ELEM {
                 let o = self.opnd(d - 2);
                 let k = self.opnd(d - 1);
@@ -685,6 +790,13 @@ impl Tr {
                 let v = self.opnd(d - 1);
                 self.popn(2);
                 self.set(i, R_SET_PROP, 1, ns + d - 2, v, -1);
+                self.push_own(-1);
+            } else if (c as int) == OP_SET_PRIVATE && op.c != 1 {
+                // as OP_SET_PROP: the value stays where the object was
+                self.mat(d - 2);
+                let v = self.opnd(d - 1);
+                self.popn(2);
+                self.set(i, R_SET_PRIVATE, 0, ns + d - 2, v, -1);
                 self.push_own(-1);
             } else if (c as int) == OP_TYPEOF {
                 let x = self.opnd(d - 1);
@@ -756,7 +868,7 @@ impl Tr {
                 let mut sub = 0;
                 let tk = (w + 1) as usize;
                 if self.el[tk] >= 0 && self.es[tk] < 0 {
-                    if let Val::Undef = self.kv[(-1 - self.es[tk] - self.kbase) as usize] {
+                    if let VK::Undef = (self.kv[(-1 - self.es[tk] - self.kbase) as usize]).kind() {
                         sub = 1;
                         self.es[tk] = ns + w + 1;
                         self.el[tk] = -1;
@@ -772,6 +884,19 @@ impl Tr {
                 self.popn((op.a as int));
                 self.set(i, R_NEW_ARRAY, 0, ns + w, (op.a as int), 0);
                 self.push_own(-1);
+            } else if (c as int) == OP_CONCAT {
+                // as R_NEW_ARRAY's window (sub 1: Vm::r_concat)
+                let w = d - (op.a as int);
+                self.mat_from(w);
+                self.popn((op.a as int));
+                self.set(i, R_NEW_ARRAY, 1, ns + w, (op.a as int), 0);
+                self.push_own(-1);
+            } else if (c as int) == OP_TOSTR {
+                // the value in its own slot: a primitive stays (what joins
+                // it to a string writes it), an object is made one there
+                self.mat(d - 1);
+                self.set(i, R_CHECK, if op.b == 1 { 4 } else { 3 }, ns + d - 1, 0, 0);
+                self.ep[(d - 1) as usize] = -1;
             } else if (c as int) == OP_NEW {
                 let w = d - (op.a as int) - 1;
                 // the stack op may run on the window: every operand in place
@@ -804,9 +929,16 @@ impl Tr {
                 let y = self.opnd(d - 1);
                 self.popn(2);
                 self.set(i, R_ADD_ENV, (op.a as int), x, y, (op.b as int));
-            } else if (c as int) == OP_CHECK_TDZ || (c as int) == OP_REQUIRE_OBJ {
+            } else if (c as int) == OP_CHECK_TDZ || (c as int) == OP_REQUIRE_OBJ || (c as int) == OP_CHECK_UNINIT {
                 let x = self.opnd(d - 1);
-                self.set(i, R_CHECK, if (c as int) == OP_CHECK_TDZ { 0 } else { 1 }, x, (op.a as int), 0);
+                if (c as int) == OP_CHECK_TDZ && i > 0 && self.rc[(i - 1) as usize].code == (R_GET_ENV as i32) && (self.rc[(i - 1) as usize].a as int) == x {
+                    // the scope read just before: sub 2, it checks too and
+                    // skips this when the value is there (rvm R_GET_ENV)
+                    let pv = (i - 1) as usize;
+                    self.rc[pv].code = (R_GET_ENV + 512) as i32;
+                }
+                let sub = if (c as int) == OP_CHECK_TDZ { 0 } else if (c as int) == OP_REQUIRE_OBJ { 1 } else { 2 };
+                self.set(i, R_CHECK, sub, x, (op.a as int), 0);
             } else if (c as int) == OP_GET_METHOD_ELEM {
                 let o = self.opnd(d - 2);
                 let k = self.opnd(d - 1);
@@ -827,6 +959,14 @@ impl Tr {
                 // the object stays where it was; nothing writes it elsewhere
                 let t = self.top();
                 self.ep[(t - 1) as usize] = -1;
+            } else if (c as int) == OP_DEFINE_FIELD && (op.b == 0 || op.b == 1) {
+                let o = self.opnd(d - 2);
+                let v = self.opnd(d - 1);
+                self.popn(1);
+                self.set(i, R_DEFINE_FIELD, (op.b as int), o, v, (op.a as int));
+                // the object stays where it was (as R_INIT_PROP)
+                let t = self.top();
+                self.ep[(t - 1) as usize] = -1;
             } else if (c as int) == OP_CLOSURE {
                 self.result(i, R_CLOSURE, 0, 0, (op.a as int), 0);
             } else if (c as int) == OP_INC_LOCAL {
@@ -841,6 +981,12 @@ impl Tr {
                 self.popn(1);
                 self.mat_local((op.a as int));
                 self.set(i, R_ADD_LOCAL_POP, 0, (op.a as int), v, 0);
+            } else if (c as int) == OP_NOP && (op.b == 1 || op.b == 2) {
+                // a switch's head (pcomp switch_statement; 2: its cases
+                // are fixed values): the value switched on in its own
+                // slot, for R_CASES (case_runs)
+                self.mat_all();
+                self.set(i, R_NOP, (op.b as int), 0, 0, 0);
             } else if (c as int) == OP_NOP || (c as int) == OP_END_TRY || (c as int) == OP_PUSH_ENV || (c as int) == OP_POP_ENV || (c as int) == OP_COPY_ENV || (c as int) == OP_DECL_GLOBAL || (c as int) == OP_CONST_ERROR {
                 self.set(i, R_STEP0, 0, 0, 0, 0);
                 if (c as int) == OP_CONST_ERROR {
@@ -854,6 +1000,47 @@ impl Tr {
                 self.result(i, R_STEP_K, k, k, x, y);
             } else if (c as int) == OP_TDZ || (c as int) == OP_NEW_TARGET || (c as int) == OP_ARGUMENTS || (c as int) == OP_CALLEE || (c as int) == OP_REGEX || (c as int) == OP_TYPEOF_GLOBAL || (c as int) == OP_GET_SUPER {
                 self.result(i, R_STEP_PUSH, 0, 0, 0, 0);
+            } else if ((c as int) == OP_SWAP || (c as int) == OP_ROT3 || (c as int) == OP_ROT4) && d >= (if (c as int) == OP_SWAP { 2 } else if (c as int) == OP_ROT3 { 3 } else { 4 }) {
+                // the top moves m - 1 places down: loads of locals and
+                // constants only change places; else the m values get
+                // their own slots and move (R_PERM)
+                let m: int = if (c as int) == OP_SWAP { 2 } else if (c as int) == OP_ROT3 { 3 } else { 4 };
+                let mut free = true;
+                let mut k = d - m;
+                while k < d {
+                    if self.el[k as usize] < 0 || self.es[k as usize] >= ns {
+                        free = false;
+                    }
+                    k += 1;
+                }
+                if !free {
+                    k = d - m;
+                    while k < d {
+                        self.mat(k);
+                        self.ep[k as usize] = -1;
+                        k += 1;
+                    }
+                    self.set(i, R_PERM, m - 1, ns + d - m, 0, 0);
+                }
+                let ts = self.es[(d - 1) as usize];
+                let tl = self.el[(d - 1) as usize];
+                k = d - 1;
+                while k > d - m {
+                    self.es[k as usize] = self.es[(k - 1) as usize];
+                    self.el[k as usize] = self.el[(k - 1) as usize];
+                    k -= 1;
+                }
+                self.es[(d - m) as usize] = ts;
+                self.el[(d - m) as usize] = tl;
+                if !free {
+                    // own slots again (the values moved with R_PERM)
+                    k = d - m;
+                    while k < d {
+                        self.es[k as usize] = ns + k;
+                        self.el[k as usize] = -1;
+                        k += 1;
+                    }
+                }
             } else {
                 // the stack op on the frame's window
                 self.mat_all();
@@ -976,8 +1163,155 @@ impl Tr {
         }
     }
 
+    /// The first op at or after j that is not an R_NOP.
+    fn next_live(&self, j0: int) -> int {
+        let mut j = j0;
+        while j < self.n && self.rop_at(j) == R_NOP {
+            j += 1;
+        }
+        j
+    }
+
+    /// Each switch head (an R_NOP sub 1, from the OP_NOP pcomp marks)
+    /// followed by at least four case tests that only read (a constant, a
+    /// local, a scope slot, a number) becomes an R_CASES that does them
+    /// all without a dispatch per test. Runs before finish: the NOPs are
+    /// still there and nothing skips over the head yet.
+    fn case_runs(&mut self) {
+        let mut i: int = 0;
+        while i < self.n {
+            let sub = ((self.rc[i as usize].code >> 8) & 255) as int;
+            if self.rop_at(i) == R_NOP && (sub == 1 || sub == 2) {
+                self.case_run(i, sub == 2);
+            }
+            i += 1;
+        }
+    }
+
+    fn case_run(&mut self, h: int, fixed: bool) {
+        let n = self.n;
+        let mut ents: Vec<int> = Vec::new();
+        let mut x: i32 = -1;
+        let mut cnt: int = 0;
+        let mut ints: int = 0;
+        let mut j = self.next_live(h + 1);
+        let mut end = j;
+        while j < n && cnt < 4096 {
+            let o = self.rc[j as usize];
+            let rop = self.rop_at(j);
+            let sub = ((o.code >> 8) & 255) as int;
+            let mut kind: int = -1;
+            let mut p1: int = 0;
+            let mut p2: int = 0;
+            let mut chk: int = -1;
+            let mut reg: int = 0;
+            let mut tst: int = -1;
+            if rop == R_CASE_INT_JT {
+                kind = CK_INT;
+                p1 = o.b as int;
+                tst = j;
+            } else if rop == R_GET_ENV && (sub == 0 || sub == 2) {
+                reg = o.a as int;
+                p1 = o.b as int;
+                p2 = o.c as int;
+                let mut q = self.next_live(j + 1);
+                if q < n && self.rop_at(q) == R_CHECK && ((self.rc[q as usize].code >> 8) & 255) == 0 && (self.rc[q as usize].a as int) == reg {
+                    chk = q;
+                    q = self.next_live(q + 1);
+                }
+                if q < n && self.rop_at(q) == R_CASE_JT && (self.rc[q as usize].b as int) == reg {
+                    kind = CK_ENV;
+                    tst = q;
+                }
+            } else if rop == R_CHECK && sub == 0 {
+                // a local's TDZ check, then the test on it
+                let y = o.a as int;
+                let q = self.next_live(j + 1);
+                if y >= 0 && y < self.nslots && q < n && self.rop_at(q) == R_CASE_JT && (self.rc[q as usize].b as int) == y {
+                    kind = CK_OPND;
+                    p1 = y;
+                    reg = y;
+                    chk = j;
+                    tst = q;
+                }
+            } else if rop == R_CASE_JT {
+                let y = o.b as int;
+                if y < 0 || y < self.nslots {
+                    kind = CK_OPND;
+                    p1 = y;
+                    reg = y;
+                    tst = j;
+                }
+            }
+            if kind < 0 {
+                break;
+            }
+            let xo = self.rc[tst as usize].a;
+            if x < 0 {
+                x = xo;
+            } else if xo != x {
+                break;
+            }
+            ents.push(kind);
+            ents.push(p1);
+            ents.push(p2);
+            ents.push(self.rc[tst as usize].c as int);
+            ents.push(chk);
+            ents.push(reg);
+            if kind == CK_INT {
+                ints += 1;
+            }
+            cnt += 1;
+            j = self.next_live(tst + 1);
+            end = j;
+        }
+        // all numbers: switch_tables' R_SWITCH, when they are close
+        if cnt < 4 || ints == cnt || x < 0 {
+            return;
+        }
+        // fixed values: a table of where each value went (twice as many
+        // slots as tests, a power of two)
+        let mut cap: int = 0;
+        let mut depth: int = -1;
+        if fixed {
+            cap = 8;
+            while cap < 2 * cnt {
+                cap *= 2;
+            }
+            let mut k: usize = 0;
+            while k < ents.len() {
+                if ents[k] == CK_ENV {
+                    depth = ents[k + 1];
+                    break;
+                }
+                k += CASES_W as usize;
+            }
+        }
+        let at = self.tbase + self.tab.len() as int;
+        self.runs.push(self.tab.len() as int);
+        self.tab.push(cnt);
+        self.tab.push(cap);
+        self.tab.push(depth);
+        self.tab.push(-1);
+        self.tab.push(0);
+        let mut k: usize = 0;
+        while k < ents.len() {
+            self.tab.push(ents[k]);
+            k += 1;
+        }
+        self.tab.push(end);
+        let mut m: int = 0;
+        while m < 2 * cap {
+            self.tab.push(if m < cap { -1 } else { 0 });
+            m += 1;
+        }
+        self.rc[h as usize] = Op { code: R_CASES as i32, a: x, b: (at as i32), c: 0 };
+    }
+
     /// A run of at least four R_CASE_INT_JT on one value with keys close
     /// together starts with an R_SWITCH that jumps where the run would.
+    /// Close together: the table at most four slots a key, or at most
+    /// SWITCH_TAB slots (a scanner's switch on character codes, 9 to 125).
     fn switch_tables(&mut self) {
         let n = self.n;
         let mut i: int = 0;
@@ -1006,7 +1340,7 @@ impl Tr {
                     k += 1;
                 }
                 let size = hi - lo + 1;
-                if keys.len() >= 4 && size <= 4 * (keys.len() as int) + 8 {
+                if keys.len() >= 4 && (size <= 4 * (keys.len() as int) + 8 || size <= SWITCH_TAB) {
                     let at = self.tbase + self.tab.len() as int;
                     self.tab.push(size);
                     let base = self.tab.len();
@@ -1035,6 +1369,10 @@ impl Tr {
     /// Skips over the instructions that do nothing, and jumps to the
     /// first that does.
     fn finish(&mut self) {
+        if !self.err.is_empty() {
+            return;
+        }
+        self.case_runs();
         let n = self.n;
         let mut run: Vec<int> = Vec::new();
         let mut i: int = 0;
@@ -1049,6 +1387,27 @@ impl Tr {
                 run[i as usize] = if r > 32000 { 32000 } else { r };
             }
             i -= 1;
+        }
+        // the R_CASES tables' pcs past the NOPs, as the jumps' below
+        let mut r: usize = 0;
+        while r < self.runs.len() {
+            let b = self.runs[r] as usize;
+            let cnt = self.tab[b] as usize;
+            let mut k: usize = 0;
+            while k < cnt {
+                let q = b + CASES_HEAD as usize + k * (CASES_W as usize);
+                let t = self.tab[q + 3];
+                self.tab[q + 3] = t + run[t as usize];
+                let c = self.tab[q + 4];
+                if c >= 0 {
+                    self.tab[q + 4] = c + run[c as usize];
+                }
+                k += 1;
+            }
+            let e = b + CASES_HEAD as usize + cnt * (CASES_W as usize);
+            let t = self.tab[e];
+            self.tab[e] = t + run[t as usize];
+            r += 1;
         }
         i = 0;
         while i < n {
@@ -1129,7 +1488,10 @@ pub fn translate(p: &mut Proto, rcode: &mut Vec<Op>, kvals: &mut Vec<Val>, rtab:
     p.rbase = rb;
     p.fsize = p.nslots + t.maxd + 1;
     p.rentry = t.entry;
-    p.rstate = 1;
+    // 2: a call needs none of renter's special cases (R_CALL enters it
+    // itself): no arguments object, rest parameter, own this or new.target
+    // (arrow), class constructor, generator or async function
+    p.rstate = if !p.uses_args && p.rest < 0 && !p.arrow && !p.class_ctor && !p.generator && !p.is_async && p.lazy == 0 { 2 } else { 1 };
     String::new()
 }
 
@@ -1140,7 +1502,7 @@ pub fn dump(p: &Proto, rcode: &Vec<Op>) -> String {
     let n = p.code.len() as int;
     let mut i: int = 0;
     while i < n {
-        let r = if p.rstate == 1 { rcode[(p.rbase + i) as usize] } else { Op { code: 0, a: 0, b: 0, c: 0 } };
+        let r = if p.rstate != 0 { rcode[(p.rbase + i) as usize] } else { Op { code: 0, a: 0, b: 0, c: 0 } };
         let w0 = r.code;
         out.push_str(format!("{:4} op{:3} {:>3} sub {:3} skip {:3} | {} {} {}  ({} {} {})\n", i, p.code[i as usize].code, w0 % 256, (w0 / 256) % 256, w0 / 65536, r.a, r.b, r.c, p.code[i as usize].a, p.code[i as usize].b, p.code[i as usize].c).as_str());
         i += 1;

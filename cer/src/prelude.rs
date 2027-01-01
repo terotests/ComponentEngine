@@ -598,6 +598,15 @@ if (typeof Object.groupBy !== 'function') hide(Object, 'groupBy', function group
   return o;
 });
 
+// ---- Error.captureStackTrace (V8's, which libraries call when present)
+hide(Error, 'captureStackTrace', function captureStackTrace(o) {
+  if (Object(o) !== o) throw new TypeError('Invalid argument');
+  var s = String(new Error().stack); var i = s.indexOf('\n');
+  var name = o.name === undefined ? 'Error' : String(o.name);
+  var msg = o.message === undefined ? '' : String(o.message);
+  defineProperty(o, 'stack', { value: (msg ? name + ': ' + msg : name) + (i >= 0 ? s.slice(i) : ''), writable: true, configurable: true });
+});
+
 // ---- Annex B accessor methods
 var OP = Object.prototype;
 hide(OP, '__defineGetter__', function __defineGetter__(name, f) {
@@ -620,7 +629,7 @@ hide(OP, '__lookupSetter__', function __lookupSetter__(name) { return lookup(thi
 
 // ---- Promise: species, subclassing, the combinators over the native core
 var PP = Promise.prototype;
-var nativeThen = PP.then;
+var nativeThen = PP.then, nativeCatch = PP.catch, nativeResolve = Promise.resolve, promiseFastWrap = globalThis.__fastWrap;
 var isPromiseObj = globalThis.__isPromise;
 delete globalThis.__isPromise;
 var promiseOf = globalThis.__promiseOf, PromiseI = Promise;
@@ -647,8 +656,9 @@ function capability(C) {
   if (!isCallable(res) || !isCallable(rej)) throw new TypeError('Promise resolve or reject function is not callable');
   return { promise: p, resolve: res, reject: rej };
 }
-getter(Promise, Symbol.species, function () { return this; });
-hide(PP, 'then', function then(ok, err) {
+// Promise[Symbol.species] is native (NF_SPECIES_SELF). then, catch and
+// resolve: a native body for plain promises (fast_wrap), these for the rest
+hide(PP, 'then', promiseFastWrap(nativeThen, function then(ok, err) {
   if (!isPromise(this)) throw new TypeError('Promise.prototype.then called on incompatible receiver');
   var C = speciesOf(this, Promise);
   var d = nativeThen.call(this, ok, err);
@@ -656,8 +666,8 @@ hide(PP, 'then', function then(ok, err) {
   var cap = capability(C);
   nativeThen.call(d, cap.resolve, cap.reject);
   return cap.promise;
-});
-hide(PP, 'catch', function (err) { return this.then(undefined, err); });
+}, 'then', 2));
+hide(PP, 'catch', promiseFastWrap(nativeCatch, function (err) { return this.then(undefined, err); }, 'catch', 1));
 hide(PP, 'finally', function (f) {
   if (!isObject(this)) throw new TypeError('Promise.prototype.finally called on a non-object');
   var C = speciesOf(this, Promise);
@@ -673,11 +683,12 @@ var promiseResolveFn = function resolve(x) {
   if (this === PromiseI) return promiseOf(x);
   var cap = capability(this); cap.resolve(x); return cap.promise;
 };
-hide(Promise, 'resolve', promiseResolveFn);
+var promiseResolveW = promiseFastWrap(nativeResolve, promiseResolveFn, 'resolve', 1);
+hide(Promise, 'resolve', promiseResolveW);
 // resolveFn.call(C, v) of the combinators, without the call when both
 // are the intrinsic ones
 function resolveVia(C, resolveFn, v) {
-  if (resolveFn === promiseResolveFn && C === PromiseI) return isPromise(v) && v.constructor === PromiseI ? v : promiseOf(v);
+  if (resolveFn === promiseResolveW && C === PromiseI) return isPromise(v) && v.constructor === PromiseI ? v : promiseOf(v);
   return resolveFn.call(C, v);
 }
 hide(Promise, 'reject', function reject(e) {
@@ -787,10 +798,17 @@ hide(Promise, 'withResolvers', function withResolvers() {
 
 // ---- Array.prototype.toSpliced (ES2023)
 hide(Array.prototype, 'toSpliced', function toSpliced(start, skip) {
-  var o = Object(this); var len = o.length >>> 0;
+  'use strict';
+  if (this === null || this === undefined) throw new TypeError('Array.prototype.toSpliced called on null or undefined');
+  var o = Object(this); var len = toIntegerOrInfinity(o.length);
+  len = len <= 0 ? 0 : Math.min(len, 9007199254740991);
   var s = toIntegerOrInfinity(start);
   s = s < 0 ? Math.max(len + s, 0) : Math.min(s, len);
   var n = arguments.length === 0 ? 0 : arguments.length === 1 ? len - s : Math.min(Math.max(toIntegerOrInfinity(skip), 0), len - s);
+  // the spec's length checks, before any element is read
+  var newLen = len + Math.max(arguments.length - 2, 0) - n;
+  if (newLen > 9007199254740991) throw new TypeError('Invalid array length');
+  if (newLen > 4294967295) throw new RangeError('Invalid array length');
   var out = [];
   for (var i = 0; i < s; i++) out.push(o[i]);
   for (var j = 2; j < arguments.length; j++) out.push(arguments[j]);
@@ -892,6 +910,9 @@ var setArrayGeneric = globalThis.__setArrayGeneric; delete globalThis.__setArray
       if (spreadable(e)) {
         var len = lenOf(e);
         if (n + len > MAX) throw new TypeError('Invalid array length');
+        // an array result could never hold it: RangeError now, not after
+        // 2 ** 53 element checks (JSC concat-length tests)
+        if (n + len > 4294967295 && isArray(a)) throw new RangeError('Invalid array length');
         for (var k = 0; k < len; k++, n++) if (k in e) createDataPropertyOrThrow(a, n, e[k]);
       } else {
         if (n >= MAX) throw new TypeError('Invalid array length');
@@ -902,6 +923,9 @@ var setArrayGeneric = globalThis.__setArrayGeneric; delete globalThis.__setArray
   };
   fns[7] = function join(sep) {
     var o = toObj(this), len = lenOf(o), s = sep === undefined ? ',' : str(sep), r = '';
+    // the separators alone past the string limit: RangeError now, not after
+    // half a billion reads (Hermes array-join-truncation, length 2 ** 32 + 1)
+    if (len > 1 && (len - 1) * s.length > 536870888) throw new RangeError('Invalid string length');
     for (var k = 0; k < len; k++) { if (k > 0) r += s; var e = o[k]; if (e !== undefined && e !== null) r += str(e); }
     return r;
   };
@@ -2076,10 +2100,9 @@ hide(Proxy, 'revocable', function revocable(target, handler) {
   var p = new Proxy(target, handler);
   return { proxy: p, revoke: function () { proxyRevoke(p); } };
 });
-// Reflect.set with a receiver other than the target: OrdinarySet
-hide(Reflect, 'set', function set(t, k, v, r) {
-  if (!isObject(t)) throw new TypeError('Reflect.set called on non-object');
-  if (arguments.length < 4 || r === t) return nativeReflectSet(t, k, v);
+// Reflect.set with a receiver other than the target, when it is not a
+// plain store (the native Reflect.set calls this): OrdinarySet
+proxyHooks[14] = function (t, k, v, r) {
   var o = t;
   while (o !== null) {
     var d = gopd(o, k);
@@ -2097,7 +2120,7 @@ hide(Reflect, 'set', function set(t, k, v, r) {
     return reflectDefine(r, k, { value: v });
   }
   return reflectDefine(r, k, { value: v, writable: true, enumerable: true, configurable: true });
-});
+};
 if (!Reflect.getOwnPropertyDescriptor) hide(Reflect, 'getOwnPropertyDescriptor', function getOwnPropertyDescriptor(t, k) {
   if (!isObject(t)) throw new TypeError('Reflect.getOwnPropertyDescriptor called on non-object'); return gopd(t, k);
 });
@@ -2117,7 +2140,10 @@ function setLength(f, n) { defineProperty(f, 'length', { value: n, writable: fal
 /** ArraySpeciesCreate: null when a plain Array does. */
 function arraySpecies(o, n) {
   if (!Array.isArray(o)) return null;
-  var C = o.constructor;
+  return arraySpeciesOf(o.constructor, n);
+}
+/** arraySpecies past its isArray check, `C` the array's constructor. */
+function arraySpeciesOf(C, n) {
   if (C === Array) return null;
   if (isObject(C)) { C = C[SymSpecies]; if (C === null) C = undefined; }
   if (C === undefined || C === Array) return null;
@@ -2137,8 +2163,11 @@ function arrayThis(t) {
   if (t === null || t === undefined) throw new TypeError('Array.prototype method called on null or undefined');
   return Object(t);
 }
+// (an object `this` and a uint32 length, as from an array, without the
+// calls of arrayThis and toLength)
 hide(AP, 'forEach', setLength(function forEach(f, t) {
-  var o = arrayThis(this), n = toLength(o.length);
+  var o = typeof this === 'object' && this !== null ? this : arrayThis(this), n = o.length;
+  if ((n >>> 0) !== n) n = toLength(n);
   if (typeof f !== 'function') throw new TypeError('callback is not a function');
   // no thisArg: a plain call, which passes undefined as `this` the same
   // way and runs in the caller's loop (call() goes through a native)
@@ -2146,9 +2175,12 @@ hide(AP, 'forEach', setLength(function forEach(f, t) {
   else for (var i = 0; i < n; i++) if (i in o) fcall.call(f, t, o[i], i, o);
 }, 1));
 hide(AP, 'map', setLength(function map(f, t) {
-  var o = arrayThis(this), n = toLength(o.length);
+  var o = typeof this === 'object' && this !== null ? this : arrayThis(this), n = o.length;
+  if ((n >>> 0) !== n) n = toLength(n);
   if (typeof f !== 'function') throw new TypeError('callback is not a function');
-  var A = arraySpecies(o, n), plain = A === null;
+  var A = null;
+  if (Array.isArray(o)) { var C = o.constructor; if (C !== Array) A = arraySpeciesOf(C, n); }
+  var plain = A === null;
   if (plain) A = new Array(n);
   for (var i = 0; i < n; i++) {
     if (i in o) {
@@ -2688,7 +2720,9 @@ if (!DP.toDateString || DP.toDateString.call(new Date(0)).length > 15) hide(DP, 
 });
 if (!DP.toTimeString) hide(DP, 'toTimeString', function toTimeString() {
   if (!dateOk(this)) return 'Invalid Date';
-  return pad2(this.getHours()) + ':' + pad2(this.getMinutes()) + ':' + pad2(this.getSeconds()) + ' GMT+0000 (Coordinated Universal Time)';
+  // the time, its zone's offset and name: toString's end
+  var s = DP.toString.call(this);
+  return s.slice(s.indexOf(':') - 2);
 });
 if (!DP.toLocaleDateString) hide(DP, 'toLocaleDateString', function toLocaleDateString() {
   if (!dateOk(this)) return 'Invalid Date';
@@ -2714,13 +2748,14 @@ if (!DP.toLocaleString) hide(DP, 'toLocaleString', function toLocaleString() {
 // The implementation is intl.rs's INTL, compiled the first time a script
 // reaches for Intl or a toLocale… method, so that a script that does not
 // pays nothing for it.
-var intlTable = globalThis.__cerIntlTable, intlCollate = globalThis.__cerIntlCollate, intlSource = globalThis.__cerIntlSource;
+var intlTable = globalThis.__cerIntlTable, intlCollate = globalThis.__cerIntlCollate, intlSource = globalThis.__cerIntlSource, intlTz = globalThis.__cerTz;
+delete globalThis.__cerTz;
 delete globalThis.__cerIntlTable;
 delete globalThis.__cerIntlCollate;
 delete globalThis.__cerIntlSource;
 var INTL = null;
 function intl() {
-  if (!INTL) INTL = intlSource()(hide, tag, isObject, create, defineProperty, toIntegerOrInfinity, DP, dateOk, intlTable, intlCollate);
+  if (!INTL) INTL = intlSource()(hide, tag, isObject, create, defineProperty, toIntegerOrInfinity, DP, dateOk, intlTable, intlCollate, intlTz);
   return INTL;
 }
 defineProperty(globalThis, 'Intl', { enumerable: false, configurable: true,

@@ -41,6 +41,13 @@ fn main() {
     // CER_PCOMP=0: JavaScript through the parser and the tree compiler,
     // not the single-pass compiler (pcomp.rs)
     let mut e = Engine::new_with(std::env::var("CER_PCOMP").map(|v| v != "0").unwrap_or(true));
+    // TZ=Europe/Helsinki: Date's local zone, as Node takes it
+    if let Ok(z) = std::env::var("TZ") {
+        let name = z.trim_start_matches(':');
+        if !name.is_empty() {
+            e.set_time_zone(name);
+        }
+    }
     // CERXES_RC=0: the collector alone frees objects; CERXES_RC_CHECK=1
     // checks the reference counts (slow); CERXES_STATS=1 prints the heap
     if std::env::var("CERXES_RC").map(|v| v == "0").unwrap_or(false) {
@@ -54,9 +61,33 @@ fn main() {
     if std::env::var("CERXES_RC_CHECK").map(|v| v == "stress").unwrap_or(false) {
         e.vm.rc_stress();
     }
+    // CERXES_SLICE=min,keep[,waste]: hslice's slice view thresholds
+    if let Ok(v) = std::env::var("CERXES_SLICE") {
+        let p: Vec<i64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        if p.len() >= 2 {
+            e.vm.slice_min = p[0];
+            e.vm.slice_keep = p[1];
+        }
+        if p.len() >= 3 {
+            e.vm.slice_waste = p[2];
+        }
+
+    }
     // CER_REGS=1 / 0: on the register machine (rvm.rs) or the stack one
     if let Ok(v) = std::env::var("CER_REGS") {
         e.vm.regs = v == "1";
+    }
+    // CERXES_LAZY=off / all / n: no function compiled lazily / every one
+    // that can be / those of n tokens or more (Vm.lazy_toks, Vm.lazy_src)
+    if let Ok(v) = std::env::var("CERXES_LAZY") {
+        if v == "off" {
+            e.vm.lazy_toks = 0;
+        } else if v == "all" {
+            e.vm.lazy_toks = 1;
+            e.vm.lazy_src = 0;
+        } else if let Ok(n) = v.parse::<i64>() {
+            e.vm.lazy_toks = n;
+        }
     }
     // CERXES_PROF=1: the sampling profiler (Vm::prof_tick); the functions
     // that took the most time are printed to stderr at the end
@@ -71,6 +102,10 @@ fn main() {
     // it ends (what a host that detaches the engine pays for its checks)
     let slice = std::env::var("CERXES_SLICE_MS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
     e.set_slice(slice);
+    // CERXES_TIME_LIMIT_MS=n: each call into the engine stops after n ms
+    // (Engine::set_time_limit)
+    let limit = std::env::var("CERXES_TIME_LIMIT_MS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    e.set_time_limit(limit);
     // `--module m.js`: after the script, the module m.js runs (and the
     // modules it imports); `--base f.js`: the script's `import()` reads
     // relative to f.js. The files they name are handed to the loader first.
@@ -144,6 +179,22 @@ fn main() {
             std::mem::size_of::<cerxes::value::JsObj>()
         );
         eprintln!("strs={} free={} shape_epoch={} pic={}", v.strs.len(), v.sfree.len() + v.sfreed.len(), v.shape_epoch, v.pic.len() / 14);
+        // slice views: made, long slices copied, views copied out; the live
+        // views' bytes and the bytes of the buffers they keep
+        let (mut lv, mut lvb, mut roots) = (0usize, 0i64, std::collections::HashSet::new());
+        for st in v.strs.iter() {
+            if st.flag != 2 && st.suo >= 0 {
+                lv += 1;
+                lvb += st.len as i64;
+                let mut r = st.up as usize;
+                while v.strs[r].up >= 0 {
+                    r = v.strs[r].up as usize;
+                }
+                roots.insert(r);
+            }
+        }
+        let rb: usize = roots.iter().map(|r| v.strs[*r].buf.len()).sum();
+        eprintln!("slices: views={} copies={} copy_bytes={} flats={} flat_bytes={} live_views={} live_view_bytes={} kept_buffers={} kept_bytes={}", v.sl_views, v.sl_copies, v.sl_copy_bytes, v.sl_flats, v.sl_flat_bytes, lv, lvb, roots.len(), rb);
         if std::env::var("CERXES_MEM").is_ok() {
             // a rough heap breakdown in bytes (capacities; malloc headers not counted)
             let vs = std::mem::size_of::<cerxes::value::Val>();
@@ -151,17 +202,17 @@ fn main() {
             let mut free_cap = 0usize;
             let mut hist = std::collections::BTreeMap::new();
             for o in v.objs.iter() {
-                let c = (o.vals.capacity() + v.evecs[o.elems as usize].v.capacity() + v.colds[o.cold as usize].elems2.capacity()) * vs;
-                vals += o.vals.capacity() * vs;
+                let c = (o.vals.v.capacity() + v.evecs[o.elems as usize].v.capacity() + v.colds[o.cold as usize].elems2.capacity()) * vs;
+                vals += o.vals.v.capacity() * vs;
                 elems += v.evecs[o.elems as usize].v.capacity() * vs;
                 elems2 += v.colds[o.cold as usize].elems2.capacity() * vs;
-                used += (o.vals.len() + v.evecs[o.elems as usize].v.len() + v.colds[o.cold as usize].elems2.len()) * vs;
-                vecs += (o.vals.capacity() > 0) as usize + (v.evecs[o.elems as usize].v.capacity() > 0) as usize + (v.colds[o.cold as usize].elems2.capacity() > 0) as usize;
+                used += (o.vals.v.len() + v.evecs[o.elems as usize].v.len() + v.colds[o.cold as usize].elems2.len()) * vs;
+                vecs += (o.vals.v.capacity() > 0) as usize + (v.evecs[o.elems as usize].v.capacity() > 0) as usize + (v.colds[o.cold as usize].elems2.capacity() > 0) as usize;
                 if o.free { free_cap += c; } else { *hist.entry(o.class).or_insert(0usize) += 1; }
             }
             let objs = v.objs.capacity() * std::mem::size_of::<cerxes::value::JsObj>();
-            let strs: usize = v.strs.iter().map(|s| 40 + s.s.capacity()).sum();
-            let shapes: usize = v.shapes.iter().map(|s| (s.keys.capacity() + s.attrs.capacity() + s.itab.capacity() + s.t_atom.capacity() + s.t_attr.capacity() + s.t_to.capacity()) * 8 + s.t_map.capacity() * 24 + std::mem::size_of::<cerxes::value::Shape>()).sum();
+            let strs: usize = v.strs.iter().map(|s| 40 + s.buf.capacity()).sum();
+            let shapes: usize = v.shapes.iter().map(|s| (s.keys.capacity() + s.attrs.capacity() + s.itab.capacity() + s.trans.capacity() / 2) * 8 + std::mem::size_of::<cerxes::value::Shape>()).sum();
             let colds: usize = v.colds.iter().map(|c| c.index.capacity() * 24 + c.marks.capacity() * 8 + c.nums.capacity() * 8).sum();
             let code: usize = v.protos.iter().map(|p| p.code.capacity() * std::mem::size_of::<cerxes::value::Op>() + p.consts.capacity() * vs).sum::<usize>() + v.rcode.capacity() * std::mem::size_of::<cerxes::value::Op>();
             let mb = |x: usize| x as f64 / 1048576.0;
@@ -172,7 +223,7 @@ fn main() {
                 let mut seen = std::collections::HashMap::new();
                 let mut dup = 0usize;
                 for e in v.strs.iter() {
-                    let s = &e.s;
+                    let s = &e.buf;
                     if e.flag == 2 { fcap += s.capacity(); continue; }
                     lcap += s.capacity(); llen += s.len();
                     if s.capacity() > 4096 { big += s.capacity(); }
@@ -180,13 +231,30 @@ fn main() {
                     let n = seen.entry(s.as_str()).or_insert(0usize); *n += 1; if *n > 1 { dup += s.len(); }
                 }
                 if std::env::var("CERXES_MEM").map(|x| x == "big").unwrap_or(false) {
-                    let mut b: Vec<(usize, usize, usize)> = v.strs.iter().enumerate().filter(|(_, e)| e.flag != 2 && e.s.capacity() > 4096).map(|(i, e)| (e.s.capacity(), e.s.len(), i)).collect();
+                    let mut b: Vec<(usize, usize, usize)> = v.strs.iter().enumerate().filter(|(_, e)| e.flag != 2 && e.buf.capacity() > 4096).map(|(i, e)| (e.buf.capacity(), e.buf.len(), i)).collect();
                     b.sort(); b.reverse();
                     for (c, l, i) in b.iter().take(25) {
-                        let t: String = v.strs[*i].s.chars().take(50).collect();
-                        eprintln!("  big cap {} len {} flag {} rc {} {:?}", c, l, v.strs[*i].flag, std::rc::Rc::strong_count(&v.strs[*i].s), t);
+                        let t: String = v.strs[*i].buf.chars().take(50).collect();
+                        eprintln!("  big cap {} len {} flag {} rc {} {:?}", c, l, v.strs[*i].flag, std::rc::Rc::strong_count(&v.strs[*i].buf), t);
                     }
                     eprintln!("  big count {}", b.len());
+                }
+                if std::env::var("CERXES_MEM").map(|x| x == "uniq").unwrap_or(false) {
+                    let mut m: std::collections::HashMap<usize, (usize, usize, usize, usize)> = std::collections::HashMap::new();
+                    for (i, e) in v.strs.iter().enumerate() {
+                        if e.flag == 2 { continue; }
+                        let p = std::rc::Rc::as_ptr(&e.buf) as usize;
+                        let x = m.entry(p).or_insert((e.buf.capacity(), e.buf.len(), 0, i));
+                        x.2 += 1;
+                    }
+                    let mut b: Vec<(usize, usize, usize, usize)> = m.values().cloned().collect();
+                    b.sort(); b.reverse();
+                    let tot: usize = b.iter().map(|x| x.0).sum();
+                    eprintln!("  uniq buffers {} cap {:.1} MB", b.len(), tot as f64 / 1e6);
+                    for (c, l, n, i) in b.iter().take(30) {
+                        let t: String = v.strs[*i].buf.chars().take(40).collect();
+                        eprintln!("  uniq cap {} len {} handles {} up {} flag {} {:?}", c, l, n, v.strs[*i].up, v.strs[*i].flag, t);
+                    }
                 }
                 let pre = v.strs.iter().filter(|x| x.up >= 0).count();
                 eprintln!("strs: live cap {:.1} MB len {:.1} MB (>4k: {:.1} MB) free-handle cap {:.1} MB; duplicate bytes {:.1} MB; shared Rc {}; prefixes {}",
@@ -196,7 +264,7 @@ fn main() {
                 let (mut e2, mut pr, mut hm, mut ps, mut fu, mut en, mut co, mut el) = (0, 0, 0, 0, 0, 0, 0, 0);
                 for o in v.objs.iter().filter(|o| !o.free) {
                     if !v.colds[o.cold as usize].elems2.is_empty() { e2 += 1; }
-                    if !matches!(v.colds[o.cold as usize].prim, cerxes::value::Val::Undef) { pr += 1; }
+                    if !matches!((v.colds[o.cold as usize].prim).kind(), cerxes::value::VK::Undef) { pr += 1; }
                     if v.colds[o.cold as usize].home >= 0 { hm += 1; }
                     if o.pos != 0 { ps += 1; }
                     if o.func >= 0 { fu += 1; }
@@ -210,7 +278,7 @@ fn main() {
                 let opz = std::mem::size_of::<cerxes::value::Op>();
                 let sc: usize = v.protos.iter().map(|p| p.code.capacity() * opz).sum();
                 let kc: usize = v.protos.iter().map(|p| p.consts.capacity() * vs).sum();
-                eprintln!("code: stack {:.1} MB ({} protos, op {} B) consts {:.1} rcode {:.1} kvals {:.1} intern {}", mb(sc), v.protos.len(), opz, mb(kc), mb(v.rcode.capacity() * opz), mb(v.kvals.capacity() * vs), v.atoms.len());
+                eprintln!("code: stack {:.1} MB ({} protos, op {} B) consts {:.1} rcode {:.1} kvals {:.1} intern {}", mb(sc), v.protos.len(), opz, mb(kc), mb(v.rcode.capacity() * opz), mb(v.kvals.capacity() * vs), v.atom_names.len());
             }
             let mut h: Vec<(usize, i64)> = hist.iter().map(|(k, n)| (*n, *k as i64)).collect();
             h.sort();

@@ -5,6 +5,7 @@
 
 import { WORKLOADS, SAMPLE, SAMPLES, wrap } from "./workloads.js";
 import { setupZoo } from "./zoo.js";
+import { setupJetStream } from "./jetstream.js";
 
 const $ = (id) => document.getElementById(id);
 const store = {
@@ -33,6 +34,8 @@ class Runner {
     this.worker = null;
     this.seq = 0;
     this.pending = null;
+    // the worker's engine memory after its last run (bytes, 0 not known)
+    this.mem = 0;
   }
   start() {
     this.worker = new Worker("workers/" + this.info.id + ".js", { type: "module" });
@@ -40,6 +43,7 @@ class Runner {
       const m = ev.data;
       if (m.ready) return;
       if (this.pending && m.id === this.pending.id) {
+        if (m.mem) this.mem = m.mem;
         clearTimeout(this.pending.timer);
         const p = this.pending;
         this.pending = null;
@@ -58,6 +62,7 @@ class Runner {
   stop() {
     if (this.worker) this.worker.terminate();
     this.worker = null;
+    this.mem = 0;
   }
   /** Runs `src` `reps` times; a run past `limit` ms ends the worker.
    * opts.fresh: a new realm first; opts.settle: drain the job queue after. */
@@ -387,7 +392,7 @@ function esc(s) {
 }
 
 function tabs() {
-  const ids = ["bench", "zoo", "editor", "about"];
+  const ids = ["bench", "zoo", "js3", "editor", "about"];
   const show = (id) => {
     for (const t of ids) {
       $("tab-" + t).setAttribute("aria-selected", String(t === id));
@@ -419,6 +424,7 @@ async function main() {
   renderAbout();
   tabs();
   setupZoo({ chosen, runnerFor, store, rev: manifest.rev || manifest.built, setEngineState });
+  setupJetStream({ chosen, runnerFor, store, rev: manifest.rev || manifest.built, setEngineState });
   renderSummary([], []);
 
   const code = $("code");

@@ -22,6 +22,7 @@ cargo run --release --bin cerxes -- app.tsx   # .ts TS, .tsx both, .js/.jsx JSX
 npm run cerxes:build                          # rgrc: bin/Cerxes.cjs
 npm run cerxes:test                           # tests/cases.txt on cargo and on rgrc's JS
 node cerxes/bench/cases.mjs --targets=js,cpp,go --build   # … and C++ and Go
+node cerxes/bench/cases.mjs --targets=cs --build          # … and .NET (rgrc -l=csharp, dotnet build)
 npm run cerxes:conformance                    # CEr's conformance probes, read as TSX
 ```
 
@@ -40,6 +41,14 @@ slow, but the shares hold.
 (fetched from npm into `bench/pdfkit/out`) in Node, CErXes native, CErXes
 as WebAssembly with the JIT off and on, and Hermes when `HERMES` names a
 `hermes` binary; every engine has to make the same bytes.
+
+`node cerxes/bench/libs.mjs` runs 73 open-source libraries (lodash, d3,
+zod, rxjs, three, typescript, babel, prettier, pdf-lib, yjs, …; versions in
+`bench/libs/package.json`, `npm ci` there first) on CErXes and on V8 (Node,
+a fresh vm realm; `--engines=node,jitless,cerxes`): each case
+(`bench/libs/cases/*.js`) prints check values that must match V8's and
+timed benches, and each run's peak RSS is read with wait4. Results go to
+`bench/libs/out/` (JSON and a Markdown table).
 
 `tests/cases.txt` holds the syntax cases (a script and the value it
 answers). `tests/syntax.rs` runs them on the cargo build, and CEr's own

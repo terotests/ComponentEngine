@@ -10,6 +10,7 @@ use std::rc::Rc;
 use crate::jsstr;
 use crate::num::*;
 use crate::regex;
+use crate::proxy::PH_ORDSET;
 use crate::value::*;
 use crate::vm::*;
 
@@ -155,6 +156,8 @@ pub const NF_SP_LOCALECOMPARE: int = 160;
 pub const NF_SP_TOSTRING: int = 161;
 pub const NF_SP_NORMALIZE: int = 162;
 pub const NF_SP_ITERATOR: int = 163;
+pub const NF_SP_ISWELLFORMED: int = 164;
+pub const NF_SP_TOWELLFORMED: int = 165;
 // Number / Boolean / Symbol / Error
 pub const NF_N_ISINTEGER: int = 170;
 pub const NF_N_ISSAFEINTEGER: int = 171;
@@ -188,6 +191,9 @@ pub const NF_RP_SOURCE: int = 264;
 /// the flag getters hasIndices, global, ignoreCase, multiline, dotAll,
 /// unicode, unicodeSets, sticky
 pub const NF_RP_FLAG0: int = 1900;
+/// RegExp's legacy static getters: input, lastMatch, lastParen,
+/// leftContext, rightContext, $1…$9 (and the aliases $_ $& $+ $` $')
+pub const NF_RX_LEGACY0: int = 1910;
 // Date
 pub const NF_DATE_NOW: int = 270;
 pub const NF_DATE_UTC: int = 271;
@@ -198,6 +204,12 @@ pub const NF_DP_TOISO: int = 320;
 pub const NF_DP_TOSTRING: int = 321;
 pub const NF_DP_VALUEOF: int = 322;
 pub const NF_DP_TOJSON: int = 323;
+/// the local-time getters and setters (the UTC ones are NF_DP_GET / SET)
+pub const NF_DP_LGET: int = 380; // + field
+pub const NF_DP_LSET: int = 392; // + field
+pub const NF_DP_TOUTC: int = 404;
+/// __cerTz(op, a, b): the time zones for Intl (tz.rs)
+pub const NF_TZ: int = 405;
 // Map / Set
 pub const NF_MP_GET: int = 330;
 pub const NF_MP_SET: int = 331;
@@ -232,6 +244,9 @@ pub const NF_WM_GETORINSERT: int = 366;
 pub const NF_WM_GETORINSERTC: int = 367;
 // Promise
 pub const NF_PR_THEN: int = 350;
+/// Promise[Symbol.species]: `this` (native, so that a plain promise's
+/// then can tell the getter is the intrinsic one)
+pub const NF_SPECIES_SELF: int = 911;
 pub const NF_PR_CATCH: int = 351;
 pub const NF_PR_RESOLVE: int = 352;
 pub const NF_PR_REJECT: int = 353;
@@ -279,7 +294,7 @@ pub fn arg(args: &Vec<Val>, i: usize) -> Val {
     if i < args.len() {
         args[i].clone()
     } else {
-        Val::Undef
+        Val::Undef()
     }
 }
 
@@ -312,7 +327,212 @@ pub fn now_ms() -> double {
     wall_clock_ms()
 }
 
+// The running host call's deadline (Vm::begin_call) where code with no Vm
+// at hand checks it: the regex matcher, BigInt arithmetic, a number sort
+// (Vm::check_expired); and the regex matcher's backtracking budget
+// (Vm::set_regex_step_limit). Rust keeps them per thread (limits); the
+// other targets have no limits.
+
+/// A promise job stopped by its slice heads the queue as [JOB_CONT + kind,
+/// the async call's generator, the script's value, d] (Vm::run_jobs); the
+/// kinds: a reaction, an await's continuation, queueMicrotask, a thenable.
+pub const JOB_CONT: double = 1000000000.0;
+pub const JK_REACT: int = 1;
+pub const JK_ASYNC: int = 2;
+pub const JK_MICRO: int = 3;
+pub const JK_THENABLE: int = 4;
+
+/// Units of work (elements, steps, limbs) between two reads of the clock in
+/// time_up: about a millisecond's worth.
+pub const POLL_EVERY: int = 1048576;
+
+/// The default backtracking budget: about 1.5 s of matching.
+pub const REGEX_STEPS: int = 10000000;
+
+pub const LIM_SET_DEADLINE: int = 0;
+pub const LIM_TIME_UP: int = 1;
+pub const LIM_EXPIRED: int = 2;
+pub const LIM_SET_REGEX: int = 3;
+pub const LIM_REGEX: int = 4;
+pub const LIM_REGEX_OVER: int = 5;
+pub const LIM_STOPPED: int = 6;
+pub const LIM_TAKE_OVER: int = 7;
+
+/// The per-thread limit state: op LIM_* with its argument; answers a
+/// number (1 / 0 for yes / no).
+#[ranger::target(rust)]
+pub fn limits(op: int, x: double) -> double {
+    // [deadline, units left before the clock is read, expired, regex
+    // budget, regex budget ran out]
+    thread_local! {
+        static L: std::cell::Cell<[f64; 5]> = const { std::cell::Cell::new([0.0, 1048576.0, 0.0, 10000000.0, 0.0]) };
+    }
+    L.with(|c| {
+        let mut v = c.get();
+        let mut r = 0.0;
+        match op {
+            LIM_SET_DEADLINE => {
+                v[0] = x;
+                v[1] = POLL_EVERY as f64;
+                v[2] = 0.0;
+            }
+            LIM_TIME_UP => {
+                if v[0] <= 0.0 {
+                    return 0.0;
+                }
+                v[1] -= x;
+                if v[1] > 0.0 {
+                    c.set(v);
+                    return 0.0;
+                }
+                v[1] = POLL_EVERY as f64;
+                if v[2] == 0.0 && now_ms() >= v[0] {
+                    v[2] = 1.0;
+                }
+                r = v[2];
+            }
+            LIM_EXPIRED => return v[2],
+            LIM_SET_REGEX => v[3] = if x > 0.0 { x } else { 9.0e18 },
+            LIM_REGEX => return v[3],
+            LIM_REGEX_OVER => v[4] = 1.0,
+            LIM_STOPPED => return if v[4] != 0.0 || v[2] != 0.0 { 1.0 } else { 0.0 },
+            LIM_TAKE_OVER => {
+                r = v[4];
+                v[4] = 0.0;
+            }
+            _ => {}
+        }
+        c.set(v);
+        r
+    })
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn limits(op: int, _x: double) -> double {
+    if op == LIM_REGEX {
+        return 9.0e18;
+    }
+    0.0
+}
+
+// The host's memory probe (set_mem_probe): the bytes the process holds now,
+// as its allocator counts them, for Vm::set_heap_limit. Rust only; the
+// other targets measure nothing.
+
+/// Installs the host's probe (for this thread's engines): a function
+/// answering the bytes its allocator holds now (a counting
+/// #[global_allocator]). An engine's heap limit counts what the probe grew
+/// by during that engine's host calls.
+#[ranger::target(rust)]
+pub fn set_mem_probe(f: fn() -> f64) {
+    mem_probe(Some(f));
+}
+
+#[ranger::target(rust)]
+fn mem_probe(set: Option<fn() -> f64>) -> Option<fn() -> f64> {
+    thread_local! {
+        static P: std::cell::Cell<Option<fn() -> f64>> = const { std::cell::Cell::new(None) };
+    }
+    P.with(|c| {
+        if set.is_some() {
+            c.set(set);
+        }
+        c.get()
+    })
+}
+
+/// The probe's reading, 0 without one.
+#[ranger::target(rust)]
+pub fn mem_now() -> double {
+    match mem_probe(None) {
+        Some(f) => f(),
+        None => 0.0,
+    }
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn mem_now() -> double {
+    0.0
+}
+
+pub fn set_deadline(t: double) {
+    limits(LIM_SET_DEADLINE, t);
+}
+
+/// `cost` more units of work were done: true once the deadline has passed
+/// (and from then on until the next set_deadline). Reads the clock once in
+/// POLL_EVERY units.
+pub fn time_up(cost: int) -> bool {
+    limits(LIM_TIME_UP, cost as double) != 0.0
+}
+
+/// time_up has seen the deadline pass.
+pub fn expired() -> bool {
+    limits(LIM_EXPIRED, 0.0) != 0.0
+}
+
+pub fn set_regex_limit(n: double) {
+    limits(LIM_SET_REGEX, n);
+}
+
+/// A double: the C++ target's int is 32 bits.
+pub fn regex_limit() -> double {
+    limits(LIM_REGEX, 0.0)
+}
+
+/// A match attempt has taken `steps`: true when it is to stop, past the
+/// deadline (the clock is read every 16384 steps).
+pub fn regex_time(steps: int) -> bool {
+    (steps & 16383) == 0 && time_up(1048576)
+}
+
+/// A match attempt went over the backtracking budget (regex_limit).
+pub fn regex_over() {
+    limits(LIM_REGEX_OVER, 0.0);
+}
+
+/// A match stopped (regex_time, regex_over): later attempts give up at once.
+pub fn regex_stopped() -> bool {
+    limits(LIM_STOPPED, 0.0) != 0.0
+}
+
+/// Whether an attempt ran out of the budget since the last call; clears it.
+pub fn take_regex_over() -> bool {
+    limits(LIM_TAKE_OVER, 0.0) != 0.0
+}
+
 impl Vm {
+    /// Chars [a, b) of source string `h` (a function's own text): through
+    /// marks of where every 1024th char starts, kept for the last 4
+    /// sources read, so a bundle's function is not a walk of the text
+    /// before it on each Function.prototype.toString, also when calls
+    /// alternate between a bundle and its loader.
+    pub fn src_text(&mut self, h: int, a: int, b: int) -> String {
+        let src = self.sget(h);
+        let n = src.as_bytes().len() as int;
+        let mut k: usize = 0;
+        while k < self.src_marks_h.len() {
+            if self.src_marks_h[k] == h && self.src_marks_len[k] == n {
+                break;
+            }
+            k += 1;
+        }
+        if k == self.src_marks_h.len() {
+            if k < 4 {
+                self.src_marks_h.push(h);
+                self.src_marks_len.push(n);
+                self.src_marks.push(Vec::new());
+            } else {
+                k = self.src_marks_next as usize;
+                self.src_marks_next = ((k + 1) % 4) as int;
+                self.src_marks_h[k] = h;
+                self.src_marks_len[k] = n;
+                self.src_marks[k] = Vec::new();
+            }
+        }
+        jsstr::char_range_marked(src.as_str(), a, b, &mut self.src_marks[k])
+    }
+
     pub fn native_fn(&mut self, name: &str, id: int, length: int) -> int {
         let fp = self.function_proto;
         let f = self.alloc(C_NATIVE, fp);
@@ -439,7 +659,7 @@ impl Vm {
         self.add_own(g, self.atom_lookup("globalThis"), Val::Obj(g), P_HIDDEN);
         self.value_prop(g, "NaN", Val::Num(nan()));
         self.value_prop(g, "Infinity", Val::Num(infinity()));
-        self.value_prop(g, "undefined", Val::Undef);
+        self.value_prop(g, "undefined", Val::Undef());
         self.method(g, "print", NF_PRINT, 0);
         self.method(g, "parseInt", NF_PARSEINT, 2);
         self.method(g, "parseFloat", NF_PARSEFLOAT, 1);
@@ -598,6 +818,8 @@ impl Vm {
             ("toString", NF_SP_TOSTRING, 0),
             ("valueOf", NF_SP_TOSTRING, 0),
             ("normalize", NF_SP_NORMALIZE, 0),
+            ("isWellFormed", NF_SP_ISWELLFORMED, 0),
+            ("toWellFormed", NF_SP_TOWELLFORMED, 0),
         ];
         for (n, id, l) in snames {
             self.method(sp, n, id, l);
@@ -729,7 +951,19 @@ impl Vm {
         self.method(reflect, "deleteProperty", NF_REFLECT_DELETE, 2);
 
         // RegExp
-        self.ctor("RegExp", NF_REGEXP, 2, rp);
+        let rxc = self.ctor("RegExp", NF_REGEXP, 2, rp);
+        let legacy: Vec<&str> = vec!["input", "lastMatch", "lastParen", "leftContext", "rightContext", "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9"];
+        let mut lgi: int = 0;
+        while lgi < 14 {
+            self.getter(rxc, legacy[lgi as usize], NF_RX_LEGACY0 + lgi);
+            lgi += 1;
+        }
+        let alias: Vec<&str> = vec!["$_", "$&", "$+", "$`", "$'"];
+        lgi = 0;
+        while lgi < 5 {
+            self.getter(rxc, alias[lgi as usize], NF_RX_LEGACY0 + lgi);
+            lgi += 1;
+        }
         self.method(rp, "exec", NF_RP_EXEC, 1);
         self.method(rp, "test", NF_RP_TEST, 1);
         self.method(rp, "toString", NF_RP_TOSTRING, 0);
@@ -750,14 +984,14 @@ impl Vm {
         let mut fi: int = 0;
         for f in date_fields() {
             let gname = format!("get{}", f);
-            self.method(dp, gname.as_str(), NF_DP_GET + fi, 0);
+            self.method(dp, gname.as_str(), NF_DP_LGET + fi, 0);
             let uname = format!("getUTC{}", f);
             self.method(dp, uname.as_str(), NF_DP_GET + fi, 0);
             if f.as_str() != "Day" && f.as_str() != "TimezoneOffset" {
                 // the setters' lengths: how many fields each takes
                 let arity: int = if fi == 0 || fi == 5 { 3 } else if fi == 1 || fi == 6 { 2 } else if fi == 4 { 4 } else { 1 };
                 let sname = format!("set{}", f);
-                self.method(dp, sname.as_str(), NF_DP_SET + fi, arity);
+                self.method(dp, sname.as_str(), NF_DP_LSET + fi, arity);
                 if f.as_str() != "Year" && f.as_str() != "Time" {
                     let suname = format!("setUTC{}", f);
                     self.method(dp, suname.as_str(), NF_DP_SET + fi, arity);
@@ -768,7 +1002,7 @@ impl Vm {
         self.method(dp, "toISOString", NF_DP_TOISO, 0);
         self.method(dp, "toJSON", NF_DP_TOJSON, 1);
         self.method(dp, "toString", NF_DP_TOSTRING, 0);
-        let utcs = self.method(dp, "toUTCString", NF_DP_TOSTRING, 0);
+        let utcs = self.method(dp, "toUTCString", NF_DP_TOUTC, 0);
         let a_gmt = self.intern("toGMTString");
         self.add_own(dp, a_gmt, Val::Obj(utcs), P_HIDDEN);
         self.method(dp, "toDateString", NF_DP_TOSTRING, 0);
@@ -834,6 +1068,7 @@ impl Vm {
         self.method(pp, "then", NF_PR_THEN, 2);
         self.method(pp, "catch", NF_PR_CATCH, 1);
         self.method(pp, "finally", NF_PR_FINALLY, 1);
+        self.getter(prc, "@@species", NF_SPECIES_SELF);
         self.setup_coroutines();
         self.setup_typed();
         self.setup_proxy();
@@ -845,28 +1080,24 @@ impl Vm {
     // ---- helpers
 
     pub fn this_num(&mut self, this: &Val) -> double {
-        match this {
-            Val::Num(n) => *n,
-            Val::Obj(o) => {
-                if self.objs[*o as usize].class == C_NUMBER {
-                    if let Val::Num(n) = self.colds[self.objs[*o as usize].cold as usize].prim {
+        if let Some(n) = this.as_num() { n } else if let Some(o) = this.as_obj() {
+                if self.objs[o as usize].class == C_NUMBER {
+                    if let Some(n) = (self.colds[self.objs[o as usize].cold as usize].prim).as_num() {
                         return n;
                     }
                 }
                 self.throw_type("Number.prototype method called on incompatible receiver");
                 0.0
-            }
-            _ => {
+            } else {
                 self.throw_type("Number.prototype method called on incompatible receiver");
                 0.0
             }
-        }
     }
 
     pub fn this_str(&mut self, this: &Val) -> Rc<String> {
-        match this {
-            Val::Str(s) => self.sget(*s),
-            Val::Undef | Val::Null => {
+        match this.kind() {
+            VK::Str(_) => self.to_str(this),
+            VK::Undef | VK::Null => {
                 self.throw_type("String.prototype method called on null or undefined");
                 Rc::new(String::new())
             }
@@ -875,10 +1106,10 @@ impl Vm {
     }
 
     pub fn len_of(&mut self, v: &Val) -> int {
-        if let Val::Obj(o) = v {
-            let c = self.objs[*o as usize].class;
+        if let Some(o) = v.as_obj() {
+            let c = self.objs[o as usize].class;
             if c == C_ARRAY || c == C_ARGUMENTS {
-                return self.evecs[self.objs[*o as usize].elems as usize].v.len() as int;
+                return self.evecs[self.objs[o as usize].elems as usize].v.len() as int;
             }
         }
         let l = self.get(v, A_LENGTH);
@@ -892,7 +1123,7 @@ impl Vm {
 
     /// A relative index clamped to [0, len]
     pub fn rel_index(&mut self, v: &Val, len: int, dflt: int) -> int {
-        if matches!(v, Val::Undef) {
+        if v.is_undef() {
             return dflt;
         }
         let n = to_integer(self.to_number(v));
@@ -922,9 +1153,9 @@ impl Vm {
 
     /// The prototype a constructor call should use: new.target's, else `d`.
     pub fn proto_from(&mut self, new_target: &Val, d: int) -> int {
-        if let Val::Obj(nt) = new_target {
-            let p = self.get_obj(*nt, A_PROTOTYPE, new_target);
-            if let Val::Obj(po) = p {
+        if let Some(nt) = new_target.as_obj() {
+            let p = self.get_obj(nt, A_PROTOTYPE, new_target);
+            if let Some(po) = p.as_obj() {
                 return po;
             }
         }
@@ -932,12 +1163,11 @@ impl Vm {
     }
 
     pub fn display(&mut self, v: &Val) -> String {
-        match v {
-            Val::Obj(o) => {
-                let c = self.objs[*o as usize].class;
+        if let Some(o) = v.as_obj() {
+                let c = self.objs[o as usize].class;
                 if c == C_SYMBOL {
-                    let d = self.colds[self.objs[*o as usize].cold as usize].prim.clone();
-                    let ds = if let Val::Str(s) = d { self.sref(s).to_string() } else { String::new() };
+                    let d = self.colds[self.objs[o as usize].cold as usize].prim.clone();
+                    let ds = if let Some(s) = d.as_str() { self.sref(s).to_string() } else { String::new() };
                     return format!("Symbol({})", ds);
                 }
                 if c == C_BIGINT {
@@ -946,24 +1176,21 @@ impl Vm {
                 let s = self.to_string(v);
                 if self.throwing {
                     self.throwing = false;
-                    self.exc = Val::Undef;
+                    self.exc = Val::Undef();
                     return String::from("[object]");
                 }
                 s
-            }
-            Val::Big(_) => format!("{}n", self.big_text(v)),
-            _ => self.to_string(v),
-        }
+            } else if v.is_big() { format!("{}n", self.big_text(v)) } else { self.to_string(v) }
     }
 
     // ---- RegExp
 
     pub fn new_regexp(&mut self, src: &Val, flags: &Val) -> Val {
-        let s = if matches!(src, Val::Undef) { String::from("(?:)") } else { self.to_string(src) };
-        let f = if matches!(flags, Val::Undef) { String::new() } else { self.to_string(flags) };
+        let s = if src.is_undef() { String::from("(?:)") } else { self.to_string(src) };
+        let f = if flags.is_undef() { String::new() } else { self.to_string(flags) };
         let idx = self.regexp_index(s.as_str(), f.as_str());
         if idx < 0 {
-            return Val::Undef;
+            return Val::Undef();
         }
         let sv = self.string_val(s);
         self.make_regexp(idx, sv)
@@ -990,15 +1217,53 @@ impl Vm {
         }
     }
 
+    /// The `source` a RegExp of compiled regex `idx` shows. A restored
+    /// snapshot keeps the regexes by their cache key ("source/flags") but
+    /// not the shown texts, so those are made again here when missing.
+    pub fn regex_shown_at(&mut self, idx: int) -> Val {
+        let ix = idx as usize;
+        if ix < self.regex_shown.len() && !self.regex_shown[ix].is_undef() {
+            return self.regex_shown[ix].clone();
+        }
+        let mut key = String::new();
+        for (k, v) in self.regex_cache.iter() {
+            if *v == idx {
+                key = k.clone();
+            }
+        }
+        // "source/flags": the flags are the letters after the last '/'
+        let cs: Vec<char> = key.chars().collect();
+        let mut cut = cs.len();
+        while cut > 0 && cs[cut - 1] != '/' {
+            cut -= 1;
+        }
+        if cut == 0 {
+            return Val::Undef();
+        }
+        let mut source = String::new();
+        let mut j: usize = 0;
+        while j + 1 < cut {
+            source.push(cs[j]);
+            j += 1;
+        }
+        let shown = shown_source(source.as_str());
+        while self.regex_shown.len() <= ix {
+            self.regex_shown.push(Val::Undef());
+        }
+        let v = self.string_val(shown);
+        self.regex_shown[ix] = v.clone();
+        v
+    }
+
     /// A RegExp object of compiled regex `idx`; `src` its source text.
     pub fn make_regexp(&mut self, idx: int, src: Val) -> Val {
         // the `source` shown, made once per regex
         while self.regex_shown.len() <= idx as usize {
-            self.regex_shown.push(Val::Undef);
+            self.regex_shown.push(Val::Undef());
         }
-        if matches!(self.regex_shown[idx as usize], Val::Undef) {
+        if (self.regex_shown[idx as usize]).is_undef() {
             let s = self.to_string(&src);
-            let shown = if s.is_empty() { String::from("(?:)") } else { s.replace("/", "\\/").replace("\\\\/", "\\/").replace("\n", "\\n").replace("\r", "\\r").replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029") };
+            let shown = shown_source(s.as_str());
             self.regex_shown[idx as usize] = self.string_val(shown);
             // read-only properties (as add_prop marks them)
             self.mark_setter(A_LASTINDEX);
@@ -1077,7 +1342,7 @@ impl Vm {
 
     /// RegExp.prototype.exec: the match array or null; updates lastIndex.
     pub fn regexp_exec(&mut self, ro: int, s: &Rc<String>) -> Val {
-        self.regexp_exec_in(ro, s, Val::Undef, true)
+        self.regexp_exec_in(ro, s, Val::Undef(), true)
     }
 
     /// regexp_exec with the input's own string value when the caller has
@@ -1085,42 +1350,86 @@ impl Vm {
     /// the whole text again toward the next collection), and for test()
     /// (`want` false) only true or null, no match array.
     pub fn regexp_exec_in(&mut self, ro: int, s: &Rc<String>, inp: Val, want: bool) -> Val {
+        if self.rx_too_long(s) {
+            return Val::Null();
+        }
+        self.rx_cache(s);
+        self.regexp_exec_units(ro, s, inp, want)
+    }
+
+    /// regexp_exec_in on string handle `h` when it is a slice view whose
+    /// units the rx cache holds (rx_cache_view): its text is not copied.
+    /// Undefined when that does not apply (the caller's general path).
+    pub fn regexp_exec_view(&mut self, ro: int, h: int, want: bool) -> Val {
+        if h <= 0 || self.strs[h as usize].suo < 0 || ro < 0 || self.objs[ro as usize].class != C_REGEXP {
+            return Val::Undef();
+        }
+        if !self.rx_cache_view(h) {
+            return Val::Undef();
+        }
+        let none = self.rx_s.clone();
+        self.regexp_exec_units(ro, &none, Val::Str(h), want)
+    }
+
+    /// regexp_exec_in once the rx cache holds the input's units (from
+    /// rx_uoff on): `s` the input's text unless rx_vw (a slice view's,
+    /// `inp` then).
+    fn regexp_exec_units(&mut self, ro: int, s: &Rc<String>, inp: Val, want: bool) -> Val {
         let idx = self.objs[ro as usize].func as int;
         let (global, sticky, ngroups, has_indices) = {
             let re = &self.regexes[idx as usize];
             (re.global, re.sticky, re.ngroups, re.has_indices)
         };
-        self.rx_cache(s);
-        let ulen = self.rx_units.len() as int;
+        let vw = self.rx_vw;
+        let uoff = self.rx_uoff;
+        let ulen = self.rx_units.len() as int - uoff;
         let mut start: int = 0;
         let li = self.get_obj(ro, A_LASTINDEX, &Val::Obj(ro));
         let lin = self.to_number(&li);
         if self.throwing {
-            return Val::Undef;
+            return Val::Undef();
         }
         if global || sticky {
             let l = to_integer(lin);
             if l > ulen as double {
                 self.set_last_index(ro, 0.0);
-                return Val::Null;
+                return Val::Null();
             }
             if l > 0.0 {
                 start = l as int;
             }
         }
-        let caps = self.regexes[idx as usize].exec(&self.rx_units, start);
+        let mut caps = self.regexes[idx as usize].exec_at(&self.rx_units, uoff, start + uoff, &mut self.rx_regs, &mut self.rx_stack);
+        if uoff > 0 {
+            let mut c: usize = 0;
+            while c < caps.len() {
+                if caps[c] >= 0 {
+                    caps[c] -= uoff;
+                }
+                c += 1;
+            }
+        }
+        self.rx_after();
         if caps.is_empty() {
             if global || sticky {
                 self.set_last_index(ro, 0.0);
             }
-            return Val::Null;
+            return Val::Null();
         }
         if global || sticky {
             self.set_last_index(ro, caps[1] as double);
             if self.throwing {
-                return Val::Undef;
+                return Val::Undef();
             }
         }
+        if vw {
+            self.rx_last_s = self.rx_ufull.clone();
+            self.rx_last_uo = uoff;
+        } else {
+            self.rx_last_s = s.clone();
+            self.rx_last_uo = 0;
+        }
+        self.rx_last_caps = caps.clone();
         if !want {
             return Val::Bool(true);
         }
@@ -1130,14 +1439,15 @@ impl Vm {
             let a = caps[(g * 2) as usize];
             let b = caps[(g * 2 + 1) as usize];
             if a < 0 || b < 0 {
-                items.push(Val::Undef);
+                items.push(Val::Undef());
             } else {
-                items.push(self.string_val(jsstr::sub_units(s.as_str(), &self.rx_units, a, b)));
+                let t = jsstr::sub_units(self.rx_ufull.as_str(), &self.rx_units, a + uoff, b + uoff);
+                items.push(self.string_val(t));
             }
             g += 1;
         }
         let plain = self.regexes[idx as usize].names.is_empty() && !has_indices;
-        let sv9 = if let Val::Str(_) = inp { inp } else { self.rc_val(s.clone()) };
+        let sv9 = if let Some(_) = inp.as_str() { inp } else { self.rc_val(s.clone()) };
         if plain {
             // index, input and groups (undefined): the shape they give a new
             // array kept (rx_shapes), the slots put at once
@@ -1150,11 +1460,11 @@ impl Vm {
                 slot_room(&mut self.objs[ma as usize], most);
                 self.push_val(ma, Val::Num(caps[0] as double));
                 self.push_val(ma, sv9);
-                self.push_val(ma, Val::Undef);
+                self.push_val(ma, Val::Undef());
             } else {
                 self.add_own(ma, A_INDEX, Val::Num(caps[0] as double), 0);
                 self.add_own(ma, A_INPUT, sv9, 0);
-                self.add_own(ma, A_GROUPS, Val::Undef, 0);
+                self.add_own(ma, A_GROUPS, Val::Undef(), 0);
                 if !self.shapes[sh as usize].owned && !self.shapes[self.objs[ma as usize].shape as usize].owned {
                     self.rx_shapes = vec![sh, self.objs[ma as usize].shape];
                 }
@@ -1167,7 +1477,7 @@ impl Vm {
         let names = self.regexes[idx as usize].names.clone();
         let nidx = self.regexes[idx as usize].name_index.clone();
         if names.is_empty() {
-            self.add_own(arr, A_GROUPS, Val::Undef, 0);
+            self.add_own(arr, A_GROUPS, Val::Undef(), 0);
         } else {
             let go = self.alloc(C_OBJECT, -1);
             for g in group_pairs(&names, &nidx, &items).iter() {
@@ -1184,7 +1494,7 @@ impl Vm {
                 let a = caps[(k * 2) as usize];
                 let b = caps[(k * 2 + 1) as usize];
                 if a < 0 || b < 0 {
-                    pairs.push(Val::Undef);
+                    pairs.push(Val::Undef());
                 } else {
                     let pa = self.new_array(vec![Val::Num(a as double), Val::Num(b as double)]);
                     pairs.push(Val::Obj(pa));
@@ -1193,7 +1503,7 @@ impl Vm {
             }
             let ind = self.new_array(pairs.clone());
             if names.is_empty() {
-                self.add_own(ind, A_GROUPS, Val::Undef, 0);
+                self.add_own(ind, A_GROUPS, Val::Undef(), 0);
             } else {
                 let gi = self.alloc(C_OBJECT, -1);
                 for g in group_pairs(&names, &nidx, &pairs).iter() {
@@ -1215,6 +1525,12 @@ impl Vm {
         let n = r.len();
         let mut i: usize = 0;
         while i < n {
+            // past the longest string: the caller throws RangeError (a
+            // 64 KB "$1$1…" over a 1 MB match was 32 GB of text, JSC
+            // regress-191563)
+            if (out.as_bytes().len() as double) > (MAX_STR_BYTES as double) {
+                break;
+            }
             let c = r[i];
             if c != '$' || i + 1 >= n {
                 out.push(c);
@@ -1226,14 +1542,14 @@ impl Vm {
                 out.push('$');
                 i += 2;
             } else if d == '&' {
-                out.push_str(matched);
+                jsstr::push_js(&mut out, matched);
                 i += 2;
             } else if d == '`' {
-                out.push_str(jsstr::from_units(units, 0, pos).as_str());
+                jsstr::push_js(&mut out, jsstr::from_units(units, 0, pos).as_str());
                 i += 2;
             } else if d == '\'' {
                 let end = pos + jsstr::len(matched);
-                out.push_str(jsstr::from_units(units, end, units.len() as int).as_str());
+                jsstr::push_js(&mut out, jsstr::from_units(units, end, units.len() as int).as_str());
                 i += 2;
             } else if d >= '0' && d <= '9' {
                 let mut num = (d as int) - 48;
@@ -1246,9 +1562,9 @@ impl Vm {
                     }
                 }
                 if num >= 1 && num < caps.len() as int {
-                    if let Val::Str(s) = &caps[num as usize] {
+                    if let Some(s) = (&caps[num as usize]).as_str() {
                         let s = self.sget(s.clone());
-                        out.push_str(s.as_str());
+                        jsstr::push_js(&mut out, s.as_str());
                     }
                     i += used;
                 } else {
@@ -1270,8 +1586,8 @@ impl Vm {
                 for g in groups.iter() {
                     let gv = g.1;
                     if g.0.as_str() == name.as_str() {
-                        if let Val::Str(s) = gv {
-                            out.push_str(self.sref(s));
+                        if let Some(s) = gv.as_str() {
+                            jsstr::push_js(&mut out, self.sref(s));
                         }
                     }
                 }
@@ -1292,13 +1608,13 @@ impl Vm {
     pub fn fast_wrap(&mut self, f: int, fpos: int, argc: int) -> bool {
         let inner = self.objs[f as usize].pos as int;
         let bp = (fpos + 2) as usize;
-        let h = match self.stack[bp - 1] {
-            Val::Str(h) => h,
-            _ => return false,
-        };
-        let a0 = if argc >= 1 { self.stack[bp] } else { Val::Undef };
-        let a1 = if argc >= 2 { self.stack[bp + 1] } else { Val::Undef };
-        if (inner == NF_SP_REPLACE || inner == NF_SP_REPLACEALL) && matches!(a0, Val::Str(_)) && matches!(a1, Val::Str(_)) {
+        if inner == NF_PR_THEN || inner == NF_PR_CATCH || inner == NF_PR_RESOLVE {
+            return self.promise_fast(inner, fpos, argc);
+        }
+        let h = if let Some(h) = (self.stack[bp - 1]).as_str() { h } else { return false };
+        let a0 = if argc >= 1 { self.stack[bp] } else { Val::Undef() };
+        let a1 = if argc >= 2 { self.stack[bp + 1] } else { Val::Undef() };
+        if (inner == NF_SP_REPLACE || inner == NF_SP_REPLACEALL) && a0.is_str() && a1.is_str() {
             let s = self.sget(h);
             let r = self.string_replace(&s, &a0, &a1, inner == NF_SP_REPLACEALL);
             self.stack[fpos as usize] = r;
@@ -1315,7 +1631,7 @@ impl Vm {
                 return true;
             }
         }
-        if inner == NF_SP_SPLIT && matches!(a0, Val::Str(_)) && matches!(a1, Val::Undef) {
+        if inner == NF_SP_SPLIT && a0.is_str() && a1.is_undef() {
             let s = self.sget(h);
             let r = self.string_split(&s, &a0, &a1);
             self.stack[fpos as usize] = r;
@@ -1325,12 +1641,15 @@ impl Vm {
     }
 
     pub fn string_replace(&mut self, s: &Rc<String>, pattern: &Val, repl: &Val, all: bool) -> Val {
-        if let (Val::Str(ph), Val::Str(rh)) = (pattern, repl) {
+        if pattern.is_str() && repl.is_str() { let ph = pattern.strh(); let rh = repl.strh();
             // an ASCII text for a text without `$`: no UTF-16 units needed
-            if replace_plain_ok(self.sref(*ph), self.sref(*rh)) {
-                let out = replace_plain(s.as_str(), self.sref(*ph), self.sref(*rh), all);
+            if replace_plain_ok(self.sref(ph), self.sref(rh)) {
+                let out = replace_plain(s.as_str(), self.sref(ph), self.sref(rh), all);
                 return self.string_val(out);
             }
+        }
+        if self.rx_too_long(s) {
+            return Val::Undef();
         }
         let units = self.rx_take(s);
         let r = self.string_replace_units(s, &units, pattern, repl, all);
@@ -1350,34 +1669,53 @@ impl Vm {
             let global = self.regexes[idx as usize].global;
             if all && !global {
                 self.throw_type("replaceAll must be called with a global RegExp");
-                return Val::Undef;
+                return Val::Undef();
             }
             let names = self.regexes[idx as usize].names.clone();
             let nidx = self.regexes[idx as usize].name_index.clone();
             let ngroups = self.regexes[idx as usize].ngroups;
+            let uni = self.regexes[idx as usize].unicode || self.regexes[idx as usize].unicode_sets;
             let mut start: int = 0;
             if !global {
+                // RegExpBuiltinExec's ToLength(lastIndex): its valueOf runs
                 let li = self.get_obj(ro, A_LASTINDEX, pattern);
-                let _ = li;
+                self.to_number(&li);
+                if self.throwing {
+                    return Val::Undef();
+                }
+            } else {
+                // @@replace's Set(rx, "lastIndex", 0, true): a frozen one
+                // throws (Hermes regexp-exec-fast-path)
+                self.set_last_index(ro, 0.0);
+                if self.throwing {
+                    return Val::Undef();
+                }
             }
             loop {
                 if start > units.len() as int {
                     break;
                 }
                 let caps = self.regexes[idx as usize].exec(units, start);
+                self.rx_after();
+                if self.throwing || self.poll(64) {
+                    return Val::Undef();
+                }
                 if caps.is_empty() {
                     break;
                 }
+                self.rx_last_s = s.clone();
+                self.rx_last_caps = caps.clone();
+                self.rx_last_uo = 0;
                 let (ms, me) = (caps[0], caps[1]);
-                out.push_str(jsstr::sub_units(s.as_str(), units, last, ms).as_str());
+                jsstr::push_js(&mut out, jsstr::sub_units(s.as_str(), units, last, ms).as_str());
                 if plain_repl {
                     // a text without `$`: itself, no captures made
-                    out.push_str(repl_str.as_str());
+                    jsstr::push_js(&mut out, repl_str.as_str());
                     last = me;
                     if !global {
                         break;
                     }
-                    start = if me == ms { me + 1 } else { me };
+                    start = if me == ms { adv_index(units, me, uni) } else { me };
                     continue;
                 }
                 let matched = jsstr::sub_units(s.as_str(), units, ms, me);
@@ -1386,7 +1724,7 @@ impl Vm {
                 while g <= ngroups {
                     let a = caps[(g * 2) as usize];
                     let b = caps[(g * 2 + 1) as usize];
-                    capv.push(if a < 0 || b < 0 { Val::Undef } else { self.string_val(jsstr::sub_units(s.as_str(), units, a, b)) });
+                    capv.push(if a < 0 || b < 0 { Val::Undef() } else { self.string_val(jsstr::sub_units(s.as_str(), units, a, b)) });
                     g += 1;
                 }
                 let groups: Vec<(String, Val)> = group_pairs(&names, &nidx, &capv);
@@ -1403,26 +1741,32 @@ impl Vm {
                         }
                         args.push(Val::Obj(go));
                     }
-                    let r = self.call_value(repl.clone(), Val::Undef, args);
+                    let r = self.call_value(repl.clone(), Val::Undef(), args);
                     if self.throwing {
-                        return Val::Undef;
+                        return Val::Undef();
                     }
                     let rs = self.to_string(&r);
-                    out.push_str(rs.as_str());
+                    jsstr::push_js(&mut out, rs.as_str());
                 } else {
                     let e = self.expand_replacement(repl_str.as_str(), matched.as_str(), ms, units, &capv, &groups);
-                    out.push_str(e.as_str());
+                    jsstr::push_js(&mut out, e.as_str());
+                }
+                // the result grows with every match: RangeError at the
+                // limit, not an allocation failure (JSC
+                // regexp-accumulatedResult-overflow)
+                if self.str_too_long(out.as_bytes().len() as double) {
+                    return Val::Undef();
                 }
                 last = me;
                 if !global {
                     break;
                 }
-                start = if me == ms { me + 1 } else { me };
+                start = if me == ms { adv_index(units, me, uni) } else { me };
             }
             if global {
                 self.set_obj(ro, A_LASTINDEX, Val::Num(0.0));
             }
-            out.push_str(jsstr::sub_units(s.as_str(), units, last, units.len() as int).as_str());
+            jsstr::push_js(&mut out, jsstr::sub_units(s.as_str(), units, last, units.len() as int).as_str());
             return self.string_val(out);
         }
         let pat = self.to_string(pattern);
@@ -1430,23 +1774,26 @@ impl Vm {
         let mut from: int = 0;
         loop {
             let p = jsstr::index_of(s.as_str(), pat.as_str(), from);
-            if p < 0 {
+            if p < 0 || self.poll(64) {
                 break;
             }
-            out.push_str(jsstr::sub_units(s.as_str(), units, last, p).as_str());
+            jsstr::push_js(&mut out, jsstr::sub_units(s.as_str(), units, last, p).as_str());
             if fn_repl {
                 let sv7 = self.string_val(pat.clone());
                 let sv8 = self.rc_val(s.clone());
-                let r = self.call_fixed(repl.clone(), Val::Undef, 3, sv7, Val::Num(p as double), sv8);
+                let r = self.call_fixed(repl.clone(), Val::Undef(), 3, sv7, Val::Num(p as double), sv8);
                 if self.throwing {
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let rs = self.to_string(&r);
-                out.push_str(rs.as_str());
+                jsstr::push_js(&mut out, rs.as_str());
             } else {
                 let sv6 = self.string_val(pat.clone());
                 let e = self.expand_replacement(repl_str.as_str(), pat.as_str(), p, units, &vec![sv6], &Vec::new());
-                out.push_str(e.as_str());
+                jsstr::push_js(&mut out, e.as_str());
+            }
+            if self.str_too_long(out.as_bytes().len() as double) {
+                return Val::Undef();
             }
             last = p + plen;
             if !all {
@@ -1457,12 +1804,12 @@ impl Vm {
                 break;
             }
         }
-        out.push_str(jsstr::sub_units(s.as_str(), units, last, units.len() as int).as_str());
+        jsstr::push_js(&mut out, jsstr::sub_units(s.as_str(), units, last, units.len() as int).as_str());
         self.string_val(out)
     }
 
     pub fn string_split(&mut self, s: &Rc<String>, sep: &Val, limit: &Val) -> Val {
-        let lim: int = if matches!(limit, Val::Undef) {
+        let lim: int = if limit.is_undef() {
             2147483647
         } else {
             let l = to_uint32(self.to_number(limit));
@@ -1477,10 +1824,13 @@ impl Vm {
             let a = self.new_array(out);
             return Val::Obj(a);
         }
-        if matches!(sep, Val::Undef) {
+        if sep.is_undef() {
             out.push(self.rc_val(s.clone()));
             let a = self.new_array(out);
             return Val::Obj(a);
+        }
+        if self.rx_too_long(s) {
+            return Val::Undef();
         }
         let units = self.rx_take(s);
         let r = self.split_units(s, &units, sep, lim);
@@ -1495,8 +1845,10 @@ impl Vm {
             let ro = obj_of(sep);
             let idx = self.objs[ro as usize].func as int;
             let ngroups = self.regexes[idx as usize].ngroups;
+            let uni = self.regexes[idx as usize].unicode || self.regexes[idx as usize].unicode_sets;
             if n == 0 {
                 let caps = self.regexes[idx as usize].exec(units, 0);
+                self.rx_after();
                 if caps.is_empty() || caps[1] != 0 {
                     out.push(self.rc_val(s.clone()));
                 }
@@ -1507,22 +1859,23 @@ impl Vm {
             let mut q: int = 0;
             while q < n {
                 let caps = self.regexes[idx as usize].exec(units, q);
+                self.rx_after();
                 if caps.is_empty() {
                     break;
                 }
+                self.rx_last_s = s.clone();
+                self.rx_last_caps = caps.clone();
+                self.rx_last_uo = 0;
                 let (ms, me) = (caps[0], caps[1]);
                 if me >= n + 1 || ms >= n {
                     break;
                 }
                 if me == p || (me == ms && ms == q && me == p) {
-                    q = ms + 1;
-                    if me == ms {
-                        q = if ms >= q { ms + 1 } else { q };
-                    }
+                    q = adv_index(units, ms, uni);
                     continue;
                 }
                 if me == ms && ms < q {
-                    q += 1;
+                    q = adv_index(units, q, uni);
                     continue;
                 }
                 out.push(self.string_val(jsstr::sub_units(s.as_str(), units, p, ms)));
@@ -1534,7 +1887,7 @@ impl Vm {
                 while g <= ngroups {
                     let a = caps[(g * 2) as usize];
                     let b = caps[(g * 2 + 1) as usize];
-                    out.push(if a < 0 || b < 0 { Val::Undef } else { self.string_val(jsstr::sub_units(s.as_str(), units, a, b)) });
+                    out.push(if a < 0 || b < 0 { Val::Undef() } else { self.string_val(jsstr::sub_units(s.as_str(), units, a, b)) });
                     if out.len() as int >= lim {
                         let arr = self.new_array(out);
                         return Val::Obj(arr);
@@ -1542,7 +1895,7 @@ impl Vm {
                     g += 1;
                 }
                 p = me;
-                q = if me == ms { me + 1 } else { me };
+                q = if me == ms { adv_index(units, me, uni) } else { me };
             }
             out.push(self.string_val(jsstr::sub_units(s.as_str(), units, p, n)));
             let a = self.new_array(out);
@@ -1555,6 +1908,19 @@ impl Vm {
                 let c = units[i as usize];
                 out.push(self.unit_val(c));
                 i += 1;
+            }
+            let a = self.new_array(out);
+            return Val::Obj(a);
+        }
+        // no code point from U+100000 on (byte 0xF4) in either: no lone
+        // surrogate stand-in, so a text match of the separator is a match
+        // of its units, and the pieces are the text between matches
+        if !jsstr::is_ascii(s.as_str()) && no_f4(s.as_str()) && no_f4(sepstr.as_str()) {
+            for part in s.split(sepstr.as_str()) {
+                if (out.len() as int) >= lim {
+                    break;
+                }
+                out.push(self.str_val(part));
             }
             let a = self.new_array(out);
             return Val::Obj(a);
@@ -1591,15 +1957,30 @@ impl Vm {
             let a = self.new_array(out);
             return Val::Obj(a);
         }
-        let slen = jsstr::len(sepstr.as_str());
+        // the separator found in the units at hand (jsstr::index_of reads
+        // the whole string into units again at each match: 500 KB in
+        // 10 000 pieces took 27 s in C++)
+        let su = jsstr::units(sepstr.as_str());
+        let slen = su.len() as int;
+        let first = su[0];
         let mut from: int = 0;
-        loop {
-            let p = jsstr::index_of(s.as_str(), sepstr.as_str(), from);
-            if p < 0 || (out.len() as int) >= lim {
-                break;
+        let mut i: int = 0;
+        while i + slen <= n && (out.len() as int) < lim {
+            let mut hit = units[i as usize] == first;
+            let mut k: int = 1;
+            while hit && k < slen {
+                if units[(i + k) as usize] != su[k as usize] {
+                    hit = false;
+                }
+                k += 1;
             }
-            out.push(self.string_val(jsstr::sub_units(s.as_str(), units, from, p)));
-            from = p + slen;
+            if hit {
+                out.push(self.string_val(jsstr::sub_units(s.as_str(), units, from, i)));
+                i += slen;
+                from = i;
+            } else {
+                i += 1;
+            }
         }
         if (out.len() as int) < lim {
             out.push(self.string_val(jsstr::sub_units(s.as_str(), units, from, n)));
@@ -1648,23 +2029,19 @@ impl Vm {
     }
 
     pub fn map_key(&mut self, k: &Val) -> int {
-        match k {
-            Val::Num(n) => {
-                let x = *n;
+        if let Some(n) = k.as_num() {
+                let x = n;
                 if x == x.floor() && x.abs() <= 1125899906842624.0 {
                     let i = x as int;
                     let z = if i >= 0 { 2 * i } else { -2 * i - 1 };
                     return -2 - 2 * z;
                 }
-            }
-            Val::Obj(o) => {
-                return -3 - 2 * *o;
-            }
-            _ => {}
-        }
+            } else if let Some(o) = k.as_obj() {
+                return -3 - 2 * o;
+            } else {}
         // a string: twice its atom (cached per string handle); the rest:
         // twice the atom of a tagged text, plus one
-        if let Val::Str(_) = k {
+        if let Some(_) = k.as_str() {
             let (i, a) = self.to_key(k);
             if a >= 0 {
                 return 2 * a;
@@ -1672,20 +2049,20 @@ impl Vm {
             let t = format!("{}", i);
             return 2 * self.intern(t.as_str());
         }
-        let s = match k {
-            Val::Undef => String::from("u"),
-            Val::Null => String::from("l"),
-            Val::Bool(b) => format!("b{}", b),
-            Val::Num(n) => {
-                if *n == 0.0 {
+        let s = match k.kind() {
+            VK::Undef => String::from("u"),
+            VK::Null => String::from("l"),
+            VK::Bool(b) => format!("b{}", b),
+            VK::Num(n) => {
+                if n == 0.0 {
                     String::from("n0")
                 } else {
-                    format!("n{}", number_to_string(*n))
+                    format!("n{}", number_to_string(n))
                 }
             }
-            Val::Str(_) => String::new(),
-            Val::Obj(o) => format!("o{}", o),
-            Val::Big(n) => format!("g{}", crate::bigint::int_text(*n as int)),
+            VK::Str(_) => String::new(),
+            VK::Obj(o) => format!("o{}", o),
+            VK::Big(_) => self.big_map_key(k),
         };
         2 * self.intern(s.as_str()) + 1
     }
@@ -1706,8 +2083,8 @@ impl Vm {
                 return -1;
             }
             if e > 0 && t[(i * 2 + 1) as usize] == hash {
-                if let Val::Str(h2) = &keys[(e - 1) as usize] {
-                    if *h2 == k || self.sref(*h2) == self.sref(k) {
+                if let Some(h2) = (&keys[(e - 1) as usize]).as_str() {
+                    if h2 == k || self.sref(h2) == self.sref(k) {
                         return i;
                     }
                 }
@@ -1768,9 +2145,9 @@ impl Vm {
     }
 
     pub fn map_find(&mut self, m: int, k: &Val) -> int {
-        if let Val::Str(h) = k {
-            let hash = jsstr::str_hash(self.sref(*h));
-            let i = self.stab_slot(m, *h, hash);
+        if let Some(h) = k.as_str() {
+            let hash = self.str_hash_h(h);
+            let i = self.stab_slot(m, h, hash);
             if i < 0 {
                 return -1;
             }
@@ -1784,11 +2161,11 @@ impl Vm {
     }
 
     pub fn map_set(&mut self, m: int, k: Val, v: Val) {
-        let is_str = matches!(k, Val::Str(_));
+        let is_str = k.is_str();
         let key = if is_str { 0 } else { self.map_key(&k) };
-        let hash = if let Val::Str(h) = &k { jsstr::str_hash(self.sref(*h)) } else { 0 };
-        let found = if let Val::Str(h) = &k {
-            let i = self.stab_slot(m, *h, hash);
+        let hash = if let Some(h) = (&k).as_str() { self.str_hash_h(h) } else { 0 };
+        let found = if let Some(h) = (&k).as_str() {
+            let i = self.stab_slot(m, h, hash);
             if i < 0 { -1 } else { self.colds[self.objs[m as usize].cold as usize].stab[(i * 2) as usize] - 1 }
         } else {
             match self.colds[self.objs[m as usize].cold as usize].index.get(&key) {
@@ -1801,7 +2178,7 @@ impl Vm {
             return;
         }
         let pos = self.evecs[self.objs[m as usize].elems as usize].v.len() as int;
-        let kk = if let Val::Num(n) = k {
+        let kk = if let Some(n) = k.as_num() {
             if n == 0.0 {
                 Val::Num(0.0)
             } else {
@@ -1828,9 +2205,9 @@ impl Vm {
             return false;
         }
         let c = self.cold_id(m) as usize;
-        if let Val::Str(h) = k {
-            let hash = jsstr::str_hash(self.sref(*h));
-            let slot = self.stab_slot(m, *h, hash);
+        if let Some(h) = k.as_str() {
+            let hash = self.str_hash_h(h);
+            let slot = self.stab_slot(m, h, hash);
             if slot >= 0 {
                 self.colds[c].stab[(slot * 2) as usize] = -1;
             }
@@ -1839,8 +2216,8 @@ impl Vm {
             self.colds[c].index.remove(&key);
         }
         self.colds[c].marks[i as usize] = 1;
-        self.put_elem(m, i, Val::Undef);
-        self.put_elem2(m, i, Val::Undef);
+        self.put_elem(m, i, Val::Undef());
+        self.put_elem2(m, i, Val::Undef());
         self.objs[m as usize].pos -= 1;
         true
     }
@@ -2040,6 +2417,47 @@ impl Vm {
             self.throw_type("Cannot redefine property: not a typed array index");
             return;
         }
+        if self.objs[o as usize].class == C_STRING && self.find(o, atom) < 0 {
+            // a String object's length and characters: non-writable,
+            // non-configurable, not kept as properties; a definition that
+            // would change one throws (String exotic [[DefineOwnProperty]])
+            let mut virt: Option<(Val, bool)> = None;
+            if let Some(ps) = (self.colds[self.objs[o as usize].cold as usize].prim.clone()).as_str() {
+                let ps = self.sget(ps.clone());
+                if atom == A_LENGTH {
+                    virt = Some((Val::Num(jsstr::len(ps.as_str()) as double), false));
+                } else if i >= 0 {
+                    let c = jsstr::at(ps.as_str(), i);
+                    if c >= 0 {
+                        let cv = self.string_val(jsstr::from_unit(c));
+                        virt = Some((cv, true));
+                    }
+                }
+            }
+            if let Some((vv, venum)) = virt {
+                let mut bad = has_get || has_set;
+                if self.has_atom(d, A_CONFIGURABLE) {
+                    let f = self.get_obj(d, A_CONFIGURABLE, desc);
+                    bad = bad || self.truthy_v(&f);
+                }
+                if self.has_atom(d, A_ENUMERABLE) {
+                    let f = self.get_obj(d, A_ENUMERABLE, desc);
+                    bad = bad || self.truthy_v(&f) != venum;
+                }
+                if has_writable {
+                    let f = self.get_obj(d, A_WRITABLE, desc);
+                    bad = bad || self.truthy_v(&f);
+                }
+                if has_value && !self.same_value(&value, &vv) {
+                    bad = true;
+                }
+                if bad {
+                    let kn = self.atom_names[atom as usize].clone();
+                    self.throw_type(format!("Cannot redefine property: {}", kn).as_str());
+                }
+                return;
+            }
+        }
         if i >= 0 && self.objs[o as usize].class == C_TYPED {
             // a typed array's element (TypedArray [[DefineOwnProperty]])
             let bad_flag = |vm: &mut Vm, a: int| -> bool {
@@ -2066,7 +2484,7 @@ impl Vm {
             return;
         }
         let slot = self.find(o, atom);
-        let in_elems = i >= 0 && (self.objs[o as usize].class == C_ARRAY || self.objs[o as usize].class == C_ARGUMENTS) && (i as usize) < self.evecs[self.objs[o as usize].elems as usize].v.len();
+        let in_elems = i >= 0 && (self.objs[o as usize].class == C_ARRAY || self.objs[o as usize].class == C_ARGUMENTS) && i < (self.evecs[self.objs[o as usize].elems as usize].v.len() as int);
         let plain_elem = slot < 0 && in_elems && self.objs[o as usize].class == C_ARRAY && !self.is_hole(o, i);
         let existing_attr = if slot >= 0 { self.attr_at(o, slot) } else if plain_elem { 0 } else { -1 };
         if slot < 0 && !in_elems && !self.objs[o as usize].extensible && !(self.objs[o as usize].class == C_ARRAY && atom == A_LENGTH) {
@@ -2130,11 +2548,11 @@ impl Vm {
         }
         if (has_get || has_set) && i >= 0 && self.objs[o as usize].class == C_ARRAY && slot < 0 {
             // an accessor element: kept as a property
-            if has_get && !matches!(get_v, Val::Undef) && !self.is_callable(&get_v) {
+            if has_get && !get_v.is_undef() && !self.is_callable(&get_v) {
                 self.throw_type("Getter must be a function");
                 return;
             }
-            if has_set && !matches!(set_v, Val::Undef) && !self.is_callable(&set_v) {
+            if has_set && !set_v.is_undef() && !self.is_callable(&set_v) {
                 self.throw_type("Setter must be a function");
                 return;
             }
@@ -2142,14 +2560,14 @@ impl Vm {
         }
         if has_get || has_set {
             if has_get {
-                if !matches!(get_v, Val::Undef) && !self.is_callable(&get_v) {
+                if !get_v.is_undef() && !self.is_callable(&get_v) {
                     self.throw_type("Getter must be a function");
                     return;
                 }
                 self.define_accessor(o, atom, get_v, 0, false);
             }
             if has_set {
-                if !matches!(set_v, Val::Undef) && !self.is_callable(&set_v) {
+                if !set_v.is_undef() && !self.is_callable(&set_v) {
                     self.throw_type("Setter must be a function");
                     return;
                 }
@@ -2203,11 +2621,11 @@ impl Vm {
                 } else if slot >= 0 && (existing_attr & P_ACCESSOR) == 0 {
                     self.objs[o as usize].get_slot(slot as usize).clone()
                 } else {
-                    Val::Undef
+                    Val::Undef()
                 };
                 if slot >= 0 {
                     self.remove_own(o, slot);
-                    if (i as usize) < self.evecs[self.objs[o as usize].elems as usize].v.len() {
+                    if i < (self.evecs[self.objs[o as usize].elems as usize].v.len() as int) {
                         self.put_elem(o, i, v);
                         self.clear_elem_hole(o, i);
                         return;
@@ -2229,7 +2647,7 @@ impl Vm {
         } else if slot >= 0 && (existing_attr & P_ACCESSOR) == 0 {
             self.objs[o as usize].get_slot(slot as usize).clone()
         } else {
-            Val::Undef
+            Val::Undef()
         };
         self.define(o, atom, v, hidden | readonly | fixed);
     }
@@ -2239,7 +2657,7 @@ impl Vm {
         let class = self.objs[o as usize].class;
         if class == C_TYPED && (i >= 0 || self.canon_numeric(a)) {
             if i < 0 || i >= self.ta_length(o) {
-                return Val::Undef;
+                return Val::Undef();
             }
             let v = self.ta_get(o, i);
             let d = self.new_object();
@@ -2254,16 +2672,18 @@ impl Vm {
             self.mapped_sync(o, ma);
         }
         let d = self.new_object();
-        if i >= 0 && (class == C_ARRAY || class == C_ARGUMENTS) && (i as usize) < self.evecs[self.objs[o as usize].elems as usize].v.len() && !self.is_hole(o, i) {
+        if i >= 0 && (class == C_ARRAY || class == C_ARGUMENTS) && i < (self.evecs[self.objs[o as usize].elems as usize].v.len() as int) && !self.is_hole(o, i) {
             let v = self.evecs[self.objs[o as usize].elems as usize].v[i as usize].clone();
+            // a frozen array's elements (pos 2) are read-only and fixed
+            let open = !(class == C_ARRAY && self.objs[o as usize].pos == 2);
             self.add_own(d, A_VALUE, v, 0);
-            self.add_own(d, A_WRITABLE, Val::Bool(true), 0);
+            self.add_own(d, A_WRITABLE, Val::Bool(open), 0);
             self.add_own(d, A_ENUMERABLE, Val::Bool(true), 0);
-            self.add_own(d, A_CONFIGURABLE, Val::Bool(true), 0);
+            self.add_own(d, A_CONFIGURABLE, Val::Bool(open), 0);
             return Val::Obj(d);
         }
         if i >= 0 && class == C_STRING {
-            if let Val::Str(s) = self.colds[self.objs[o as usize].cold as usize].prim.clone() {
+            if let Some(s) = (self.colds[self.objs[o as usize].cold as usize].prim.clone()).as_str() {
                 let s = self.sget(s.clone());
                 let c = jsstr::at(s.as_str(), i);
                 if c >= 0 {
@@ -2289,8 +2709,8 @@ impl Vm {
             }
             if (class == C_FUNCTION || class == C_BOUND) && (atom == A_LENGTH || atom == A_NAME || atom == A_PROTOTYPE) {
                 let v = self.function_own(o, atom);
-                if matches!(v, Val::Undef) {
-                    return Val::Undef;
+                if v.is_undef() {
+                    return Val::Undef();
                 }
                 let is_proto = atom == A_PROTOTYPE;
                 self.add_own(d, A_VALUE, v, 0);
@@ -2299,7 +2719,7 @@ impl Vm {
                 self.add_own(d, A_CONFIGURABLE, Val::Bool(!is_proto), 0);
                 return Val::Obj(d);
             }
-            return Val::Undef;
+            return Val::Undef();
         }
         let attr = self.attr_at(o, slot);
         if (attr & P_ACCESSOR) != 0 {
@@ -2321,8 +2741,8 @@ impl Vm {
     // ---- sort
 
     pub fn sort_compare(&mut self, cmp: &Val, a: &Val, b: &Val) -> double {
-        let ua = matches!(a, Val::Undef);
-        let ub = matches!(b, Val::Undef);
+        let ua = a.is_undef();
+        let ub = b.is_undef();
         if ua && ub {
             return 0.0;
         }
@@ -2332,21 +2752,21 @@ impl Vm {
         if ub {
             return -1.0;
         }
-        if !matches!(cmp, Val::Undef) {
+        if !cmp.is_undef() {
             let r = self.call2(cmp, a, b);
-            if let Val::Num(n) = r {
+            if let Some(n) = r.as_num() {
                 return if is_nan(n) { 0.0 } else { n };
             }
             let n = self.to_number(&r);
             return if is_nan(n) { 0.0 } else { n };
         }
-        if let (Val::Num(x), Val::Num(y)) = (a, b) {
+        if a.is_num() && b.is_num() { let x = a.num(); let y = b.num();
             if x == y {
                 return 0.0;
             }
             // numbers sort as their strings
-            let sx = number_to_string(*x);
-            let sy = number_to_string(*y);
+            let sx = number_to_string(x);
+            let sy = number_to_string(y);
             return jsstr::compare(sx.as_str(), sy.as_str()) as double;
         }
         let sa = self.to_str(a);
@@ -2378,9 +2798,8 @@ impl Vm {
                 self.cmp_kinds[pi] = 1;
                 return 1;
             }
-            if let Val::Str(h) = &self.protos[pi].src {
-                let src = self.sget(*h);
-                let text = jsstr::char_range(src.as_str(), a, b);
+            if let Some(h) = (&self.protos[pi].src).as_str() {
+                let text = self.src_text(h, a, b);
                 k = sub_cmp_kind(squeeze_ws(text.as_str()).as_str());
             }
         }
@@ -2396,10 +2815,12 @@ impl Vm {
         let kind = self.sort_kind(cmp);
         if kind >= 2 && all_nums(v) {
             num_merge_sort(v, kind == 3);
+            self.check_expired();
             return;
         }
-        if matches!(cmp, Val::Undef) && all_nums(v) {
+        if cmp.is_undef() && all_nums(v) {
             num_str_merge_sort(v);
+            self.check_expired();
             return;
         }
         let mut src: Vec<Val> = v.clone();
@@ -2415,7 +2836,7 @@ impl Vm {
                 let mut k = lo;
                 while i < mid && j < hi {
                     let c = self.sort_compare(cmp, &src[j], &src[i]);
-                    if self.throwing {
+                    if self.throwing || self.poll(64) {
                         return;
                     }
                     if c < 0.0 {
@@ -2451,19 +2872,37 @@ impl Vm {
 
     pub fn json_quote(&self, s: &str, out: &mut String) {
         out.push('"');
-        let mut plain = true;
-        for c in s.chars() {
-            if c == '"' || c == '\\' || (c as int) < 32 {
-                plain = false;
-                break;
-            }
-        }
-        if plain {
+        if json_plain(s) {
             out.push_str(s);
             out.push('"');
             return;
         }
+        // a lone surrogate as an escape (well-formed JSON.stringify); a
+        // 0xdbfe/0xdbff pair kept as two stand-ins stays so
+        let mut hold: int = -1;
         for c in s.chars() {
+            let lu = jsstr::lone_unit(c as int);
+            if hold >= 0 {
+                if lu >= 0xdc00 {
+                    // a pair: as it is (the engine keeps U+10F800.. so)
+                    jsstr::push_cp(out, hold - 0xd800 + jsstr::LONE);
+                    out.push(c);
+                    hold = -1;
+                    continue;
+                }
+                out.push_str("\\u");
+                out.push_str(hex_digits(hold, 4, false).as_str());
+                hold = -1;
+            }
+            if lu >= 0 {
+                if lu >= 0xdbfe && lu <= 0xdbff {
+                    hold = lu;
+                } else {
+                    out.push_str("\\u");
+                    out.push_str(hex_digits(lu, 4, false).as_str());
+                }
+                continue;
+            }
             match c {
                 '"' => out.push_str("\\\""),
                 '\\' => out.push_str("\\\\"),
@@ -2482,6 +2921,10 @@ impl Vm {
                     }
                 }
             }
+        }
+        if hold >= 0 {
+            out.push_str("\\u");
+            out.push_str(hex_digits(hold, 4, false).as_str());
         }
         out.push('"');
     }
@@ -2540,6 +2983,7 @@ impl Vm {
             self.js_atoms.push(*a as i32);
             let mut q = String::new();
             self.json_quote(self.atom_names[*a as usize].as_str(), &mut q);
+            q.push(':');
             self.js_kq.push(q);
         }
         self.js_plan[at + 1] = start as i32;
@@ -2553,35 +2997,35 @@ impl Vm {
     pub fn json_val(&mut self, holder: &Val, key0: &Val, kidx: int, v0: Val, replacer: &Val) -> Val {
         let mut v = v0;
         // an object with a plan has no toJSON
-        if let Val::Obj(o) = &v {
-            if !self.is_callable(replacer) && self.json_plan(*o) >= 0 {
+        if let Some(o) = (&v).as_obj() {
+            if !self.is_callable(replacer) && self.json_plan(o) >= 0 {
                 return v;
             }
         }
         // an array index key is made only when toJSON or a replacer needs it
-        let tj = if is_obj(&v) || matches!(v, Val::Big(_)) { self.get(&v, A_TOJSON) } else { Val::Undef };
+        let tj = if is_obj(&v) || v.is_big() { self.get(&v, A_TOJSON) } else { Val::Undef() };
         let has_tj = self.is_callable(&tj);
         let mut key = key0.clone();
         if kidx >= 0 && (has_tj || self.is_callable(replacer)) {
             key = self.string_val(format!("{}", kidx));
         }
         let key = &key;
-        if is_obj(&v) || matches!(v, Val::Num(_) | Val::Big(_)) {
+        if is_obj(&v) || matches!(v.kind(), VK::Num(_) | VK::Big(_)) {
             if has_tj {
-                v = self.call_fixed(tj, v.clone(), 1, key.clone(), Val::Undef, Val::Undef);
+                v = self.call_fixed(tj, v.clone(), 1, key.clone(), Val::Undef(), Val::Undef());
                 if self.throwing {
-                    return Val::Undef;
+                    return Val::Undef();
                 }
             }
         }
         if self.is_callable(replacer) {
-            v = self.call_fixed(replacer.clone(), holder.clone(), 2, key.clone(), v.clone(), Val::Undef);
+            v = self.call_fixed(replacer.clone(), holder.clone(), 2, key.clone(), v.clone(), Val::Undef());
             if self.throwing {
-                return Val::Undef;
+                return Val::Undef();
             }
         }
-        if let Val::Obj(o) = &v {
-            let c = self.objs[*o as usize].class;
+        if let Some(o) = (&v).as_obj() {
+            let c = self.objs[o as usize].class;
             if c == C_NUMBER || c == C_STRING || c == C_BOOLEAN {
                 v = if c == C_NUMBER {
                     let n = self.to_number(&v);
@@ -2590,7 +3034,7 @@ impl Vm {
                     let s = self.to_str(&v);
                     self.rc_val(s)
                 } else {
-                    self.colds[self.objs[*o as usize].cold as usize].prim.clone()
+                    self.colds[self.objs[o as usize].cold as usize].prim.clone()
                 };
             }
         }
@@ -2599,10 +3043,185 @@ impl Vm {
 
     /// true when the value is left out of the output (undefined, a function or a symbol)
     pub fn json_skip(&self, v: &Val) -> bool {
-        match v {
-            Val::Undef => true,
-            Val::Obj(o) => self.is_callable(v) || self.objs[*o as usize].class == C_SYMBOL,
-            _ => false,
+        if v.is_undef() { true } else if let Some(o) = v.as_obj() { self.is_callable(v) || self.objs[o as usize].class == C_SYMBOL } else { false }
+    }
+
+    /// What JSON.stringify(v) writes, as tokens for a host that would read
+    /// the text back into its own tree (a game engine's per-frame reply):
+    /// no numbers written and read again, no strings quoted and unquoted.
+    /// The same values as JSON.stringify without a replacer or a gap
+    /// (toJSON is called, undefined and functions are left out of objects
+    /// and are null in arrays). false when it threw (a cycle, a BigInt, a
+    /// toJSON that threw) or v itself is left out; `out` then holds what
+    /// was made so far.
+    pub fn json_tokens(&mut self, v: Val, out: &mut JsonTokens) -> bool {
+        let none = Val::Undef();
+        let v1 = self.json_val(&none, &none, -1, v, &none);
+        if self.throwing || self.json_skip(&v1) {
+            return false;
+        }
+        let mut stack: Vec<int> = Vec::new();
+        self.json_tok(v1, out, &mut stack)
+    }
+
+    fn json_tok(&mut self, v: Val, out: &mut JsonTokens, stack: &mut Vec<int>) -> bool {
+        if self.poll(16) {
+            return false;
+        }
+        match (&v).kind() {
+            VK::Null => {
+                out.push(JT_NULL, 0.0, 0);
+                return true;
+            }
+            VK::Bool(b) => {
+                out.push(if b { JT_TRUE } else { JT_FALSE }, 0.0, 0);
+                return true;
+            }
+            VK::Num(n) => {
+                if is_finite(n) {
+                    out.push(JT_NUM, n, 0);
+                } else {
+                    out.push(JT_NULL, 0.0, 0);
+                }
+                return true;
+            }
+            VK::Str(h) => {
+                let t = self.sget(h);
+                let i = out.text.len() as int;
+                out.text.push(t.to_string());
+                out.push(JT_STR, 0.0, i);
+                return true;
+            }
+            VK::Undef => return false,
+            VK::Big(_) => {
+                self.throw_type("Do not know how to serialize a BigInt");
+                return false;
+            }
+            VK::Obj(o) => {
+                if self.is_callable(&v) || self.objs[o as usize].class == C_SYMBOL {
+                    return false;
+                }
+                if (stack.len() & 31) == 31 && self.stack_exhausted() {
+                    self.throw_range("Maximum call stack size exceeded");
+                    return false;
+                }
+                if self.objs[o as usize].class == C_BIGINT {
+                    self.throw_type("Do not know how to serialize a BigInt");
+                    return false;
+                }
+                for s in stack.iter() {
+                    if *s == o {
+                        self.throw_type("Converting circular structure to JSON");
+                        return false;
+                    }
+                }
+                stack.push(o);
+                let none = Val::Undef();
+                let class = self.objs[o as usize].class;
+                let plan = if class == C_OBJECT { self.json_plan(o) } else { -1 };
+                if plan >= 0 {
+                    let sh = self.js_plan[plan as usize] as int;
+                    let start = self.js_plan[plan as usize + 1] as usize;
+                    let len = self.js_plan[plan as usize + 2] as usize;
+                    out.push(JT_OBJ, 0.0, 0);
+                    let mut j: usize = start;
+                    while j < start + len {
+                        let a = self.js_atoms[j] as int;
+                        let item = if (self.objs[o as usize].shape as int) == sh {
+                            self.objs[o as usize].get_slot(self.js_slots[j] as usize).clone()
+                        } else {
+                            self.get(&v, a)
+                        };
+                        if self.throwing {
+                            return false;
+                        }
+                        let iv = if is_obj(&item) || item.is_big() {
+                            let kv = self.atom_val(a);
+                            self.json_val(&v, &kv, -1, item, &none)
+                        } else {
+                            item
+                        };
+                        if self.throwing {
+                            return false;
+                        }
+                        j += 1;
+                        if self.json_skip(&iv) {
+                            continue;
+                        }
+                        out.push(JT_KEY, 0.0, a);
+                        if !self.json_tok(iv, out, stack) {
+                            return false;
+                        }
+                    }
+                    out.push(JT_END, 0.0, 0);
+                } else if class == C_ARRAY || (class == C_PROXY && self.is_array_val(&v)) {
+                    let n = self.len_of(&v);
+                    out.push(JT_ARR, 0.0, 0);
+                    let mut i: int = 0;
+                    while i < n {
+                        let item = self.get_index(&v, i);
+                        let iv = self.json_val(&v, &none, i, item, &none);
+                        if self.throwing {
+                            return false;
+                        }
+                        if self.json_skip(&iv) {
+                            out.push(JT_NULL, 0.0, 0);
+                        } else if !self.json_tok(iv, out, stack) {
+                            return false;
+                        }
+                        i += 1;
+                    }
+                    out.push(JT_END, 0.0, 0);
+                } else if class == C_OBJECT && self.objs[o as usize].elems == 0 {
+                    let atoms = self.own_string_atoms(o);
+                    out.push(JT_OBJ, 0.0, 0);
+                    for a in atoms {
+                        let item = self.get(&v, a);
+                        if self.throwing {
+                            return false;
+                        }
+                        let kv = if is_obj(&item) { self.atom_val(a) } else { Val::Undef() };
+                        let iv = self.json_val(&v, &kv, -1, item, &none);
+                        if self.throwing {
+                            return false;
+                        }
+                        if self.json_skip(&iv) {
+                            continue;
+                        }
+                        out.push(JT_KEY, 0.0, a);
+                        if !self.json_tok(iv, out, stack) {
+                            return false;
+                        }
+                    }
+                    out.push(JT_END, 0.0, 0);
+                } else {
+                    let keys = self.own_keys(o, false, false);
+                    out.push(JT_OBJ, 0.0, 0);
+                    for k in keys {
+                        let item = self.get_elem(&v, &k);
+                        if self.throwing {
+                            return false;
+                        }
+                        let iv = self.json_val(&v, &k, -1, item, &none);
+                        if self.throwing {
+                            return false;
+                        }
+                        if self.json_skip(&iv) {
+                            continue;
+                        }
+                        let ks = self.to_string(&k);
+                        let ti = out.text.len() as int;
+                        out.text.push(ks);
+                        out.push(JT_KEY, 0.0, -1 - ti);
+                        if !self.json_tok(iv, out, stack) {
+                            return false;
+                        }
+                    }
+                    out.push(JT_END, 0.0, 0);
+                }
+                stack.pop();
+                true
+            }
         }
     }
 
@@ -2614,41 +3233,147 @@ impl Vm {
         self.json_write(v, replacer, allow, gap, indent, stack, out)
     }
 
+    /// A number, string, boolean or null written to `out`: 1, or 0 and
+    /// nothing written for any other value; -1 when it threw (the text is
+    /// past the string limit).
+    #[inline(always)]
+    fn json_prim(&mut self, v: &Val, out: &mut String) -> int {
+        if let Some(n) = v.as_num() {
+            if push_small_int(out, n) < 0 {
+                if is_finite(n) {
+                    push_number(out, n);
+                } else {
+                    out.push_str("null");
+                }
+            }
+            return 1;
+        }
+        if let Some(h) = v.as_str() {
+            if self.str_too_long((jsstr::size(out.as_str()) + self.hsize(h)) as double) {
+                return -1;
+            }
+            self.json_quote(self.sref(h), out);
+            return 1;
+        }
+        if v.is_bool() {
+            out.push_str(if v.boolv() { "true" } else { "false" });
+            return 1;
+        }
+        if v.is_null() {
+            out.push_str("null");
+            return 1;
+        }
+        0
+    }
+
+    /// json_write's object `o` (v) with a plan, already on `stack`: the
+    /// plan's keys, values from their slots while o keeps its shape (a
+    /// toJSON below may change it).
+    fn json_planned(&mut self, v: &Val, o: int, plan: int, replacer: &Val, allow: &Vec<String>, gap: &str, indent: &str, inner: &str, stack: &mut Vec<int>, out: &mut String) -> bool {
+        let sh = self.js_plan[plan as usize] as int;
+        let start = self.js_plan[plan as usize + 1] as usize;
+        let len = self.js_plan[plan as usize + 2] as usize;
+        let flat = gap.is_empty();
+        out.push('{');
+        let mut first = true;
+        let mut j: usize = start;
+        while j < start + len {
+            let a = self.js_atoms[j] as int;
+            let item = if (self.objs[o as usize].shape as int) == sh {
+                self.objs[o as usize].get_slot(self.js_slots[j] as usize)
+            } else {
+                self.get(v, a)
+            };
+            if self.throwing {
+                return false;
+            }
+            let iv = if is_obj(&item) || item.is_big() {
+                let kv = self.atom_val(a);
+                self.json_val(v, &kv, -1, item, replacer)
+            } else {
+                item
+            };
+            if self.throwing {
+                return false;
+            }
+            j += 1;
+            if self.json_skip(&iv) {
+                continue;
+            }
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            if !flat {
+                out.push('\n');
+                out.push_str(inner);
+            }
+            out.push_str(self.js_kq[j - 1].as_str());
+            if !flat {
+                out.push(' ');
+            }
+            let done = self.json_prim(&iv, out);
+            if done < 0 || (done == 0 && !self.json_write(iv, replacer, allow, gap, inner, stack, out)) {
+                return false;
+            }
+        }
+        if !first && !flat {
+            out.push('\n');
+            out.push_str(indent);
+        }
+        out.push('}');
+        true
+    }
+
     /// writes a value json_skip does not leave out; false only when throwing
     pub fn json_write(&mut self, v: Val, replacer: &Val, allow: &Vec<String>, gap: &str, indent: &str, stack: &mut Vec<int>, out: &mut String) -> bool {
-        match &v {
-            Val::Null => {
+        if self.poll(16) {
+            return false;
+        }
+        // past the string limit: RangeError (SpiderMonkey bug 2017678: 2000
+        // keys of 2 MB, a 4 GB text)
+        if self.str_too_long(out.as_bytes().len() as double) {
+            return false;
+        }
+        match (&v).kind() {
+            VK::Null => {
                 out.push_str("null");
                 return true;
             }
-            Val::Bool(b) => {
-                out.push_str(if *b { "true" } else { "false" });
+            VK::Bool(b) => {
+                out.push_str(if b { "true" } else { "false" });
                 return true;
             }
-            Val::Str(s) => {
-                let s = self.sget(s.clone());
-                self.json_quote(s.as_str(), out);
+            VK::Str(s) => {
+                self.json_quote(self.sref(s), out);
                 return true;
             }
-            Val::Num(n) => {
-                if push_small_int(out, *n) >= 0 {
+            VK::Num(n) => {
+                if push_small_int(out, n) >= 0 {
                     return true;
                 }
-                if is_finite(*n) {
-                    out.push_str(number_to_string(*n).as_str());
+                if is_finite(n) {
+                    push_number(out, n);
                 } else {
                     out.push_str("null");
                 }
                 return true;
             }
-            Val::Undef => return false,
-            Val::Big(_) => {
+            VK::Undef => return false,
+            VK::Big(_) => {
                 self.throw_type("Do not know how to serialize a BigInt");
                 return false;
             }
-            Val::Obj(o) => {
-                let o = *o;
+            VK::Obj(o) => {
+                let o = o;
                 if self.is_callable(&v) || self.objs[o as usize].class == C_SYMBOL {
+                    return false;
+                }
+                // objects and arrays nest (stack holds them): the native
+                // stack is looked at every 32 levels (two in a row: a row of an
+                // array adds one without coming here)
+                if (stack.len() & 31) >= 30 && self.stack_exhausted() {
+                    self.throw_range("Maximum call stack size exceeded");
                     return false;
                 }
                 if self.objs[o as usize].class == C_BIGINT {
@@ -2666,64 +3391,22 @@ impl Vm {
                 let class = self.objs[o as usize].class;
                 let plan = if class == C_OBJECT && allow.is_empty() && !self.is_callable(replacer) { self.json_plan(o) } else { -1 };
                 if plan >= 0 {
-                    // the plan's keys, values from their slots while o keeps
-                    // its shape (a toJSON below may change it)
-                    let sh = self.js_plan[plan as usize] as int;
-                    let start = self.js_plan[plan as usize + 1] as usize;
-                    let len = self.js_plan[plan as usize + 2] as usize;
-                    out.push('{');
-                    let mut first = true;
-                    let mut j: usize = start;
-                    while j < start + len {
-                        let a = self.js_atoms[j] as int;
-                        let item = if (self.objs[o as usize].shape as int) == sh {
-                            self.objs[o as usize].get_slot(self.js_slots[j] as usize).clone()
-                        } else {
-                            self.get(&v, a)
-                        };
-                        if self.throwing {
-                            return false;
-                        }
-                        let iv = if is_obj(&item) || matches!(item, Val::Big(_)) {
-                            let kv = self.atom_val(a);
-                            self.json_val(&v, &kv, -1, item, replacer)
-                        } else {
-                            item
-                        };
-                        if self.throwing {
-                            return false;
-                        }
-                        j += 1;
-                        if self.json_skip(&iv) {
-                            continue;
-                        }
-                        if !first {
-                            out.push(',');
-                        }
-                        first = false;
-                        if !gap.is_empty() {
-                            out.push('\n');
-                            out.push_str(inner.as_str());
-                        }
-                        out.push_str(self.js_kq[j - 1].as_str());
-                        out.push(':');
-                        if !gap.is_empty() {
-                            out.push(' ');
-                        }
-                        if !self.json_write(iv, replacer, allow, gap, inner.as_str(), stack, out) {
-                            return false;
-                        }
+                    if !self.json_planned(&v, o, plan, replacer, allow, gap, indent, inner.as_str(), stack, out) {
+                        return false;
                     }
-                    if !first && !gap.is_empty() {
-                        out.push('\n');
-                        out.push_str(indent);
-                    }
-                    out.push('}');
                 } else if class == C_ARRAY || (class == C_PROXY && self.is_array_val(&v)) {
                     let n = self.len_of(&v);
+                    // without a replacer a number, string, boolean or null
+                    // is written as it is, and an object with a plan (a row
+                    // of records) without asking it for a toJSON again
+                    let plain = !self.is_callable(replacer);
+                    let rows = plain && allow.is_empty() && gap.is_empty();
                     out.push('[');
                     let mut i: int = 0;
                     while i < n {
+                        if self.poll(16) {
+                            return false;
+                        }
                         if i > 0 {
                             out.push(',');
                         }
@@ -2732,7 +3415,33 @@ impl Vm {
                             out.push_str(inner.as_str());
                         }
                         let item = self.get_index(&v, i);
-                        let iv = self.json_val(&v, &Val::Undef, i, item, replacer);
+                        if plain && !self.throwing {
+                            let done = self.json_prim(&item, out);
+                            if done < 0 {
+                                return false;
+                            }
+                            if done > 0 {
+                                i += 1;
+                                continue;
+                            }
+                            if let Some(io) = item.as_obj() {
+                                let p = if rows { self.json_plan(io) } else { -1 };
+                                // (only o's own ancestors can be a cycle: json_write finds it)
+                                if p >= 0 && !stack.contains(&io) {
+                                    if self.str_too_long(jsstr::size(out.as_str()) as double) {
+                                        return false;
+                                    }
+                                    stack.push(io);
+                                    if !self.json_planned(&item, io, p, replacer, allow, gap, indent, inner.as_str(), stack, out) {
+                                        return false;
+                                    }
+                                    stack.pop();
+                                    i += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        let iv = self.json_val(&v, &Val::Undef(), i, item, replacer);
                         if self.throwing {
                             return false;
                         }
@@ -2760,7 +3469,7 @@ impl Vm {
                         if self.throwing {
                             return false;
                         }
-                        let kv = if rep || is_obj(&item) { self.atom_val(a) } else { Val::Undef };
+                        let kv = if rep || is_obj(&item) { self.atom_val(a) } else { Val::Undef() };
                         let iv = self.json_val(&v, &kv, -1, item, replacer);
                         if self.throwing {
                             return false;
@@ -2848,9 +3557,16 @@ impl Vm {
         self.json_ws(cs, pos);
         if *pos >= cs.len() {
             self.throw_syntax("Unexpected end of JSON input");
-            return Val::Undef;
+            return Val::Undef();
         }
         let c = cs[*pos];
+        if (c == '{' || c == '[') && self.poll(64) {
+            return Val::Undef();
+        }
+        if (c == '{' || c == '[') && self.stack_exhausted() {
+            self.throw_range("Maximum call stack size exceeded");
+            return Val::Undef();
+        }
         if c == '{' {
             *pos += 1;
             let o = self.new_object();
@@ -2866,24 +3582,24 @@ impl Vm {
                 if *pos >= cs.len() || cs[*pos] != '"' {
                     self.throw_syntax("Unexpected token in JSON");
                     self.temp_roots.pop();
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let k = self.json_string(cs, pos);
                 if self.throwing {
                     self.temp_roots.pop();
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 self.json_ws(cs, pos);
                 if *pos >= cs.len() || cs[*pos] != ':' {
                     self.throw_syntax("Expected ':' in JSON");
                     self.temp_roots.pop();
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 *pos += 1;
                 let v = self.json_parse_value(cs, pos);
                 if self.throwing {
                     self.temp_roots.pop();
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 // the key straight to its atom: no string value in between
                 let ki = jsstr::array_index(k.as_str());
@@ -2900,7 +3616,7 @@ impl Vm {
                 }
                 self.throw_syntax("Unexpected token in JSON");
                 self.temp_roots.pop();
-                return Val::Undef;
+                return Val::Undef();
             }
             self.temp_roots.pop();
             return Val::Obj(o);
@@ -2919,7 +3635,7 @@ impl Vm {
                 let v = self.json_parse_value(cs, pos);
                 if self.throwing {
                     self.temp_roots.pop();
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 self.push_elem(a, v);
                 self.json_ws(cs, pos);
@@ -2933,7 +3649,7 @@ impl Vm {
                 }
                 self.throw_syntax("Unexpected token in JSON");
                 self.temp_roots.pop();
-                return Val::Undef;
+                return Val::Undef();
             }
             self.temp_roots.pop();
             return Val::Obj(a);
@@ -2955,10 +3671,10 @@ impl Vm {
             }
             if c == 'n' && p + 4 <= n && cs[p + 1] == 'u' && cs[p + 2] == 'l' && cs[p + 3] == 'l' {
                 *pos += 4;
-                return Val::Null;
+                return Val::Null();
             }
             self.throw_syntax("Unexpected token in JSON");
-            return Val::Undef;
+            return Val::Undef();
         }
         if c == '-' || (c >= '0' && c <= '9') {
             let start = *pos;
@@ -2967,7 +3683,7 @@ impl Vm {
             }
             if *pos < cs.len() && cs[*pos] == '0' && *pos + 1 < cs.len() && cs[*pos + 1] >= '0' && cs[*pos + 1] <= '9' {
                 self.throw_syntax("Unexpected number in JSON");
-                return Val::Undef;
+                return Val::Undef();
             }
             // an integer of up to 15 digits is exact as it is summed
             let d0 = *pos;
@@ -3004,12 +3720,12 @@ impl Vm {
             let n = if bad_dot { nan() } else { string_to_number(t.as_str()) };
             if is_nan(n) {
                 self.throw_syntax("Unexpected number in JSON");
-                return Val::Undef;
+                return Val::Undef();
             }
             return Val::Num(n);
         }
         self.throw_syntax(format!("Unexpected token '{}' in JSON", c).as_str());
-        Val::Undef
+        Val::Undef()
     }
 
     pub fn json_ws(&self, cs: &Vec<char>, pos: &mut usize) {
@@ -3097,7 +3813,7 @@ impl Vm {
                                 v = 0x10000 + ((v - 0xd800) << 10) + (lo - 0xdc00);
                             }
                         }
-                        jsstr::push_cp(&mut s, v);
+                        jsstr::push_code(&mut s, v);
                     }
                     _ => {
                         self.throw_syntax("Bad escaped character in JSON");
@@ -3114,22 +3830,32 @@ impl Vm {
     }
 
     pub fn json_revive(&mut self, holder: &Val, key: &Val, reviver: &Val) -> Val {
+        // a reviver that makes the value cyclic (`this[1] = o`) walks it
+        // forever: RangeError before the native stack overflows
+        // (ChakraCore #3900)
+        if self.stack_exhausted() {
+            self.throw_range("Maximum call stack size exceeded");
+            return Val::Undef();
+        }
         let v = self.get_elem(holder, key);
-        if let Val::Obj(o) = &v {
-            let keys = self.own_keys(*o, false, false);
+        if self.throwing {
+            return Val::Undef();
+        }
+        if let Some(o) = (&v).as_obj() {
+            let keys = self.own_keys(o, false, false);
             for k in keys {
                 let nv = self.json_revive(&v, &k, reviver);
                 if self.throwing {
-                    return Val::Undef;
+                    return Val::Undef();
                 }
-                if matches!(nv, Val::Undef) {
-                    self.delete(*o, &k);
+                if nv.is_undef() {
+                    self.delete(o, &k);
                 } else {
-                    self.define_elem(*o, &k, nv, 0);
+                    self.define_elem(o, &k, nv, 0);
                 }
             }
         }
-        self.call_fixed(reviver.clone(), holder.clone(), 2, key.clone(), v, Val::Undef)
+        self.call_fixed(reviver.clone(), holder.clone(), 2, key.clone(), v, Val::Undef())
     }
 
     // ---- Date
@@ -3140,10 +3866,7 @@ impl Vm {
             self.throw_type("this is not a Date object.");
             return nan();
         }
-        match self.colds[self.objs[o as usize].cold as usize].prim {
-            Val::Num(n) => n,
-            _ => nan(),
-        }
+        if let Some(n) = (self.colds[self.objs[o as usize].cold as usize].prim).as_num() { n } else { nan() }
     }
 
     pub fn make_time(fields: &Vec<double>) -> double {
@@ -3163,6 +3886,302 @@ impl Vm {
             return nan();
         }
         t
+    }
+
+    /// TimeClip: NaN past 8.64e15 ms either way
+    pub fn time_clip(t: double) -> double {
+        if is_finite(t) && t.abs() <= 8.64e15 {
+            t + 0.0
+        } else {
+            nan()
+        }
+    }
+
+    /// UTC of a local time (ms) in the local zone
+    pub fn local_to_utc(&self, t: double) -> double {
+        Vm::time_clip(self.tz.to_utc(self.tz.local, t))
+    }
+
+    /// Date.parse: a date-time without an offset is local time, a date
+    /// alone UTC (ECMA-262 21.4.3.2)
+    pub fn parse_date_local(&self, s: &str) -> double {
+        let t = Vm::parse_date(s);
+        if is_nan(t) {
+            // not ISO: the forms toString and toUTCString give, as engines
+            // read them (an implementation-specific fallback, 21.4.3.2)
+            let r = Vm::parse_date_legacy(s);
+            if is_nan(r[0]) || r[1] > 0.0 {
+                return Vm::time_clip(r[0]);
+            }
+            return self.local_to_utc(r[0]);
+        }
+        if !Vm::date_is_local(s) {
+            return t;
+        }
+        self.local_to_utc(t)
+    }
+
+    /// Date.parse's fallback for what toString and toUTCString give and
+    /// the common hand-written forms ("Sat Sep 10 2011 00:00:00 GMT+0300
+    /// (EEST)", "Thu, 01 Jan 1970 00:00:00 GMT", "08/04/2011", "Sep 10 2011
+    /// 10:00 PM"): [t, 1] when an offset or GMT/UTC is named, [t, 0] for
+    /// local time; t NaN when it is not a date.
+    pub fn parse_date_legacy(s: &str) -> Vec<double> {
+        let cs: Vec<char> = s.chars().collect();
+        let n = cs.len();
+        let mut i: usize = 0;
+        let mut nums: Vec<int> = Vec::new();
+        let mut month: int = -1;
+        let mut time: Vec<int> = Vec::new();
+        let mut ms: int = 0;
+        let mut ampm: int = 0;
+        let mut offset: int = 0;
+        let mut has_off = false;
+        while i < n {
+            let c = cs[i];
+            if c == '(' {
+                let mut depth: int = 0;
+                while i < n {
+                    if cs[i] == '(' {
+                        depth += 1;
+                    } else if cs[i] == ')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if c >= '0' && c <= '9' {
+                let mut v: int = 0;
+                let mut k: int = 0;
+                while i < n && cs[i] >= '0' && cs[i] <= '9' {
+                    if k < 9 {
+                        v = v * 10 + ((cs[i] as int) - 48);
+                    }
+                    k += 1;
+                    i += 1;
+                }
+                if i < n && cs[i] == ':' && time.is_empty() {
+                    time.push(v);
+                    while i < n && cs[i] == ':' {
+                        i += 1;
+                        let mut w: int = 0;
+                        let mut kk: int = 0;
+                        while i < n && cs[i] >= '0' && cs[i] <= '9' {
+                            w = w * 10 + ((cs[i] as int) - 48);
+                            kk += 1;
+                            i += 1;
+                        }
+                        if kk == 0 || kk > 2 {
+                            return vec![nan(), 0.0];
+                        }
+                        time.push(w);
+                    }
+                    if i < n && cs[i] == '.' && time.len() == 3 {
+                        i += 1;
+                        let mut scale: int = 100;
+                        while i < n && cs[i] >= '0' && cs[i] <= '9' {
+                            ms += ((cs[i] as int) - 48) * scale;
+                            scale /= 10;
+                            i += 1;
+                        }
+                    }
+                    if time.len() > 3 {
+                        return vec![nan(), 0.0];
+                    }
+                } else {
+                    nums.push(v);
+                }
+                continue;
+            }
+            if (c == '+' || c == '-') && i + 1 < n && cs[i + 1] >= '0' && cs[i + 1] <= '9' && (!time.is_empty() || has_off) {
+                let sign: int = if c == '-' { -1 } else { 1 };
+                i += 1;
+                let mut d: int = 0;
+                let mut k: int = 0;
+                while i < n && cs[i] >= '0' && cs[i] <= '9' {
+                    d = d * 10 + ((cs[i] as int) - 48);
+                    k += 1;
+                    i += 1;
+                }
+                let mut off: int;
+                if i < n && cs[i] == ':' {
+                    i += 1;
+                    let mut mm: int = 0;
+                    while i < n && cs[i] >= '0' && cs[i] <= '9' {
+                        mm = mm * 10 + ((cs[i] as int) - 48);
+                        i += 1;
+                    }
+                    off = d * 60 + mm;
+                } else if k <= 2 {
+                    off = d * 60;
+                } else {
+                    off = (d / 100) * 60 + d % 100;
+                }
+                if off > 24 * 60 {
+                    return vec![nan(), 0.0];
+                }
+                off *= sign;
+                offset = off;
+                has_off = true;
+                continue;
+            }
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+                let mut word = String::new();
+                while i < n && ((cs[i] >= 'a' && cs[i] <= 'z') || (cs[i] >= 'A' && cs[i] <= 'Z')) {
+                    word.push(cs[i]);
+                    i += 1;
+                }
+                let w = jsstr::to_lower(word.as_str());
+                if w == "am" || w == "pm" {
+                    ampm = if w == "am" { 1 } else { 2 };
+                    continue;
+                }
+                if w == "gmt" || w == "utc" || w == "ut" || w == "z" {
+                    has_off = true;
+                    continue;
+                }
+                if w.as_bytes().len() >= 3 {
+                    let w3 = String::from(&w[0..3]);
+                    let months: Vec<&str> = vec!["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+                    let mut mi: int = 0;
+                    let mut found = false;
+                    while mi < 12 {
+                        if w3 == months[mi as usize] {
+                            month = mi;
+                            found = true;
+                        }
+                        mi += 1;
+                    }
+                    if found {
+                        continue;
+                    }
+                    let days: Vec<&str> = vec!["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+                    let mut di: int = 0;
+                    while di < 7 {
+                        if w3 == days[di as usize] {
+                            found = true;
+                        }
+                        di += 1;
+                    }
+                    if found {
+                        continue;
+                    }
+                }
+                return vec![nan(), 0.0];
+            }
+            if c == ' ' || c == ',' || c == '/' || c == '-' || c == '.' || c == '\t' {
+                i += 1;
+                continue;
+            }
+            return vec![nan(), 0.0];
+        }
+        let mut y: int;
+        let m: int;
+        let d: int;
+        if month >= 0 {
+            if nums.len() != 2 {
+                return vec![nan(), 0.0];
+            }
+            m = month;
+            if nums[0] > 31 {
+                y = nums[0];
+                d = nums[1];
+            } else {
+                d = nums[0];
+                y = nums[1];
+            }
+        } else {
+            if nums.len() != 3 {
+                return vec![nan(), 0.0];
+            }
+            if nums[0] > 31 {
+                y = nums[0];
+                m = nums[1] - 1;
+                d = nums[2];
+            } else {
+                m = nums[0] - 1;
+                d = nums[1];
+                y = nums[2];
+            }
+        }
+        if y < 50 {
+            y += 2000;
+        } else if y < 100 {
+            y += 1900;
+        }
+        if m < 0 || m > 11 || d < 1 || d > 31 {
+            return vec![nan(), 0.0];
+        }
+        let mut h: int = 0;
+        let mut mi: int = 0;
+        let mut sec: int = 0;
+        if !time.is_empty() {
+            h = time[0];
+            mi = if time.len() > 1 { time[1] } else { 0 };
+            sec = if time.len() > 2 { time[2] } else { 0 };
+        }
+        if ampm > 0 {
+            if h > 12 {
+                return vec![nan(), 0.0];
+            }
+            if ampm == 2 && h < 12 {
+                h += 12;
+            } else if ampm == 1 && h == 12 {
+                h = 0;
+            }
+        }
+        if h > 24 || mi > 59 || sec > 59 || (h == 24 && (mi > 0 || sec > 0 || ms > 0)) {
+            return vec![nan(), 0.0];
+        }
+        let f: Vec<double> = vec![y as double, m as double, d as double, h as double, mi as double, sec as double, ms as double];
+        let t = Vm::make_time(&f) - (offset as double) * 60000.0;
+        vec![t, if has_off { 1.0 } else { 0.0 }]
+    }
+
+    /// an ISO date-time with a time and no Z or offset
+    pub fn date_is_local(s: &str) -> bool {
+        let cs: Vec<char> = s.trim().chars().collect();
+        let mut tpos: usize = 0;
+        let mut i: usize = 0;
+        while i < cs.len() {
+            if (cs[i] == 'T' || cs[i] == ' ') && i >= 4 {
+                tpos = i;
+                break;
+            }
+            i += 1;
+        }
+        if tpos == 0 {
+            return false;
+        }
+        let mut j = tpos + 1;
+        while j < cs.len() {
+            if cs[j] == 'Z' || cs[j] == '+' || cs[j] == '-' {
+                return false;
+            }
+            j += 1;
+        }
+        true
+    }
+
+    /// Vm::set_time_zone: Date's local zone, an IANA name ("Europe/Helsinki");
+    /// false (and the zone kept) for a name the database does not have
+    pub fn set_time_zone(&mut self, name: &str) -> bool {
+        let z = self.tz.find(name);
+        if z < 0 {
+            return false;
+        }
+        self.tz.local = z;
+        true
+    }
+
+    /// the local zone's name
+    pub fn time_zone(&self) -> String {
+        self.tz.name_of(self.tz.local)
     }
 
     pub fn time_fields(t: double) -> Vec<double> {
@@ -3215,7 +4234,8 @@ impl Vm {
             y = date_digits(&cs, i, 4);
             i += 4;
         }
-        if y < 0 {
+        // -000000 is not a year (the spec's extended years)
+        if y < 0 || (sign < 0 && y == 0) {
             return nan();
         }
         nums[0] = (sign * y) as double;
@@ -3313,8 +4333,8 @@ impl Vm {
         }
         if state == 1 {
             // resolving with a thenable adopts its state
-            if let Val::Obj(o) = &v {
-                if *o == p {
+            if let Some(o) = (&v).as_obj() {
+                if o == p {
                     let e = self.new_error(self.type_error_proto, "Chaining cycle detected for promise");
                     self.settle(p, 2, Val::Obj(e));
                     return;
@@ -3379,10 +4399,26 @@ impl Vm {
         out
     }
 
-    /// Runs queued promise jobs until none are left.
+    /// Runs queued promise jobs until none are left. From Engine::run /
+    /// resume with slices on (job_slices), a job's script stops where its
+    /// slice runs out as the script itself does: its frames stay, the
+    /// queue's head says how the job ends (JOB_CONT), and job_resume ends
+    /// it once Engine::resume has run the frames out.
     pub fn run_jobs(&mut self) {
+        // from the host, a call of its own for the time limit
+        let began = if self.native_depth == 0 { self.begin_call(false) } else { false };
+        let slicing = self.slicing;
+        if !self.job_slices {
+            self.slicing = self.prof_on;
+        }
+        self.run_jobs_now();
+        self.slicing = slicing;
+        self.end_call(began);
+    }
+
+    fn run_jobs_now(&mut self) {
         let mut guard: int = 0;
-        while (self.job_head as usize) < self.jobs.len() && guard < 10000000 {
+        while (self.job_head as usize) < self.jobs.len() && guard < 10000000 && !self.terminated {
             guard += 1;
             // from the front, each job's four values taken out in place:
             // a queue of n jobs costs n, not n * n moves
@@ -3391,10 +4427,10 @@ impl Vm {
             let b = self.jobs[h + 1];
             let c = self.jobs[h + 2];
             let d = self.jobs[h + 3];
-            self.jobs[h] = Val::Undef;
-            self.jobs[h + 1] = Val::Undef;
-            self.jobs[h + 2] = Val::Undef;
-            self.jobs[h + 3] = Val::Undef;
+            self.jobs[h] = Val::Undef();
+            self.jobs[h + 1] = Val::Undef();
+            self.jobs[h + 2] = Val::Undef();
+            self.jobs[h + 3] = Val::Undef();
             self.job_head = (h + 4) as int;
             if (self.job_head as usize) >= self.jobs.len() {
                 self.jobs.clear();
@@ -3411,48 +4447,288 @@ impl Vm {
                 self.temp_roots.push(d.clone());
                 self.native_depth -= 1;
             }
-            if let Val::Num(neg) = a {
+            let mut kind: int = 0;
+            let mut g: int = -1;
+            let mut val = Val::Undef();
+            let stale = match a.kind() {
+                VK::Num(x) => x >= JOB_CONT,
+                _ => false,
+            };
+            if stale {
+                // a stopped job whose frames were dropped (the time limit,
+                // a host that let a suspended script go): nothing to end
+            } else if let Some(neg) = a.as_num() {
                 // a reaction
                 let state = (-neg) as int;
                 let derived = obj_of(&d);
-                if self.is_callable(&b) {
-                    let r = self.call_fixed(b, Val::Undef, 1, c, Val::Undef, Val::Undef);
-                    if self.throwing {
-                        self.throwing = false;
-                        let e = self.exc.clone();
-                        self.exc = Val::Undef;
-                        if derived >= 0 {
-                            self.settle(derived, 2, e);
-                        }
-                    } else if derived >= 0 {
-                        self.settle(derived, 1, r);
-                    }
+                let bo = obj_of(&b);
+                let nf = if bo >= 0 && self.objs[bo as usize].class == C_NATIVE { self.objs[bo as usize].func as int } else { -1 };
+                if top && self.slicing && (nf == crate::coroutine::NF_ASYNC_OK || nf == crate::coroutine::NF_ASYNC_ERR) {
+                    // an await's continuation: the async body runs from
+                    // here, where its slice may stop
+                    kind = JK_ASYNC;
+                    g = self.objs[bo as usize].env as int;
+                    self.temp_roots.push(Val::Obj(g));
+                    let mode = if nf == crate::coroutine::NF_ASYNC_OK { crate::coroutine::GM_NEXT } else { crate::coroutine::GM_THROW };
+                    self.async_step_s(g, mode, c, false);
+                    self.temp_roots.pop();
+                } else if self.is_callable(&b) {
+                    kind = JK_REACT;
+                    val = self.call_fixed(b, Val::Undef(), 1, c, Val::Undef(), Val::Undef());
                 } else if derived >= 0 {
                     self.settle(derived, state, c);
                 }
-            } else if matches!(b, Val::Undef) && matches!(c, Val::Undef) && matches!(d, Val::Undef) {
+            } else if b.is_undef() && c.is_undef() && d.is_undef() {
                 // queueMicrotask
-                self.call_fixed(a, Val::Undef, 0, Val::Undef, Val::Undef, Val::Undef);
-                if self.throwing {
-                    self.throwing = false;
-                    self.exc = Val::Undef;
-                }
+                kind = JK_MICRO;
+                self.call_fixed(a, Val::Undef(), 0, Val::Undef(), Val::Undef(), Val::Undef());
             } else {
                 // thenable job: then.call(thenable, resolve, reject)
-                self.call_fixed(a, b, 2, c, d.clone(), Val::Undef);
-                if self.throwing {
-                    self.throwing = false;
-                    let e = self.exc.clone();
-                    self.exc = Val::Undef;
-                    self.call_fixed(d, Val::Undef, 1, e, Val::Undef, Val::Undef);
-                    self.throwing = false;
+                kind = JK_THENABLE;
+                let tp = obj_of(&b);
+                if self.intrinsic_then(&a) && self.plain_promise(tp) {
+                    // the intrinsic then of a plain promise: its steps
+                    // without a call
+                    self.promise_then(tp, c, d.clone());
+                } else {
+                    self.call_fixed(a, b, 2, c, d.clone(), Val::Undef());
                 }
+            }
+            if self.suspended {
+                // the slice ran out in the job's script: how it ends
+                // goes to the queue's head, with the script's value
+                let rv = self.run_result;
+                self.jobs_push_front(Val::Num(JOB_CONT + kind as double), if g >= 0 { Val::Obj(g) } else { Val::Undef() }, rv, d);
+                if top {
+                    self.native_depth += 1;
+                    self.temp_roots.pop();
+                }
+                return;
+            }
+            if !self.terminated {
+                let threw = self.throwing;
+                if threw {
+                    val = self.exc.clone();
+                    self.throwing = false;
+                    self.exc = Val::Undef();
+                }
+                self.job_end(kind, d, val, threw);
             }
             if top {
                 self.native_depth += 1;
                 self.temp_roots.pop();
             }
+            if self.terminated {
+                // past the time limit: the exception leaves the call
+                if !self.throwing {
+                    self.terminate();
+                }
+                return;
+            }
         }
+    }
+
+    /// The end of a job of `kind` (JK_*) whose call gave `val`, or threw it.
+    fn job_end(&mut self, kind: int, d: Val, val: Val, threw: bool) {
+        if kind == JK_REACT {
+            let derived = obj_of(&d);
+            if derived >= 0 {
+                self.settle(derived, if threw { 2 } else { 1 }, val);
+            }
+        } else if kind == JK_ASYNC {
+            let derived = obj_of(&d);
+            if derived >= 0 {
+                self.settle(derived, 1, Val::Undef());
+            }
+        } else if kind == JK_THENABLE && threw {
+            self.call_fixed(d, Val::Undef(), 1, val, Val::Undef(), Val::Undef());
+            if !self.terminated {
+                self.throwing = false;
+            }
+        }
+    }
+
+    fn jobs_push_front(&mut self, a: Val, b: Val, c: Val, d: Val) {
+        if self.job_head >= 4 {
+            let h = (self.job_head - 4) as usize;
+            self.jobs[h] = a;
+            self.jobs[h + 1] = b;
+            self.jobs[h + 2] = c;
+            self.jobs[h + 3] = d;
+            self.job_head = h as int;
+            return;
+        }
+        let rest = self.pending_jobs();
+        let mut out: Vec<Val> = vec![a, b, c, d];
+        for v in rest {
+            out.push(v);
+        }
+        self.jobs = out;
+        self.job_head = 0;
+    }
+
+    /// A job stopped by its slice heads the queue (run_jobs): its frames
+    /// are the ones Engine::resume runs.
+    pub fn job_stopped(&self) -> bool {
+        let h = self.job_head as usize;
+        if h >= self.jobs.len() {
+            return false;
+        }
+        if let Some(x) = self.jobs[h].as_num() {
+            return x >= JOB_CONT;
+        }
+        false
+    }
+
+    /// Engine::resume ran a stopped job's frames out (job_stopped): the
+    /// job ends as run_jobs would have ended it. Answers the script's own
+    /// value, kept for after the jobs.
+    pub fn job_resume(&mut self) -> Val {
+        let h = self.job_head as usize;
+        let a = self.jobs[h];
+        let b = self.jobs[h + 1];
+        let c = self.jobs[h + 2];
+        let d = self.jobs[h + 3];
+        self.jobs[h] = Val::Undef();
+        self.jobs[h + 1] = Val::Undef();
+        self.jobs[h + 2] = Val::Undef();
+        self.jobs[h + 3] = Val::Undef();
+        self.job_head = (h + 4) as int;
+        if (self.job_head as usize) >= self.jobs.len() {
+            self.jobs.clear();
+            self.job_head = 0;
+        }
+        let kind = match a.kind() {
+            VK::Num(x) => (x - JOB_CONT) as int,
+            _ => 0,
+        };
+        self.temp_roots.push(c.clone());
+        self.temp_roots.push(d.clone());
+        if kind == JK_ASYNC {
+            let g = obj_of(&b);
+            if g >= 0 {
+                let r = self.gen_after(g);
+                self.async_after(g, r);
+            }
+            if !self.terminated {
+                self.job_end(kind, d, Val::Undef(), false);
+            }
+        } else if !self.terminated {
+            let threw = self.throwing;
+            let val = if threw {
+                let e = self.exc.clone();
+                self.throwing = false;
+                self.exc = Val::Undef();
+                e
+            } else {
+                match self.stack.pop() {
+                    Some(v) => v,
+                    None => Val::Undef(),
+                }
+            };
+            self.job_end(kind, d, val, threw);
+        }
+        self.temp_roots.pop();
+        self.temp_roots.pop();
+        c
+    }
+
+    /// Whether `v` is the intrinsic Promise constructor with its own
+    /// Symbol.species getter.
+    pub fn intrinsic_promise_ctor(&mut self, v: &Val) -> bool {
+        let c = obj_of(v);
+        if c < 0 || self.objs[c as usize].class != C_NATIVE || (self.objs[c as usize].func as int) != NF_PROMISE {
+            return false;
+        }
+        if self.a_species < 0 {
+            self.a_species = self.atom_lookup("@@species");
+        }
+        let a = self.a_species;
+        let sl = self.find(c, a);
+        if sl < 0 || (self.attr_at(c, sl) & P_ACCESSOR) == 0 {
+            return false;
+        }
+        let pair = obj_of(&self.objs[c as usize].get_slot(sl as usize));
+        let g = obj_of(&self.evecs[self.objs[pair as usize].elems as usize].v[0]);
+        g >= 0 && self.objs[g as usize].class == C_NATIVE && (self.objs[g as usize].func as int) == NF_SPECIES_SELF
+    }
+
+    /// Whether promise steps on `o` may skip their lookups: a promise
+    /// straight on Promise.prototype, without its own constructor, whose
+    /// constructor is the intrinsic Promise with its species getter (so
+    /// SpeciesConstructor is Promise and `x.constructor === Promise`).
+    pub fn plain_promise(&mut self, o: int) -> bool {
+        if o < 0 || self.objs[o as usize].class != C_PROMISE || (self.objs[o as usize].proto as int) != self.promise_proto {
+            return false;
+        }
+        if self.objs[o as usize].shape != 0 && self.find(o, A_CONSTRUCTOR) >= 0 {
+            return false;
+        }
+        let pp = self.promise_proto;
+        let sl = self.find(pp, A_CONSTRUCTOR);
+        if sl < 0 || (self.attr_at(pp, sl) & P_ACCESSOR) != 0 {
+            return false;
+        }
+        let c = self.objs[pp as usize].get_slot(sl as usize).clone();
+        self.intrinsic_promise_ctor(&c)
+    }
+
+    /// Whether `f` is Promise.prototype.then as the prelude installs it
+    /// (its native body for plain promises).
+    pub fn intrinsic_then(&self, f: &Val) -> bool {
+        let o = obj_of(f);
+        o >= 0 && self.objs[o as usize].class == C_NATIVE
+            && (((self.objs[o as usize].func as int) == crate::typed::NF_FAST_WRAP && (self.objs[o as usize].pos as int) == NF_PR_THEN)
+                || (self.objs[o as usize].func as int) == NF_PR_THEN)
+    }
+
+    /// then / catch on a plain promise and Promise.resolve(x) of the
+    /// intrinsic Promise for a promise of its own or a primitive, natively
+    /// off the stack at fpos (fast_wrap). False: the prelude's function.
+    fn promise_fast(&mut self, inner: int, fpos: int, argc: int) -> bool {
+        let bp = (fpos + 2) as usize;
+        let this = self.stack[bp - 1];
+        let a0 = if argc >= 1 { self.stack[bp] } else { Val::Undef() };
+        let a1 = if argc >= 2 { self.stack[bp + 1] } else { Val::Undef() };
+        if inner == NF_PR_RESOLVE {
+            if !self.intrinsic_promise_ctor(&this) {
+                return false;
+            }
+            let x = obj_of(&a0);
+            if x >= 0 {
+                if !self.plain_promise(x) {
+                    return false;
+                }
+                self.stack[fpos as usize] = a0;
+                return true;
+            }
+            let p = self.new_promise();
+            self.settle(p, 1, a0);
+            self.stack[fpos as usize] = Val::Obj(p);
+            return true;
+        }
+        let p = obj_of(&this);
+        if !self.plain_promise(p) {
+            return false;
+        }
+        if inner == NF_PR_CATCH {
+            // catch is this.then(undefined, err): the intrinsic then, not
+            // one of the promise's own
+            if self.objs[p as usize].shape != 0 && self.find(p, A_THEN) >= 0 {
+                return false;
+            }
+            let pp = self.promise_proto;
+            let sl = self.find(pp, A_THEN);
+            if sl < 0 || (self.attr_at(pp, sl) & P_ACCESSOR) != 0 || !self.intrinsic_then(&self.objs[pp as usize].get_slot(sl as usize)) {
+                return false;
+            }
+            let r = self.promise_then(p, Val::Undef(), a0);
+            self.stack[fpos as usize] = r;
+            return true;
+        }
+        let r = self.promise_then(p, a0, a1);
+        self.stack[fpos as usize] = r;
+        true
     }
 
     pub fn promise_then(&mut self, p: int, on_ok: Val, on_err: Val) -> Val {
@@ -3473,14 +4749,31 @@ impl Vm {
 
     pub fn uri_encode(&mut self, s: &str, keep: &str) -> Val {
         let mut out = String::new();
-        for c in s.chars() {
-            let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || "-_.!~*'()".contains(c) || keep.contains(c);
-            if plain {
-                out.push(c);
-                continue;
-            }
+        let cs = s.chars().collect::<Vec<char>>();
+        let mut i: usize = 0;
+        while i < cs.len() {
+            let c = cs[i];
+            i += 1;
             let mut buf = String::new();
-            buf.push(c);
+            // a lone surrogate cannot be encoded; a 0xdbfe/0xdbff pair kept
+            // as two stand-ins is its character
+            let lu = jsstr::lone_unit(c as int);
+            if lu >= 0 {
+                let lo = if lu >= 0xdbfe && lu <= 0xdbff && i < cs.len() { jsstr::lone_unit(cs[i] as int) } else { -1 };
+                if lo < 0xdc00 {
+                    self.throw_uri();
+                    return Val::Undef();
+                }
+                jsstr::push_cp(&mut buf, 0x10000 + ((lu - 0xd800) << 10) + (lo - 0xdc00));
+                i += 1;
+            } else {
+                let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || "-_.!~*'()".contains(c) || keep.contains(c);
+                if plain {
+                    out.push(c);
+                    continue;
+                }
+                buf.push(c);
+            }
             for b in buf.bytes() {
                 let v = b as int;
                 out.push('%');
@@ -3536,12 +4829,12 @@ impl Vm {
             }
             if bytes.is_empty() || need == 0 || bytes.len() < need {
                 self.throw_uri();
-                return Val::Undef;
+                return Val::Undef();
             }
             let cp = utf8_decode(&bytes);
             if cp < 0 {
                 self.throw_uri();
-                return Val::Undef;
+                return Val::Undef();
             }
             let mut t = String::new();
             jsstr::push_cp(&mut t, cp);
@@ -3577,8 +4870,18 @@ impl Vm {
         if o < 0 {
             return true;
         }
+        let class = self.objs[o as usize].class;
+        if class == C_ARGUMENTS && self.objs[o as usize].pos != 0 {
+            // parameters mapped when the object is first written (map_arg's
+            // lazy mapping): a method that writes maps them first and takes
+            // the generic path, whose writes reach the parameters
+            let mutates = id == NF_AP_PUSH || id == NF_AP_POP || id == NF_AP_SHIFT || id == NF_AP_UNSHIFT || id == NF_AP_SPLICE || id == NF_AP_REVERSE || id == NF_AP_SORT || id == NF_AP_FILL || id == NF_AP_COPYWITHIN;
+            if mutates {
+                self.slow_args(o);
+                return true;
+            }
+        }
         let ob = &self.objs[o as usize];
-        let class = ob.class;
         if class == C_ARGUMENTS || class == C_TYPED {
             return false;
         }
@@ -3669,16 +4972,45 @@ impl Vm {
     }
 
     pub fn call_native(&mut self, id: int, fobj: int, this: Val, args: &Vec<Val>, construct: bool, new_target: Val) -> Val {
-        if id >= NF_AP_PUSH && id <= NF_AP_WITH && (matches!(this, Val::Undef) || matches!(this, Val::Null)) {
+        // natives that call natives with no script frame between (a getter
+        // that is Object.prototype.toLocaleString, toString that is
+        // String.prototype.lastIndexOf) recurse in Rust only: the budget
+        // check of script calls never ran and the thread's stack overflowed
+        if self.stack_exhausted() {
+            self.throw_range("Maximum call stack size exceeded");
+            return Val::Undef();
+        }
+        self.nat_top = self.nat_ff && self.native_depth == self.gc_free_depth + 1;
+        self.nat_ff = false;
+        if id >= NF_AP_PUSH && id <= NF_AP_WITH && (this.is_undef() || this.is_null()) {
             self.throw_type("Array.prototype method called on null or undefined");
-            return Val::Undef;
+            return Val::Undef();
         }
         if id >= NF_AP_PUSH && id <= NF_AP_WITH && self.array_generic >= 0 && (self.ap_generic(id, &this) || (id == NF_AP_CONCAT && self.concat_generic(&this, args))) {
             let g = self.array_generic;
             let k = (id - NF_AP_PUSH) as usize;
             if k < self.evecs[self.objs[g as usize].elems as usize].v.len() {
                 let f = self.evecs[self.objs[g as usize].elems as usize].v[k].clone();
-                if !matches!(f, Val::Undef) {
+                if !f.is_undef() {
+                    if self.nat_top {
+                        // the generic method is script: with this, the
+                        // arguments and itself rooted, its garbage is
+                        // collected as it runs (join over an array-like
+                        // of length 2 ** 32 made 5 GB of strings that no
+                        // collection could reach: Hermes
+                        // array-join-truncation)
+                        let nr = self.temp_roots.len();
+                        self.temp_roots.push(this.clone());
+                        self.temp_roots.push(f.clone());
+                        for a in args.iter() {
+                            self.temp_roots.push(*a);
+                        }
+                        let gd = self.gc_open(true);
+                        let r = self.call_value(f, this, args.clone());
+                        self.gc_close(gd);
+                        self.temp_roots.truncate(nr);
+                        return r;
+                    }
                     return self.call_value(f, this, args.clone());
                 }
             }
@@ -3697,7 +5029,7 @@ impl Vm {
                             if self.is_hole(t, k) {
                                 let v = self.get_index(&this, k);
                                 if self.throwing {
-                                    return Val::Undef;
+                                    return Val::Undef();
                                 }
                                 let a = self.index_atom(k);
                                 let sl = self.find(t, a);
@@ -3719,9 +5051,13 @@ impl Vm {
         if id == NF_HOST_SYNC {
             if !self.host_sync_set {
                 self.throw_type("__hostSync: the host gives no synchronous answers");
-                return Val::Undef;
+                return Val::Undef();
             }
             let req = if args.is_empty() { String::new() } else { self.to_string(&args[0]) };
+            if let Some(f) = &self.host_sync_fn {
+                let answer = f(req);
+                return self.string_val(answer);
+            }
             let answer = self.host_sync.call(&req);
             return self.string_val(answer);
         }
@@ -3733,7 +5069,7 @@ impl Vm {
             let len = if args.len() > 3 { self.to_number(&args[3]) as int } else { 0 };
             if nat < 0 || slow < 0 || self.objs[nat as usize].class != C_NATIVE {
                 self.throw_type("__fastWrap: a native and a function");
-                return Val::Undef;
+                return Val::Undef();
             }
             let f = self.native_fn(name.as_str(), crate::typed::NF_FAST_WRAP, len);
             self.objs[f as usize].pos = self.objs[nat as usize].func;
@@ -3745,17 +5081,20 @@ impl Vm {
             let slow = if fobj >= 0 { self.objs[fobj as usize].env as int } else { -1 };
             if slow < 0 {
                 self.throw_type("DataView method without its implementation");
-                return Val::Undef;
+                return Val::Undef();
             }
             return self.call_value(Val::Obj(slow), this, args.clone());
         }
         if id == crate::typed::NF_TA_LEN || id == crate::typed::NF_TA_SET || (id >= crate::typed::NF_DV_MAKE && id <= crate::typed::NF_DV_METHOD) {
             return self.call_native_ta(id, &this, args);
         }
+        if id == NF_SPECIES_SELF {
+            return this;
+        }
         if id == crate::proxy::NF_PROMISE_OF {
             let p = self.new_promise();
             self.temp_roots.push(Val::Obj(p));
-            let x = if args.is_empty() { Val::Undef } else { args[0].clone() };
+            let x = if args.is_empty() { Val::Undef() } else { args[0].clone() };
             self.settle(p, 1, x);
             self.temp_roots.pop();
             return Val::Obj(p);
@@ -3768,6 +5107,9 @@ impl Vm {
         }
         if id >= 960 && id < 970 {
             return self.call_native_intl(id, args);
+        }
+        if id == NF_TZ {
+            return self.call_native_tz(&args);
         }
         if id == crate::dynamic::NF_ESM_COMPILE {
             return self.call_native_esm(args);
@@ -3797,8 +5139,8 @@ impl Vm {
         }
         if id == NF_AP_POP || id == NF_AP_SHIFT || id == NF_AP_UNSHIFT || id == NF_AP_SPLICE || id == NF_AP_REVERSE || id == NF_AP_SORT || id == NF_AP_FILL || id == NF_AP_COPYWITHIN {
             // the in-place methods on a frozen array
-            if let Val::Obj(o) = &this {
-                let ob = &self.objs[*o as usize];
+            if let Some(o) = (&this).as_obj() {
+                let ob = &self.objs[o as usize];
                 if ob.class == C_ARRAY && ob.pos == 2 {
                     let n = self.evecs[ob.elems as usize].v.len();
                     let msg = if n == 0 && (id == NF_AP_POP || id == NF_AP_SHIFT) {
@@ -3814,7 +5156,7 @@ impl Vm {
                     };
                     if !msg.is_empty() {
                         self.throw_type(msg.as_str());
-                        return Val::Undef;
+                        return Val::Undef();
                     }
                 }
             }
@@ -3836,10 +5178,10 @@ impl Vm {
                 mi = 2;
             }
             let m = arg(&args, mi);
-            if !matches!(m, Val::Undef) {
+            if !m.is_undef() {
                 let ms = self.to_str(&m);
                 if self.throwing {
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let sv4 = self.rc_val(ms);
                 self.add_own(e, A_MESSAGE, sv4, P_HIDDEN);
@@ -3851,9 +5193,9 @@ impl Vm {
                 self.add_own(e, a_err, arg(&args, 0), P_HIDDEN);
                 self.add_own(e, a_sup, arg(&args, 1), P_HIDDEN);
             }
-            let opts = if kind == 8 { Val::Undef } else { arg(&args, mi + 1) };
-            if let Val::Obj(oo) = &opts {
-                if self.has_atom(*oo, A_CAUSE) {
+            let opts = if kind == 8 { Val::Undef() } else { arg(&args, mi + 1) };
+            if let Some(oo) = (&opts).as_obj() {
+                if self.has_atom(oo, A_CAUSE) {
                     let c = self.get(&opts, A_CAUSE);
                     self.add_own(e, A_CAUSE, c, P_HIDDEN);
                 }
@@ -3861,22 +5203,26 @@ impl Vm {
             self.add_stack(e);
             return Val::Obj(e);
         }
-        if id >= NF_DP_GET && id < NF_DP_GET + 20 {
+        if (id >= NF_DP_GET && id < NF_DP_GET + 20) || (id >= NF_DP_LGET && id < NF_DP_LGET + 11) {
             let t = self.date_value(&this);
             if self.throwing {
-                return Val::Undef;
+                return Val::Undef();
             }
-            let field = id - NF_DP_GET;
+            let local = id >= NF_DP_LGET;
+            let field = if local { id - NF_DP_LGET } else { id - NF_DP_GET };
             if field == 8 {
                 return Val::Num(t);
-            }
-            if field == 9 {
-                return Val::Num(0.0);
             }
             if is_nan(t) {
                 return Val::Num(nan());
             }
-            let f = Vm::time_fields(t);
+            // local time: the time plus the local zone's offset then
+            let off = if local { self.tz.offset(self.tz.local, t) } else { 0.0 };
+            if field == 9 {
+                // (whole minutes: a local mean time's seconds are dropped)
+                return Val::Num(if off == 0.0 { 0.0 } else { to_integer(-off / 60000.0) + 0.0 });
+            }
+            let f = Vm::time_fields(t + off);
             let v = match field {
                 0 => f[0],
                 1 => f[1],
@@ -3891,12 +5237,13 @@ impl Vm {
             };
             return Val::Num(v);
         }
-        if id >= NF_DP_SET && id < NF_DP_SET + 20 {
+        if (id >= NF_DP_SET && id < NF_DP_SET + 20) || (id >= NF_DP_LSET && id < NF_DP_LSET + 11) {
             let t = self.date_value(&this);
             if self.throwing {
-                return Val::Undef;
+                return Val::Undef();
             }
-            let field = id - NF_DP_SET;
+            let local = id >= NF_DP_LSET;
+            let field = if local { id - NF_DP_LSET } else { id - NF_DP_SET };
             let o = obj_of(&this);
             if field == 8 {
                 let n = self.to_number(&arg(&args, 0));
@@ -3905,7 +5252,9 @@ impl Vm {
                 self.put_prim(o, Val::Num(v));
                 return Val::Num(v);
             }
-            let f = if is_nan(t) { Vm::time_fields(0.0) } else { Vm::time_fields(t) };
+            let lz = self.tz.local;
+            let off = if local && !is_nan(t) { self.tz.offset(lz, t) } else { 0.0 };
+            let f = if is_nan(t) { Vm::time_fields(0.0) } else { Vm::time_fields(t + off) };
             let mut parts = vec![f[0], f[1], f[2], f[4], f[5], f[6], f[7]];
             // which slot the first argument sets, and how many follow
             let (start, count) = match field {
@@ -3935,13 +5284,16 @@ impl Vm {
                 // an invalid date stays invalid, except through the year
                 return Val::Num(nan());
             }
-            let v = Vm::make_time(&parts);
+            let mut v = Vm::make_time(&parts);
+            if local {
+                v = Vm::time_clip(self.tz.to_utc(lz, v));
+            }
             self.put_prim(o, Val::Num(v));
             return Val::Num(v);
         }
         let a0 = arg(&args, 0);
         match id {
-            NF_NOOP => Val::Undef,
+            NF_NOOP => Val::Undef(),
             NF_PRINT => {
                 let mut line = String::new();
                 let mut i: usize = 0;
@@ -3953,11 +5305,13 @@ impl Vm {
                     line.push_str(s.as_str());
                     i += 1;
                 }
+                // a lone surrogate leaves as U+FFFD, as V8 writes it
+                let line = jsstr::to_well_formed(line.as_str(), true);
                 if self.echo {
                     println!("{}", line);
                 }
                 self.out.push(line);
-                Val::Undef
+                Val::Undef()
             }
             NF_GC => {
                 if self.native_depth <= 1 {
@@ -3965,13 +5319,13 @@ impl Vm {
                     self.alloc_count = self.gc_threshold;
                     self.gc_flag = true;
                 }
-                Val::Undef
+                Val::Undef()
             }
             NF_PERF_NOW => Val::Num(now_ms()),
             NF_PARSEINT => {
                 let s = self.to_string(&a0);
                 let r = arg(&args, 1);
-                let radix = if matches!(r, Val::Undef) { 0 } else { to_int32(self.to_number(&r)) };
+                let radix = if r.is_undef() { 0 } else { to_int32(self.to_number(&r)) };
                 Val::Num(parse_int(s.as_str(), radix))
             }
             NF_PARSEFLOAT => {
@@ -4062,10 +5416,10 @@ impl Vm {
             }
             NF_QUEUE_MICROTASK => {
                 self.jobs.push(a0);
-                self.jobs.push(Val::Undef);
-                self.jobs.push(Val::Undef);
-                self.jobs.push(Val::Undef);
-                Val::Undef
+                self.jobs.push(Val::Undef());
+                self.jobs.push(Val::Undef());
+                self.jobs.push(Val::Undef());
+                Val::Undef()
             }
             NF_FUNCTION => self.call_native_dynamic(NF_FUNCTION, args, new_target),
             NF_STRING => {
@@ -4090,7 +5444,7 @@ impl Vm {
                 let n = if args.is_empty() {
                     0.0
                 } else if self.class_of(&prim) == C_BIGINT {
-                    crate::bigint::to_double(self.big_text(&prim).as_str())
+                    self.big_to_double(&prim)
                 } else {
                     self.to_number(&prim)
                 };
@@ -4113,7 +5467,7 @@ impl Vm {
                 Val::Bool(b)
             }
             NF_OBJECT => {
-                if construct && !matches!(new_target, Val::Undef) {
+                if construct && !new_target.is_undef() {
                     let nt = obj_of(&new_target);
                     if nt != fobj {
                         let proto = self.proto_from(&new_target, self.object_proto);
@@ -4121,8 +5475,8 @@ impl Vm {
                         return Val::Obj(o);
                     }
                 }
-                match a0 {
-                    Val::Undef | Val::Null => {
+                match a0.kind() {
+                    VK::Undef | VK::Null => {
                         let o = self.new_object();
                         Val::Obj(o)
                     }
@@ -4136,25 +5490,27 @@ impl Vm {
                 let proto = if construct { self.proto_from(&new_target, self.array_proto) } else { self.array_proto };
                 let a = self.alloc(C_ARRAY, proto);
                 if args.len() == 1 {
-                    if let Val::Num(n) = a0 {
+                    if let Some(n) = a0.as_num() {
                         if n < 0.0 || n > 4294967295.0 || n != to_integer(n) {
                             self.throw_range("Invalid array length");
-                            return Val::Undef;
+                            return Val::Undef();
                         }
-                        let len = if n > 100000000.0 { 100000000 } else { n as int };
-                        let mut v: Vec<Val> = Vec::new();
+                        if self.elems_too_many(n) {
+                            return Val::Undef();
+                        }
+                        let len = n as int;
+                        let mut v: Vec<Val> = Vec::with_capacity(len as usize);
+                        let mut h: Vec<Val> = Vec::with_capacity(len as usize);
                         let mut i = 0;
                         while i < len {
-                            v.push(Val::Undef);
+                            v.push(Val::Undef());
+                            h.push(Val::Bool(true));
+                            if (i & 65535) == 65535 && self.poll(262144) {
+                                return Val::Undef();
+                            }
                             i += 1;
                         }
                         self.put_elems(a, v);
-                        let mut h: Vec<Val> = Vec::new();
-                        let mut j = 0;
-                        while j < len {
-                            h.push(Val::Bool(true));
-                            j += 1;
-                        }
                         self.put_elems2(a, h);
                         return Val::Obj(a);
                     }
@@ -4165,9 +5521,9 @@ impl Vm {
             NF_SYMBOL => {
                 if construct {
                     self.throw_type("Symbol is not a constructor");
-                    return Val::Undef;
+                    return Val::Undef();
                 }
-                let desc = if matches!(a0, Val::Undef) { String::new() } else { self.to_string(&a0) };
+                let desc = if a0.is_undef() { String::new() } else { self.to_string(&a0) };
                 let n = self.symbols.len();
                 let name = format!("@@sym:{}:{}", n, desc);
                 let atom = self.intern(name.as_str());
@@ -4175,7 +5531,7 @@ impl Vm {
                 let s = self.alloc(C_SYMBOL, sp);
                 self.objs[s as usize].pos = atom as i32;
                 let sv2 = self.string_val(desc);
-                self.put_prim(s, if matches!(a0, Val::Undef) { Val::Undef } else { sv2 });
+                self.put_prim(s, if a0.is_undef() { Val::Undef() } else { sv2 });
                 self.symbol_atoms.insert(atom, s);
                 if (atom as usize) < self.atom_kinds.len() {
                     self.atom_kinds[atom as usize] = 0;
@@ -4207,18 +5563,18 @@ impl Vm {
                 let o = obj_of(&a0);
                 if o < 0 || self.objs[o as usize].class != C_SYMBOL {
                     self.throw_type("not a symbol");
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let name = self.atom_str(self.objs[o as usize].pos as int);
                 if name.starts_with("@@for:") {
                     return self.colds[self.objs[o as usize].cold as usize].prim.clone();
                 }
-                Val::Undef
+                Val::Undef()
             }
             NF_SYMP_TOSTRING => {
                 let t = self.this_symbol(&this);
                 if self.throwing {
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let s = self.display(&t);
                 self.string_val(s)
@@ -4229,17 +5585,17 @@ impl Vm {
                 if o >= 0 && self.objs[o as usize].class == C_SYMBOL {
                     return self.colds[self.objs[o as usize].cold as usize].prim.clone();
                 }
-                Val::Undef
+                Val::Undef()
             }
             NF_EP_TOSTRING => {
                 if !is_obj(&this) {
                     self.throw_type("Error.prototype.toString called on non-object");
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let n = self.get(&this, A_NAME);
                 let m = self.get(&this, A_MESSAGE);
-                let ns = if matches!(n, Val::Undef) { String::from("Error") } else { self.to_string(&n) };
-                let ms = if matches!(m, Val::Undef) { String::new() } else { self.to_string(&m) };
+                let ns = if n.is_undef() { String::from("Error") } else { self.to_string(&n) };
+                let ms = if m.is_undef() { String::new() } else { self.to_string(&m) };
                 if ns.is_empty() {
                     return self.string_val(ms);
                 }
@@ -4261,14 +5617,14 @@ impl Vm {
                 let a1 = arg(&args, 1);
                 let items = self.array_like_to_vec(&a1);
                 if self.throwing {
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 self.call_value(this, a0, items)
             }
             NF_BIND => {
                 if !self.is_callable(&this) {
                     self.throw_type("Bind must be called on a function");
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let fp = self.objs[obj_of(&this) as usize].proto as int;
                 let b = self.alloc(C_BOUND, fp);
@@ -4287,26 +5643,15 @@ impl Vm {
                 let o = obj_of(&this);
                 if o < 0 || !self.is_callable(&this) {
                     self.throw_type("Function.prototype.toString requires that 'this' be a Function");
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let n = self.get(&this, A_NAME);
                 let ns = self.to_string(&n);
                 if self.objs[o as usize].class == C_FUNCTION {
                     let pi = self.objs[o as usize].func as int;
-                    if let Val::Str(src) = &self.protos[pi as usize].src {
-                        let src = self.sget(src.clone());
+                    if let Some(h) = (&self.protos[pi as usize].src).as_str() {
                         let (a, b) = (self.protos[pi as usize].src_start, self.protos[pi as usize].src_end);
-                        let mut text = String::new();
-                        let mut i: int = 0;
-                        for c in src.chars() {
-                            if i >= b {
-                                break;
-                            }
-                            if i >= a {
-                                text.push(c);
-                            }
-                            i += 1;
-                        }
+                        let text = self.src_text(h, a, b);
                         return self.string_val(text);
                     }
                     if self.protos[pi as usize].class_ctor {
@@ -4319,14 +5664,27 @@ impl Vm {
             NF_O_KEYS | NF_O_VALUES | NF_O_ENTRIES => {
                 let o = self.to_object(&a0);
                 if self.throwing {
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let keys = self.own_keys(o, false, false);
                 let mut out: Vec<Val> = Vec::new();
+                let plain = self.objs[o as usize].class == C_OBJECT;
                 for k in keys {
                     if id == NF_O_KEYS {
                         out.push(k);
                     } else {
+                        // a getter before may have deleted the property or
+                        // made it non-enumerable: it is skipped (the spec
+                        // looks at each one again before its Get)
+                        if plain {
+                            let (i, a) = self.to_key(&k);
+                            if i < 0 {
+                                let slot = self.find(o, a);
+                                if slot < 0 || (self.attr_at(o, slot) & P_HIDDEN) != 0 {
+                                    continue;
+                                }
+                            }
+                        }
                         let v = self.get_elem(&Val::Obj(o), &k);
                         if id == NF_O_VALUES {
                             out.push(v);
@@ -4342,17 +5700,17 @@ impl Vm {
             NF_O_ASSIGN => {
                 let t = self.to_object(&a0);
                 if self.throwing {
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let mut i: usize = 1;
                 while i < args.len() {
                     let src = args[i].clone();
-                    if let Val::Obj(so) = &src {
-                        let keys = self.own_keys(*so, false, true);
+                    if let Some(so) = (&src).as_obj() {
+                        let keys = self.own_keys(so, false, true);
                         for k in keys {
                             let v = self.get_elem(&src, &k);
                             if self.throwing {
-                                return Val::Undef;
+                                return Val::Undef();
                             }
                             // Set(to, key, value, true): a failed write throws
                             let saved = self.strict_at;
@@ -4360,10 +5718,10 @@ impl Vm {
                             self.set_elem(&Val::Obj(t), &k, v);
                             self.strict_at = saved;
                             if self.throwing {
-                                return Val::Undef;
+                                return Val::Undef();
                             }
                         }
-                    } else if let Val::Str(s) = &src {
+                    } else if let Some(s) = (&src).as_str() {
                         let s = self.sget(s.clone());
                         let mut k: int = 0;
                         for c in s.chars() {
@@ -4379,20 +5737,16 @@ impl Vm {
                 Val::Obj(t)
             }
             NF_O_CREATE => {
-                let proto = match &a0 {
-                    Val::Obj(p) => *p,
-                    Val::Null => -1,
-                    _ => {
+                let proto = if let Some(p) = (&a0).as_obj() { p } else if (&a0).is_null() { -1 } else {
                         self.throw_type("Object prototype may only be an Object or null");
-                        return Val::Undef;
-                    }
-                };
+                        return Val::Undef();
+                    };
                 let o = self.alloc(C_OBJECT, proto);
                 let props = arg(&args, 1);
-                if !matches!(props, Val::Undef) {
+                if !props.is_undef() {
                     self.define_props(o, &props);
                     if self.throwing {
-                        return Val::Undef;
+                        return Val::Undef();
                     }
                 }
                 Val::Obj(o)
@@ -4400,37 +5754,33 @@ impl Vm {
             NF_O_GETPROTO | NF_REFLECT_GETPROTO => {
                 let o = self.to_object(&a0);
                 if self.throwing {
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let p = self.objs[o as usize].proto as int;
                 if p >= 0 {
                     Val::Obj(p)
                 } else {
-                    Val::Null
+                    Val::Null()
                 }
             }
             NF_O_SETPROTO => {
                 let p = arg(&args, 1);
-                if let Val::Obj(o) = &a0 {
-                    match p {
-                        Val::Obj(po) => {
+                if let Some(o) = (&a0).as_obj() {
+                    if let Some(po) = p.as_obj() {
                             // no cycles
                             let mut c = po;
                             while c >= 0 {
-                                if c == *o {
+                                if c == o {
                                     self.throw_type("Cyclic __proto__ value");
-                                    return Val::Undef;
+                                    return Val::Undef();
                                 }
                                 c = self.objs[c as usize].proto as int;
                             }
-                            self.put_proto(*o, po);
-                        }
-                        Val::Null => self.put_proto(*o, -1),
-                        _ => {
+                            self.put_proto(o, po);
+                        } else if p.is_null() { self.put_proto(o, -1) } else {
                             self.throw_type("Object prototype may only be an Object or null");
-                            return Val::Undef;
+                            return Val::Undef();
                         }
-                    }
                 }
                 a0
             }
@@ -4438,15 +5788,15 @@ impl Vm {
                 let o = obj_of(&a0);
                 if o < 0 {
                     self.throw_type("Object.defineProperty called on non-object");
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let k = arg(&args, 1);
                 let d = arg(&args, 2);
                 self.to_descriptor(o, &k, &d);
                 if id == NF_REFLECT_DEFPROP {
-                    if self.throwing {
+                    if self.throwing && !self.terminated {
                         self.throwing = false;
-                        self.exc = Val::Undef;
+                        self.exc = Val::Undef();
                         return Val::Bool(false);
                     }
                     return Val::Bool(true);
@@ -4457,19 +5807,19 @@ impl Vm {
                 let o = obj_of(&a0);
                 if o < 0 {
                     self.throw_type("Object.defineProperties called on non-object");
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let props = arg(&args, 1);
                 self.define_props(o, &props);
                 if self.throwing {
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 a0
             }
             NF_O_OWNNAMES | NF_O_OWNSYMBOLS | NF_REFLECT_OWNKEYS => {
                 let o = self.to_object(&a0);
                 if self.throwing {
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let mut keys = self.own_keys(o, true, id != NF_O_OWNNAMES);
                 let class = self.objs[o as usize].class;
@@ -4504,7 +5854,7 @@ impl Vm {
             NF_O_OWNDESC => {
                 let o = self.to_object(&a0);
                 if self.throwing {
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let k = arg(&args, 1);
                 self.from_descriptor(o, &k)
@@ -4512,7 +5862,7 @@ impl Vm {
             NF_O_OWNDESCS => {
                 let o = self.to_object(&a0);
                 if self.throwing {
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let r = self.new_object();
                 let keys = self.own_keys(o, true, true);
@@ -4523,8 +5873,8 @@ impl Vm {
                 Val::Obj(r)
             }
             NF_O_FREEZE | NF_O_SEAL | NF_O_PREVENTEXT => {
-                if let Val::Obj(o) = &a0 {
-                    let o = *o;
+                if let Some(o) = (&a0).as_obj() {
+                    let o = o;
                     if id != NF_O_PREVENTEXT && self.objs[o as usize].class == C_ARRAY && (id == NF_O_SEAL || self.objs[o as usize].pos == 3) {
                         // sealed elements (or frozen ones beside element
                         // properties) become properties with attributes
@@ -4578,8 +5928,8 @@ impl Vm {
                 a0
             }
             NF_O_ISFROZEN | NF_O_ISSEALED => {
-                if let Val::Obj(o) = &a0 {
-                    let o = *o;
+                if let Some(o) = (&a0).as_obj() {
+                    let o = o;
                     if self.objs[o as usize].extensible {
                         return Val::Bool(false);
                     }
@@ -4591,11 +5941,21 @@ impl Vm {
                         return Val::Bool(false);
                     }
                     let sh = self.objs[o as usize].shape as int;
-                    for a in self.shape_attrs(sh).iter() {
-                        if (*a & P_FIXED) == 0 {
+                    let ks = self.shape_keys(sh);
+                    let ats = self.shape_attrs(sh);
+                    let mut j: usize = 0;
+                    while j < ats.len() {
+                        let a = ats[j];
+                        // private names (`\u{1}#x`) are no properties
+                        let private = j < ks.len() && self.atom_names[ks[j] as usize].starts_with('\u{1}');
+                        j += 1;
+                        if private {
+                            continue;
+                        }
+                        if (a & P_FIXED) == 0 {
                             return Val::Bool(false);
                         }
-                        if id == NF_O_ISFROZEN && (*a & P_ACCESSOR) == 0 && (*a & P_READONLY) == 0 {
+                        if id == NF_O_ISFROZEN && (a & P_ACCESSOR) == 0 && (a & P_READONLY) == 0 {
                             return Val::Bool(false);
                         }
                     }
@@ -4604,8 +5964,8 @@ impl Vm {
                 Val::Bool(true)
             }
             NF_O_ISEXT => {
-                if let Val::Obj(o) = &a0 {
-                    return Val::Bool(self.objs[*o as usize].extensible);
+                if let Some(o) = (&a0).as_obj() {
+                    return Val::Bool(self.objs[o as usize].extensible);
                 }
                 Val::Bool(false)
             }
@@ -4616,7 +5976,7 @@ impl Vm {
             NF_O_FROMENTRIES => {
                 let items = self.iterable_to_vec(&a0);
                 if self.throwing {
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let o = self.new_object();
                 for it in items {
@@ -4629,7 +5989,7 @@ impl Vm {
             NF_O_HASOWN => {
                 let o = self.to_object(&a0);
                 if self.throwing {
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let k = arg(&args, 1);
                 Val::Bool(self.has_own(o, &k))
@@ -4640,12 +6000,12 @@ impl Vm {
                 let o = self.alloc(C_OBJECT, -1);
                 let mut i: int = 0;
                 for it in items {
-                    let k = self.call_fixed(f.clone(), Val::Undef, 2, it.clone(), Val::Num(i as double), Val::Undef);
+                    let k = self.call_fixed(f.clone(), Val::Undef(), 2, it.clone(), Val::Num(i as double), Val::Undef());
                     if self.throwing {
-                        return Val::Undef;
+                        return Val::Undef();
                     }
                     let cur = self.get_elem(&Val::Obj(o), &k);
-                    if let Val::Obj(a) = cur {
+                    if let Some(a) = cur.as_obj() {
                         self.push_elem(a, it);
                     } else {
                         let a = self.new_array(vec![it]);
@@ -4658,14 +6018,14 @@ impl Vm {
             NF_OP_HASOWN => {
                 let o = self.to_object(&this);
                 if self.throwing {
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 Val::Bool(self.has_own(o, &a0))
             }
             NF_OP_ISPROTO => {
                 let p = obj_of(&this);
-                if let Val::Obj(o) = &a0 {
-                    let mut c = self.objs[*o as usize].proto as int;
+                if let Some(o) = (&a0).as_obj() {
+                    let mut c = self.objs[o as usize].proto as int;
                     while c >= 0 {
                         if c == p {
                             return Val::Bool(true);
@@ -4678,12 +6038,12 @@ impl Vm {
             NF_OP_PROPENUM => {
                 let o = self.to_object(&this);
                 if self.throwing {
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let (i, a) = self.to_key(&a0);
                 let class = self.objs[o as usize].class;
                 if i >= 0 && (class == C_ARRAY || class == C_ARGUMENTS) {
-                    return Val::Bool((i as usize) < self.evecs[self.objs[o as usize].elems as usize].v.len());
+                    return Val::Bool(i < (self.evecs[self.objs[o as usize].elems as usize].v.len() as int));
                 }
                 let atom = if i >= 0 { self.index_atom(i) } else { a };
                 let slot = self.find(o, atom);
@@ -4694,33 +6054,25 @@ impl Vm {
             }
             NF_OP_TOSTRING => {
                 let mut class: int = -1;
-                let tag = match &this {
-                    Val::Undef => String::from("Undefined"),
-                    Val::Null => String::from("Null"),
-                    _ => {
+                let tag = if (&this).is_undef() { String::from("Undefined") } else if (&this).is_null() { String::from("Null") } else {
                         // a primitive reads through its prototype, as its
                         // wrapper would, without making one
-                        let (o, wc) = match &this {
-                            Val::Num(_) => (self.number_proto, C_NUMBER),
-                            Val::Str(_) => (self.string_proto, C_STRING),
-                            Val::Bool(_) => (self.boolean_proto, C_BOOLEAN),
-                            _ => {
+                        let (o, wc) = if (&this).is_num() { (self.number_proto, C_NUMBER) } else if (&this).is_str() { (self.string_proto, C_STRING) } else if (&this).is_bool() { (self.boolean_proto, C_BOOLEAN) } else {
                                 let w = self.to_object(&this);
                                 (w, self.objs[w as usize].class)
-                            }
-                        };
+                            };
                         if self.a_tostringtag < 0 {
                             self.a_tostringtag = self.intern("@@toStringTag");
                         }
                         let a_tag = self.a_tostringtag;
                         let t = self.get_obj(o, a_tag, &this);
-                        if let Val::Str(s) = t {
+                        if let Some(s) = t.as_str() {
                             let s = self.sget(s.clone());
                             s.as_ref().clone()
                         } else {
                             let c = wc;
                             class = c as int;
-                            if (c as usize) < self.tostr_vals.len() && !matches!(self.tostr_vals[c as usize], Val::Undef) {
+                            if (c as usize) < self.tostr_vals.len() && !(self.tostr_vals[c as usize]).is_undef() {
                                 return self.tostr_vals[c as usize].clone();
                             }
                             String::from(match c {
@@ -4740,13 +6092,12 @@ impl Vm {
                                 _ => "Object",
                             })
                         }
-                    }
-                };
+                    };
                 if class >= 0 {
                     // the answer of a class is kept (a pinned string)
                     let v = self.pin_rc(Rc::new(format!("[object {}]", tag)));
                     while self.tostr_vals.len() <= class as usize {
-                        self.tostr_vals.push(Val::Undef);
+                        self.tostr_vals.push(Val::Undef());
                     }
                     self.tostr_vals[class as usize] = v.clone();
                     return v;
@@ -4755,12 +6106,12 @@ impl Vm {
             }
             NF_OP_TOLOCALE => {
                 let f = self.get(&this, A_TOSTRING);
-                self.call_fixed(f, this, 0, Val::Undef, Val::Undef, Val::Undef)
+                self.call_fixed(f, this, 0, Val::Undef(), Val::Undef(), Val::Undef())
             }
             NF_OP_VALUEOF => {
                 let o = self.to_object(&this);
                 if self.throwing {
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 Val::Obj(o)
             }
@@ -4769,7 +6120,7 @@ impl Vm {
                 let a2 = arg(&args, 2);
                 let items = self.array_like_to_vec(&a2);
                 if self.throwing {
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let t = arg(&args, 1);
                 self.call_value(a0, t, items)
@@ -4778,12 +6129,12 @@ impl Vm {
                 let nt = if args.len() > 2 { args[2].clone() } else { a0.clone() };
                 if !self.is_constructor(&a0) || !self.is_constructor(&nt) {
                     self.throw_type("Reflect.construct: target and newTarget must be constructors");
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let a1 = arg(&args, 1);
                 let items = self.array_like_to_vec(&a1);
                 if self.throwing {
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 self.construct(a0, items, nt)
             }
@@ -4791,7 +6142,7 @@ impl Vm {
                 let o = obj_of(&a0);
                 if o < 0 {
                     self.throw_type("Reflect.has called on non-object");
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 let k = arg(&args, 1);
                 Val::Bool(self.has_property(o, &k))
@@ -4801,7 +6152,7 @@ impl Vm {
                 let o = obj_of(&a0);
                 if o < 0 {
                     self.throw_type("Reflect.get called on non-object");
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 if args.len() > 2 {
                     // a getter sees the receiver
@@ -4817,6 +6168,27 @@ impl Vm {
             NF_REFLECT_SET => {
                 let k = arg(&args, 1);
                 let v = arg(&args, 2);
+                if !a0.is_obj() {
+                    self.throw_type("Reflect.set called on non-object");
+                    return Val::Undef();
+                }
+                if args.len() >= 4 {
+                    let r = arg(&args, 3);
+                    if obj_of(&r) != obj_of(&a0) {
+                        // another receiver: a plain store, or the prelude's
+                        // OrdinarySet
+                        if self.reflect_set_via(&a0, &k, &v, &r) {
+                            return Val::Bool(true);
+                        }
+                        if self.proxy_hooks < 0 {
+                            self.set_elem(&a0, &k, v);
+                            return Val::Bool(!self.throwing);
+                        }
+                        let hook = self.evecs[self.objs[self.proxy_hooks as usize].elems as usize].v[PH_ORDSET as usize].clone();
+                        let res = self.call_value(hook, Val::Undef(), vec![a0, k, v, r]);
+                        return Val::Bool(self.truthy_v(&res));
+                    }
+                }
                 self.set_elem(&a0, &k, v);
                 Val::Bool(!self.throwing)
             }
@@ -5090,7 +6462,7 @@ fn group_pairs(names: &Vec<String>, nidx: &Vec<int>, vals: &Vec<Val>) -> Vec<(St
             let mut v = vals[nidx[i] as usize].clone();
             let mut k: usize = i + 1;
             while k < names.len() {
-                if names[k].as_str() == names[i].as_str() && matches!(v, Val::Undef) {
+                if names[k].as_str() == names[i].as_str() && v.is_undef() {
                     v = vals[nidx[k] as usize].clone();
                 }
                 k += 1;
@@ -5124,14 +6496,14 @@ pub fn replace_plain(s: &str, pat: &str, rep: &str, all: bool) -> String {
     let mut last = 0usize;
     while let Some(p) = s[last..].find(pat) {
         let at = last + p;
-        out.push_str(&s[last..at]);
-        out.push_str(rep);
+        jsstr::push_js(&mut out, &s[last..at]);
+        jsstr::push_js(&mut out, rep);
         last = at + pat.len();
         if !all {
             break;
         }
     }
-    out.push_str(&s[last..]);
+    jsstr::push_js(&mut out, &s[last..]);
     out
 }
 
@@ -5145,7 +6517,7 @@ pub fn all_nums(v: &Vec<Val>) -> bool {
     let n = v.len();
     let mut i: usize = 0;
     while i < n {
-        if !matches!(v[i], Val::Num(_)) {
+        if !v[i].is_num() {
             return false;
         }
         i += 1;
@@ -5160,7 +6532,7 @@ pub fn num_merge_sort(v: &mut Vec<Val>, desc: bool) {
     let mut src: Vec<double> = Vec::with_capacity(n);
     let mut i0: usize = 0;
     while i0 < n {
-        if let Val::Num(x) = v[i0] {
+        if let Some(x) = v[i0].as_num() {
             src.push(x);
         }
         i0 += 1;
@@ -5203,6 +6575,10 @@ pub fn num_merge_sort(v: &mut Vec<Val>, desc: bool) {
         src = dst;
         dst = t;
         width *= 2;
+        if crate::builtins::time_up(n as int) {
+            // past the deadline: v as it was (Vm::check_expired)
+            return;
+        }
     }
     let mut i1: usize = 0;
     while i1 < n {
@@ -5346,7 +6722,7 @@ pub fn num_str_merge_sort(v: &mut Vec<Val>) {
     let mut keys: Vec<String> = Vec::with_capacity(n);
     let mut i0: usize = 0;
     while i0 < n {
-        if let Val::Num(x) = v[i0] {
+        if let Some(x) = v[i0].as_num() {
             keys.push(number_to_string(x));
         }
         i0 += 1;
@@ -5394,11 +6770,139 @@ pub fn num_str_merge_sort(v: &mut Vec<Val>) {
         src = dst;
         dst = t;
         width *= 2;
+        if crate::builtins::time_up(n as int) {
+            return;
+        }
     }
     let old: Vec<Val> = v.clone();
     let mut i2: usize = 0;
     while i2 < n {
         v[i2] = old[src[i2]];
         i2 += 1;
+    }
+}
+
+/// A regex's source as `RegExp.prototype.source` shows it: `/` and line
+/// terminators escaped, "(?:)" for an empty one.
+pub fn shown_source(s: &str) -> String {
+    if s.is_empty() {
+        String::from("(?:)")
+    } else {
+        s.replace("/", "\\/").replace("\\\\/", "\\/").replace("\n", "\\n").replace("\r", "\\r").replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
+    }
+}
+
+/// AdvanceStringIndex: past an empty match, by a whole surrogate pair in
+/// a unicode (u / v) regex.
+pub fn adv_index(units: &Vec<int>, i: int, unicode: bool) -> int {
+    if unicode && i + 1 < (units.len() as int) {
+        let c = units[i as usize];
+        let d = units[(i + 1) as usize];
+        if c >= 0xd800 && c <= 0xdbff && d >= 0xdc00 && d <= 0xdfff {
+            return i + 2;
+        }
+    }
+    i + 1
+}
+
+/// No byte 0xF4 in `t`: no code point from U+100000 on, so no lone
+/// surrogate stand-in (jsstr::LONE) either. Other targets: false (their
+/// strings are not UTF-8 text with stand-ins; split keeps its unit path).
+#[ranger::target(rust)]
+pub fn no_f4(t: &str) -> bool {
+    !t.as_bytes().contains(&0xF4u8)
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn no_f4(_t: &str) -> bool {
+    false
+}
+
+/// Whether JSON.stringify writes `t` between quotes as it is: no quote,
+/// backslash, control character or lone surrogate. Rust: by its bytes,
+/// eight at a time (a surrogate's stand-in starts with 0xF4, as do the
+/// last of the real characters, which then go the long way).
+#[ranger::target(rust)]
+pub fn json_plain(t: &str) -> bool {
+    const ONES: u64 = 0x0101010101010101;
+    const HIGH: u64 = 0x8080808080808080;
+    let b = t.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+    while i + 8 <= n {
+        let w = u64::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4], b[i + 5], b[i + 6], b[i + 7]]);
+        let q = w ^ (ONES * 0x22);
+        let s = w ^ (ONES * 0x5c);
+        let f = w ^ (ONES * 0xf4);
+        // a byte below 0x20, or one equal to the three: its high bit set
+        let bad = (w.wrapping_sub(ONES * 0x20) & !w) | (q.wrapping_sub(ONES) & !q) | (s.wrapping_sub(ONES) & !s) | (f.wrapping_sub(ONES) & !f);
+        if bad & HIGH != 0 {
+            return false;
+        }
+        i += 8;
+    }
+    while i < n {
+        let c = b[i];
+        if c < 0x20 || c == b'"' || c == b'\\' || c == 0xf4 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn json_plain(t: &str) -> bool {
+    for c in t.chars() {
+        // a lone surrogate (C#): lone_unit
+        if c == '"' || c == '\\' || (c as int) < 32 || jsstr::lone_unit(c as int) >= 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Vm::json_tokens's kinds of token
+pub const JT_NULL: int = 0;
+pub const JT_FALSE: int = 1;
+pub const JT_TRUE: int = 2;
+/// a number: JsonTokens.num
+pub const JT_NUM: int = 3;
+/// a string: JsonTokens.text[arg]
+pub const JT_STR: int = 4;
+/// an object's start; its members are a JT_KEY and a value each, up to JT_END
+pub const JT_OBJ: int = 5;
+/// a member's name: arg >= 0 the atom (Vm.atom_names[arg]), else
+/// JsonTokens.text[-1 - arg]
+pub const JT_KEY: int = 6;
+/// an array's start; its items up to JT_END
+pub const JT_ARR: int = 7;
+pub const JT_END: int = 8;
+
+/// What Vm::json_tokens makes: one entry per token in kind, num and arg
+/// (the token kinds JT_*), strings in text.
+pub struct JsonTokens {
+    pub kind: Vec<int>,
+    pub num: Vec<double>,
+    pub arg: Vec<int>,
+    pub text: Vec<String>,
+}
+
+impl JsonTokens {
+    pub fn new() -> JsonTokens {
+        JsonTokens { kind: Vec::new(), num: Vec::new(), arg: Vec::new(), text: Vec::new() }
+    }
+
+    pub fn clear(&mut self) {
+        self.kind.clear();
+        self.num.clear();
+        self.arg.clear();
+        self.text.clear();
+    }
+
+    pub fn push(&mut self, k: int, n: double, a: int) {
+        self.kind.push(k);
+        self.num.push(n);
+        self.arg.push(a);
     }
 }

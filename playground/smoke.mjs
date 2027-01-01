@@ -22,6 +22,13 @@
 // to an iframe (freeze there, thaw here), start a new picture on a zoom (click,
 // wheel, + button) and a drag, go on
 // after a freeze and a thaw, and answer "Fetch results".
+//
+// --jetstream[=names] runs the JetStream 3 tab instead (see runJetStream).
+//
+// --travel opens the travelling-engine demo (travel/): every snapshot case
+// has to restore, a collected engine has to be smaller than one that only
+// asked for gc(), and the three ways of the query (engine moves, data moves,
+// map-reduce) have to give the same answer.
 
 import fs from "node:fs";
 import http from "node:http";
@@ -30,10 +37,15 @@ import { fileURLToPath } from "node:url";
 
 const DIST = path.join(path.dirname(fileURLToPath(import.meta.url)), "dist");
 const shot = (process.argv.find((a) => a.startsWith("--shot=")) || "").slice(7);
-const EXPECTED_GAPS = {};
+// Porffor compiles only a subset of JS: no writes to a captured variable, no
+// super getters (0.61)
+const EXPECTED_GAPS = { porffor: ["closures", "classes", "Map/Set"] };
 const zoo = (process.argv.find((a) => a.startsWith("--zoo=")) || "").slice(6);
 const evgDemo = process.argv.includes("--evg");
 const sandboxDemo = process.argv.includes("--sandbox");
+const travelDemo = process.argv.includes("--travel");
+const js3 = (process.argv.find((a) => a.startsWith("--jetstream")) || "").replace(/^--jetstream=?/, "");
+const js3On = process.argv.some((a) => a.startsWith("--jetstream"));
 
 const TYPES = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".json": "application/json", ".wasm": "application/wasm" };
 const server = http.createServer((req, res) => {
@@ -61,9 +73,11 @@ page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
 
 if (evgDemo) await runEvg();
 if (sandboxDemo) await runSandbox();
+if (travelDemo) await runTravel();
 await page.goto(url);
 await page.waitForSelector(".engine");
 if (zoo) await runZoo();
+if (js3On) await runJetStream();
 // every engine in the build, the optional ones too
 for (const box of await page.$$(".engine input")) if (!(await box.isDisabled())) await box.setChecked(true);
 await page.selectOption("#scale", process.env.SCALE || "1");
@@ -287,4 +301,62 @@ async function runSandbox() {
   await browser.close();
   server.close();
   process.exit(bad.length ? 1 : 0);
+}
+
+async function runTravel() {
+  await page.goto(url + "travel/");
+  await page.waitForFunction(() => window.travelDemo);
+  const problems = [];
+  const bench = await page.evaluate(() => window.travelDemo.runBench());
+  for (const r of bench) console.log(`${r.name.padEnd(40)} ${(r.text / 1024).toFixed(0).padStart(7)} KB ${(r.gz / 1024).toFixed(0).padStart(6)} KB gz  take ${r.take.toFixed(1).padStart(6)} ms  restore ${r.restore.toFixed(1).padStart(6)} ms`);
+  const by = Object.fromEntries(bench.map((r) => [r.id, r]));
+  if (!(by.collected.text < by.dropped.text / 2)) problems.push(`collecting did not drop the rows: ${by.collected.text} vs ${by.dropped.text} bytes`);
+  if (!(by.rows200.text > by.rows50.text)) problems.push("more rows did not make a larger snapshot");
+  for (const key of ["region", "customer"]) {
+    const q = await page.evaluate((key) => window.travelDemo.runQuery({ shards: 3, rows: 20000, key }), key);
+    for (const w of ["A", "B", "C"]) console.log(`${key.padEnd(9)} ${w}: moved ${(q[w].gz / 1024).toFixed(1)} KB gz, work ${q[w].work.toFixed(0)} ms, wall ${q[w].wall.toFixed(0)} ms -> ${q[w].summary}`);
+    if (!(q.A.summary === q.B.summary && q.B.summary === q.C.summary)) problems.push(`${key}: the three ways disagree`);
+    if (!/ n=[1-9]/.test(q.A.summary)) problems.push(`${key}: no rows counted: ${q.A.summary}`);
+  }
+  if (shot) await page.screenshot({ path: shot, fullPage: true });
+  const bad = [...errors, ...problems];
+  if (bad.length) console.log("errors:\n" + bad.join("\n"));
+  await browser.close();
+  server.close();
+  process.exit(bad.length ? 1 : 0);
+}
+
+// --jetstream[=a,b,...] runs the JetStream 3 tab on a few benchmarks (default
+// a small set, one iteration) in the browser's engine and ENGINES (default
+// cerxes-wasm): the browser has to score every one; the other engines'
+// scores and failures are printed.
+async function runJetStream() {
+  const want = (process.env.ENGINES || "cerxes-wasm").split(",");
+  const m = JSON.parse(fs.readFileSync(path.join(DIST, "engines.json"), "utf8"));
+  const boxes = await page.$$(".engine input");
+  for (let i = 0; i < boxes.length; i++) if (!(await boxes[i].isDisabled())) await boxes[i].setChecked(want.includes(m.engines[i].id));
+  await page.click("#tab-js3");
+  await page.waitForSelector("#js3-list input", { state: "attached" });
+  const only = (js3 || "richards,delta-blue,doxbee-async,hash-map,proxy-vue,Sunspider").split(",");
+  await page.click("#js3-list-summary");
+  await page.click("#js3-none");
+  for (const name of only) await page.setChecked(`#js3-list input[data-b="${name}"]`, true);
+  await page.selectOption("#js3-iter", process.env.JS3_ITER || "1");
+  await page.click("#js3-clear");
+  await page.click("#js3-run");
+  await page.waitForFunction(() => /^(done|stopped)$/.test(document.getElementById("js3-status").textContent), null, { timeout: 30 * 60 * 1000 });
+  const rows = await page.evaluate(() => {
+    const t = document.getElementById("js3-table");
+    const heads = [...t.querySelectorAll("thead th")].map((th) => th.textContent);
+    return [heads, ...[...t.querySelectorAll("tbody tr:not(.member)")].map((tr) => [...tr.children].map((td) => td.textContent + (td.className === "err" ? " [" + td.title + "]" : "")))];
+  });
+  let bad = 0;
+  for (const r of rows) console.log(r.map((c, i) => (i ? c.slice(0, 70).padStart(24) : c.padEnd(28))).join(""));
+  for (const r of rows.slice(2)) if (only.includes(r[0]) && !(parseFloat(r[1]) > 0)) (bad++, console.log("FAIL the browser did not score " + r[0] + ": " + r[1]));
+  if (shot) await page.screenshot({ path: shot, fullPage: true });
+  if (errors.length) (console.log("page errors:\n  " + errors.join("\n  ")), (bad += errors.length));
+  await browser.close();
+  server.close();
+  console.log(bad ? `${bad} problem(s)` : "ALL PASS");
+  process.exit(bad ? 1 : 0);
 }

@@ -10,6 +10,9 @@
 use ranger::prelude::*;
 
 const R_EMPTY: int = 0;
+/// The deepest group nesting a pattern may have: deeper, it is a
+/// SyntaxError rather than a stack overflow in the passes that recurse.
+const MAX_NESTING: int = 1000;
 const R_CHAR: int = 1;
 const R_ANY: int = 2;
 const R_CLASS: int = 3;
@@ -50,6 +53,19 @@ const I_CLEAR: int = 17;
 /// I_ANYNL), any number of times (b 1 greedy, 0 lazy), then pc + 2: one
 /// backtrack entry for the whole run, not one per unit
 const I_STAR: int = 18;
+/// a counted loop's head (`x{min,max}` too big to write out): a is the
+/// count register, b the pc after the loop; the next instruction is an
+/// I_CNTDATA with min in a, max in b (-1: no bound). Count < min: the body
+/// (pc + 2); count == max: b; else both, the body first when greedy.
+const I_CNTBR: int = 19;
+const I_CNTBR_LAZY: int = 20;
+const I_CNTDATA: int = 21;
+/// regs[a] = 0 (a counted loop starts)
+const I_CNTSET: int = 22;
+/// the end of a counted loop's body: fails when the iteration was an
+/// optional one (count >= b's I_CNTDATA min) that matched nothing
+/// (regs[b] still the position it started at), else regs[a] += 1
+const I_CNTINC: int = 23;
 
 struct RNode {
     kind: int,
@@ -99,9 +115,137 @@ pub struct Regex {
     fhi: bool,
     /// cmap[class * 256 + ic * 128 + u]: class_has for an ASCII unit u
     cmap: Vec<bool>,
+    /// units every match holds, starting lit_min..=lit_max units after
+    /// the match's start (lit_max -1: no bound); empty when none is known.
+    /// exec skips ahead to where the next one could start a match
+    lit: Vec<int>,
+    lit_min: int,
+    lit_max: int,
+    /// every match starts at a `^`: 1 one that matches only at the input's
+    /// start, 2 one that may also match after a line terminator (`m`);
+    /// 0 when a match can start anywhere. exec tries no other start
+    anchor: int,
+}
+
+/// What req_lit knows of a node: its width in units (max -1: no bound)
+/// and the longest literal every match of it holds, at lmin..=lmax units
+/// from its start.
+struct LitInfo {
+    min: int,
+    max: int,
+    lit: Vec<int>,
+    lmin: int,
+    lmax: int,
+}
+
+fn add_w(a: int, b: int) -> int {
+    if a < 0 || b < 0 {
+        -1
+    } else {
+        a + b
+    }
+}
+
+/// LitInfo of node n (ic: case-insensitive here; uni: units of a code
+/// point may be two).
+fn req_lit(p: &RParser, n: int, ic: bool, uni: bool) -> LitInfo {
+    let nd = &p.nodes[n as usize];
+    let k = nd.kind;
+    let cw = if uni { 2 } else { 1 };
+    if k == R_CHAR {
+        let w = if nd.c > 0xffff { 2 } else { 1 };
+        let mut lit: Vec<int> = Vec::new();
+        if !ic && nd.c < 0xd800 {
+            lit.push(nd.c);
+        }
+        return LitInfo { min: w, max: w, lit: lit, lmin: 0, lmax: 0 };
+    }
+    if k == R_ANY || k == R_CLASS {
+        return LitInfo { min: 1, max: cw, lit: Vec::new(), lmin: 0, lmax: 0 };
+    }
+    if k == R_EMPTY || k == R_BOL || k == R_EOL || k == R_WORDB || k == R_NWORDB || k == R_LOOK {
+        return LitInfo { min: 0, max: 0, lit: Vec::new(), lmin: 0, lmax: 0 };
+    }
+    if k == R_GROUP {
+        return req_lit(p, nd.list[0], ic, uni);
+    }
+    if k == R_MODS {
+        let add = nd.c & 7;
+        let remove = (nd.c >> 3) & 7;
+        let ic2 = if (add & 1) != 0 { true } else if (remove & 1) != 0 { false } else { ic };
+        return req_lit(p, nd.list[0], ic2, uni);
+    }
+    if k == R_SEQ {
+        let mut out = LitInfo { min: 0, max: 0, lit: Vec::new(), lmin: 0, lmax: 0 };
+        // the run of characters being read, and where it started
+        let mut run: Vec<int> = Vec::new();
+        let mut rmin: int = 0;
+        let mut rmax: int = 0;
+        for x in nd.list.iter() {
+            let c = req_lit(p, *x, ic, uni);
+            let one = c.min == 1 && c.max == 1 && c.lit.len() == 1;
+            if one {
+                if run.is_empty() {
+                    rmin = out.min;
+                    rmax = out.max;
+                }
+                run.push(c.lit[0]);
+            } else {
+                if run.len() > out.lit.len() {
+                    out.lit = run.clone();
+                    out.lmin = rmin;
+                    out.lmax = rmax;
+                }
+                run.clear();
+                if c.lit.len() > out.lit.len() {
+                    out.lit = c.lit.clone();
+                    out.lmin = out.min + c.lmin;
+                    out.lmax = add_w(out.max, c.lmax);
+                }
+            }
+            out.min += c.min;
+            out.max = add_w(out.max, c.max);
+        }
+        if run.len() > out.lit.len() {
+            out.lit = run;
+            out.lmin = rmin;
+            out.lmax = rmax;
+        }
+        return out;
+    }
+    if k == R_ALT {
+        let mut out = LitInfo { min: -1, max: 0, lit: Vec::new(), lmin: 0, lmax: 0 };
+        for x in nd.list.iter() {
+            let c = req_lit(p, *x, ic, uni);
+            if out.min < 0 || c.min < out.min {
+                out.min = c.min;
+            }
+            if out.max >= 0 && (c.max < 0 || c.max > out.max) {
+                out.max = c.max;
+            }
+        }
+        if out.min < 0 {
+            out.min = 0;
+        }
+        return out;
+    }
+    if k == R_REPEAT {
+        let c = req_lit(p, nd.list[0], ic, uni);
+        let min = nd.min * c.min;
+        let max = if nd.max < 0 || c.max < 0 { -1 } else { nd.max * c.max };
+        if nd.min >= 1 {
+            // the first iteration's literal
+            return LitInfo { min: min, max: max, lit: c.lit, lmin: c.lmin, lmax: c.lmax };
+        }
+        return LitInfo { min: min, max: max, lit: Vec::new(), lmin: 0, lmax: 0 };
+    }
+    // back references: any width
+    LitInfo { min: 0, max: -1, lit: Vec::new(), lmin: 0, lmax: 0 }
 }
 
 struct RParser {
+    /// how deep `[` classes are nested (the v flag), MAX_NESTING at most
+    class_depth: int,
     src: Vec<int>,
     pos: int,
     nodes: Vec<RNode>,
@@ -265,6 +409,11 @@ impl RParser {
     }
 
     fn disjunction(&mut self) -> int {
+        if (self.alt_path.len() as int) > 2 * MAX_NESTING {
+            // the parser and every pass over the tree recurse on groups
+            self.fail("Invalid regular expression: too deeply nested");
+            return self.node(R_EMPTY);
+        }
         let id = self.ndisj;
         self.ndisj += 1;
         self.alt_path.push(id);
@@ -1070,6 +1219,17 @@ impl RParser {
     /// A v-mode class at its `[`: operands joined by union, `&&` or `--`,
     /// classes nested; the (normalized) ranges it matches.
     fn class_v(&mut self) -> Vec<int> {
+        if self.class_depth >= MAX_NESTING {
+            self.fail("Invalid regular expression: too deeply nested");
+            return Vec::new();
+        }
+        self.class_depth += 1;
+        let r = self.class_v_inner();
+        self.class_depth -= 1;
+        r
+    }
+
+    fn class_v_inner(&mut self) -> Vec<int> {
         self.pos += 1;
         let mut neg = false;
         if self.cur() == 94 {
@@ -1509,6 +1669,36 @@ impl Gen {
             let mut lo: int = -1;
             let mut hi: int = -1;
             cap_range(p, inner, &mut lo, &mut hi);
+            // written out the repetition takes max (or min) copies of the
+            // body: past a few hundred instructions (`(a{0,1000}){0,1000}`
+            // would be a million) it becomes a loop with a count register
+            let copies = if max > min { max } else { min };
+            if copies > 4 {
+                let mark = self.code.len();
+                let nregs0 = self.nregs;
+                self.gen(p, inner, flags, backward);
+                let body_len = (self.code.len() - mark) as int + 2;
+                self.code.truncate(mark);
+                self.nregs = nregs0;
+                if body_len * copies > 512 {
+                    let cnt = self.nregs;
+                    let at = self.nregs + 1;
+                    self.nregs += 2;
+                    self.emit(I_CNTSET, cnt, 0);
+                    let head = self.emit(if greedy { I_CNTBR } else { I_CNTBR_LAZY }, cnt, 0);
+                    self.emit(I_CNTDATA, min, max);
+                    self.emit(I_SETPOS, at, 0);
+                    if lo >= 0 {
+                        self.emit(I_CLEAR, lo * 2, hi * 2 + 1);
+                    }
+                    self.gen(p, inner, flags, backward);
+                    self.emit(I_CNTINC, cnt, at);
+                    self.emit(I_JMP, head, 0);
+                    let end = self.code.len() as int;
+                    self.code[head as usize].b = end;
+                    return;
+                }
+            }
             let mut i = 0;
             while i < min {
                 if lo >= 0 {
@@ -1716,6 +1906,10 @@ fn new_regex() -> Regex {
         fset: Vec::new(),
         fhi: false,
         cmap: Vec::new(),
+        lit: Vec::new(),
+        lit_min: 0,
+        lit_max: 0,
+        anchor: 0,
     }
 }
 
@@ -1810,6 +2004,7 @@ fn empty_parser() -> RParser {
         name_index: Vec::new(),
         name_paths: Vec::new(),
         alt_path: Vec::new(),
+        class_depth: 0,
         ndisj: 0,
         has_names: false,
         refs: Vec::new(),
@@ -2046,12 +2241,24 @@ pub fn compile(pattern: &str, flags: &str) -> Regex {
     }
     re.code = g.code;
     re.nregs = g.nregs;
+    if !re.sticky && !re.unicode_sets {
+        let li = req_lit(&p, root, re.ignore_case, re.unicode);
+        // one unit right at the start is `first` already
+        if li.lit.len() >= 2 || (li.lit.len() == 1 && !(li.lmin == 0 && li.lmax == 0)) {
+            re.lit = li.lit;
+            re.lit_min = li.lmin;
+            re.lit_max = li.lmax;
+        }
+    }
     re.classes = p.classes;
     re.ngroups = p.ngroups;
     re.names = p.names;
     re.name_index = p.name_index;
     if re.first < 0 && !re.sticky {
         re.start_set();
+    }
+    if !re.sticky {
+        re.anchor = re.start_anchor();
     }
     re.class_maps();
     re
@@ -2123,7 +2330,10 @@ impl Regex {
                 work.push(pc + 2);
             } else if ins.op == I_JMP {
                 work.push(ins.a);
-            } else if ins.op == I_SAVE || ins.op == I_CLEAR || ins.op == I_SETPOS || ins.op == I_CHKPOS || ins.op == I_BOL || ins.op == I_EOL || ins.op == I_WORDB || ins.op == I_NWORDB {
+            } else if ins.op == I_CNTBR || ins.op == I_CNTBR_LAZY {
+                work.push(pc + 2);
+                work.push(ins.b);
+            } else if ins.op == I_SAVE || ins.op == I_CLEAR || ins.op == I_SETPOS || ins.op == I_CHKPOS || ins.op == I_CNTSET || ins.op == I_CNTINC || ins.op == I_BOL || ins.op == I_EOL || ins.op == I_WORDB || ins.op == I_NWORDB {
                 // nothing consumed: what follows starts the match
                 work.push(pc + 1);
             } else {
@@ -2133,6 +2343,55 @@ impl Regex {
         }
         self.fset = set;
         self.fhi = hi;
+    }
+
+    /// anchor: whether every path from the start meets a `^` before it
+    /// consumes a unit or matches, and whether any of them is multiline.
+    fn start_anchor(&self) -> int {
+        let mut seen: Vec<bool> = Vec::new();
+        let mut j: usize = 0;
+        while j < self.code.len() {
+            seen.push(false);
+            j += 1;
+        }
+        let mut multi = false;
+        let mut work: Vec<int> = Vec::new();
+        work.push(1);
+        while !work.is_empty() {
+            let pc = work.pop().unwrap();
+            if pc < 0 || pc as usize >= self.code.len() {
+                return 0;
+            }
+            if seen[pc as usize] {
+                continue;
+            }
+            seen[pc as usize] = true;
+            let ins = self.code[pc as usize];
+            if ins.op == I_BOL {
+                if ins.a != 0 {
+                    multi = true;
+                }
+            } else if ins.op == I_SPLIT {
+                work.push(ins.a);
+                work.push(ins.b);
+            } else if ins.op == I_JMP {
+                work.push(ins.a);
+            } else if ins.op == I_CNTBR || ins.op == I_CNTBR_LAZY {
+                work.push(pc + 2);
+                work.push(ins.b);
+            } else if ins.op == I_SAVE || ins.op == I_CLEAR || ins.op == I_SETPOS || ins.op == I_CHKPOS || ins.op == I_CNTSET || ins.op == I_CNTINC {
+                work.push(pc + 1);
+            } else {
+                // a unit consumed, an assertion, a lookaround or the match
+                // before any `^`: a match may start anywhere
+                return 0;
+            }
+        }
+        if multi {
+            2
+        } else {
+            1
+        }
     }
 
     /// cmap from the classes
@@ -2213,6 +2472,17 @@ impl Regex {
         }
     }
 
+    /// Whether `pos` is between the two units of a surrogate pair.
+    #[inline]
+    fn mid_pair(&self, input: &Vec<int>, lo: int, pos: int) -> bool {
+        if pos <= lo || pos >= input.len() as int {
+            return false;
+        }
+        let d = input[pos as usize];
+        let c = input[(pos - 1) as usize];
+        d >= 0xdc00 && d <= 0xdfff && c >= 0xd800 && c <= 0xdbff
+    }
+
     /// The code point at `pos` (a surrogate pair is one under /u) and its
     /// width in units.
     fn unit_at(&self, input: &Vec<int>, pos: int, n: int) -> (int, int) {
@@ -2226,9 +2496,22 @@ impl Regex {
         (c, 1)
     }
 
+    /// The character ending at `pos` (going right to left) and its width:
+    /// under /u a surrogate pair is one code point, as unit_at reads it.
+    fn unit_before(&self, input: &Vec<int>, lo: int, pos: int) -> (int, int) {
+        let d = input[(pos - 1) as usize];
+        if self.unicode && d >= 0xdc00 && d <= 0xdfff && pos >= lo + 2 {
+            let c = input[(pos - 2) as usize];
+            if c >= 0xd800 && c <= 0xdbff {
+                return (0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00), 2);
+            }
+        }
+        (d, 1)
+    }
+
     /// Runs the program from `pc` at `start`; answers the end position or
     /// -1. `back` runs it right to left (lookbehind).
-    fn run(&self, input: &Vec<int>, start: int, pc0: int, caps: &mut Vec<int>, regs: &mut Vec<int>, back: bool, stack: &mut Vec<(int, int, int)>) -> int {
+    fn run(&self, input: &Vec<int>, lo: int, start: int, pc0: int, caps: &mut Vec<int>, regs: &mut Vec<int>, back: bool, stack: &mut Vec<(int, int, int)>) -> int {
         let n = input.len() as int;
         // the backtrack entries of this run sit above base: a lookaround's
         // run shares the list and leaves it as it found it
@@ -2236,14 +2519,17 @@ impl Regex {
         let mut pc = pc0;
         let mut pos = start;
         let mut steps: int = 0;
+        let mut backs: int = 0;
+        let limit = crate::builtins::regex_limit();
         loop {
             let ins = self.code[pc as usize];
             let mut ok = true;
             match ins.op {
                 I_CHAR => {
                     if back {
-                        if pos > 0 && self.eq(input[(pos - 1) as usize], ins.a, ins.b != 0) {
-                            pos -= 1;
+                        let (c, w) = if pos > lo { self.unit_before(input, lo, pos) } else { (-1, 0) };
+                        if pos > lo && self.eq(c, ins.a, ins.b != 0) {
+                            pos -= w;
                             pc += 1;
                         } else {
                             ok = false;
@@ -2262,8 +2548,9 @@ impl Regex {
                 }
                 I_ANY | I_ANYNL => {
                     if back {
-                        if pos > 0 && (ins.op == I_ANYNL || !is_line_term(input[(pos - 1) as usize])) {
-                            pos -= 1;
+                        let (c, w) = if pos > lo { self.unit_before(input, lo, pos) } else { (-1, 0) };
+                        if pos > lo && (ins.op == I_ANYNL || !is_line_term(c)) {
+                            pos -= w;
                             pc += 1;
                         } else {
                             ok = false;
@@ -2282,8 +2569,9 @@ impl Regex {
                 }
                 I_CLASS => {
                     if back {
-                        if pos > 0 && self.class_has(ins.a, input[(pos - 1) as usize], ins.b != 0) {
-                            pos -= 1;
+                        let (c, w) = if pos > lo { self.unit_before(input, lo, pos) } else { (-1, 0) };
+                        if pos > lo && self.class_has(ins.a, c, ins.b != 0) {
+                            pos -= w;
                             pc += 1;
                         } else {
                             ok = false;
@@ -2302,7 +2590,7 @@ impl Regex {
                 }
                 I_STAR => {
                     steps += 1;
-                    if steps > 50000000 {
+                    if rx_stop(steps, stack.len() as int) {
                         stack.truncate(base);
                         return -1;
                     }
@@ -2327,9 +2615,9 @@ impl Regex {
                 }
                 I_SPLIT => {
                     // a run without splits ends (no loop goes back without
-                    // one): the step budget is counted here
+                    // one): the clock is looked at from here
                     steps += 1;
-                    if steps > 50000000 {
+                    if rx_stop(steps, stack.len() as int) {
                         stack.truncate(base);
                         return -1;
                     }
@@ -2360,6 +2648,43 @@ impl Regex {
                     regs[ins.a as usize] = pos;
                     pc += 1;
                 }
+                I_CNTSET => {
+                    stack.push((2, ins.a, regs[ins.a as usize]));
+                    regs[ins.a as usize] = 0;
+                    pc += 1;
+                }
+                I_CNTBR | I_CNTBR_LAZY => {
+                    steps += 1;
+                    if rx_stop(steps, stack.len() as int) {
+                        stack.truncate(base);
+                        return -1;
+                    }
+                    let c = regs[ins.a as usize];
+                    let d = self.code[(pc + 1) as usize];
+                    if d.b >= 0 && c >= d.b {
+                        pc = ins.b;
+                    } else if c < d.a {
+                        pc += 2;
+                    } else if ins.op == I_CNTBR {
+                        stack.push((0, ins.b, pos));
+                        pc += 2;
+                    } else {
+                        stack.push((0, pc + 2, pos));
+                        pc = ins.b;
+                    }
+                }
+                I_CNTINC => {
+                    let c = regs[ins.a as usize];
+                    let head = self.code[(pc + 1) as usize].a;
+                    let min = self.code[(head + 1) as usize].a;
+                    if c >= min && regs[ins.b as usize] == pos {
+                        ok = false;
+                    } else {
+                        stack.push((2, ins.a, c));
+                        regs[ins.a as usize] = c + 1;
+                        pc += 1;
+                    }
+                }
                 I_CHKPOS => {
                     if regs[ins.a as usize] == pos {
                         ok = false;
@@ -2368,7 +2693,7 @@ impl Regex {
                     }
                 }
                 I_BOL => {
-                    if pos == 0 || (ins.a != 0 && is_line_term(input[(pos - 1) as usize])) {
+                    if pos == lo || (ins.a != 0 && is_line_term(input[(pos - 1) as usize])) {
                         pc += 1;
                     } else {
                         ok = false;
@@ -2382,7 +2707,7 @@ impl Regex {
                     }
                 }
                 I_WORDB | I_NWORDB => {
-                    let a = pos > 0 && self.word_at(input, pos - 1);
+                    let a = pos > lo && self.word_at(input, pos - 1);
                     let b = pos < n && self.word_at(input, pos);
                     let at = a != b;
                     if (ins.op == I_WORDB) == at {
@@ -2399,7 +2724,7 @@ impl Regex {
                     } else {
                         let len = e - s;
                         if (ins.b & 1) == 1 {
-                            if pos - len < 0 {
+                            if pos - len < lo {
                                 ok = false;
                             } else {
                                 let mut k: int = 0;
@@ -2438,7 +2763,7 @@ impl Regex {
                     let neg = (kind & 1) == 1;
                     let behind = kind >= 2;
                     let saved = caps.clone();
-                    let r = self.run(input, pos, ins.b, caps, regs, behind, stack);
+                    let r = self.run(input, lo, pos, ins.b, caps, regs, behind, stack);
                     let hit = r >= 0;
                     if hit == neg {
                         // failed: undo what the lookaround captured
@@ -2477,7 +2802,14 @@ impl Regex {
                 }
             }
             if !ok {
-                // backtrack
+                // backtrack: the budget counts these (a match that never
+                // goes back, however long, does not use it up)
+                backs += 1;
+                if (backs as double) > limit {
+                    crate::builtins::regex_over();
+                    stack.truncate(base);
+                    return -1;
+                }
                 loop {
                     if stack.len() == base {
                         return -1;
@@ -2523,11 +2855,54 @@ impl Regex {
 
     /// Searches from `start`: the capture positions (start, end pairs; -1
     /// for unset), or an empty vector when there is no match.
+    /// Where `lit` occurs first at or after `from`, -1 when it does not.
+    fn find_lit(&self, input: &Vec<int>, from: int) -> int {
+        let n = input.len() as int;
+        let m = self.lit.len() as int;
+        let c0 = self.lit[0];
+        let mut i = if from < 0 { 0 } else { from };
+        while i + m <= n {
+            if input[i as usize] == c0 {
+                let mut j: int = 1;
+                while j < m && input[(i + j) as usize] == self.lit[j as usize] {
+                    j += 1;
+                }
+                if j == m {
+                    return i;
+                }
+            }
+            i += 1;
+        }
+        -1
+    }
+
     pub fn exec(&self, input: &Vec<int>, start: int) -> Vec<int> {
+        let mut regs: Vec<int> = Vec::new();
+        let mut stack: Vec<(int, int, int)> = Vec::new();
+        self.exec_in(input, start, &mut regs, &mut stack)
+    }
+
+    /// exec with the register and backtrack buffers of the caller (Vm keeps
+    /// them between calls, RegExp.prototype.exec): two fewer allocations
+    /// for each exec of a short match
+    pub fn exec_in(&self, input: &Vec<int>, start: int, regs: &mut Vec<int>, stack: &mut Vec<(int, int, int)>) -> Vec<int> {
+        self.exec_at(input, 0, start, regs, stack)
+    }
+
+    /// exec_in over the units of input from `lo` on (the text is
+    /// input[lo..], a later part of a text whose units the caller holds);
+    /// `start` and the positions answered count from 0 of input.
+    pub fn exec_at(&self, input: &Vec<int>, lo: int, start: int, regs: &mut Vec<int>, stack: &mut Vec<(int, int, int)>) -> Vec<int> {
+        if crate::builtins::regex_stopped() {
+            // an attempt ran out of steps or time: no more tries until
+            // Vm::rx_after has thrown
+            return Vec::new();
+        }
         let n = input.len() as int;
         let mut s = start;
         let ncap = ((self.ngroups + 1) * 2) as usize;
-        let mut regs: Vec<int> = Vec::new();
+        regs.clear();
+        stack.clear();
         let mut r: int = 0;
         while r < self.nregs {
             regs.push(-1);
@@ -2536,9 +2911,60 @@ impl Regex {
         // one capture list for every start: a failed try leaves it to be
         // cleared, not dropped
         let mut caps: Vec<int> = Vec::with_capacity(ncap);
-        let mut stack: Vec<(int, int, int)> = Vec::new();
+        // where lit was found last (-1: not looked for yet)
+        let mut lp: int = -1;
+        if self.anchor == 1 && s > lo {
+            // `^` matches only at 0
+            return Vec::new();
+        }
+        // under /u a start between a pair's two units is the pair's start,
+        // as V8 reads lastIndex there
+        if self.unicode && self.mid_pair(input, lo, s) {
+            s -= 1;
+        }
         while s <= n {
-            if self.first >= 0 && !self.sticky {
+            if self.anchor == 2 && s > lo && !is_line_term(input[(s - 1) as usize]) {
+                // a multiline `^`: the next start after a line terminator
+                while s < n && !is_line_term(input[s as usize]) {
+                    s += 1;
+                }
+                s += 1;
+                if s > n {
+                    break;
+                }
+            }
+            // a match that can only start here (`^`, sticky): no scan for
+            // where one could start
+            let here = self.sticky || self.anchor == 1;
+            if here {
+                if self.first >= 0 && (s >= n || input[s as usize] != self.first) {
+                    return Vec::new();
+                }
+                if self.first < 0 && !self.fset.is_empty() {
+                    let ok = if s >= n {
+                        false
+                    } else {
+                        let u = input[s as usize];
+                        if u < 128 { self.fset[u as usize] } else { self.fhi }
+                    };
+                    if !ok {
+                        return Vec::new();
+                    }
+                }
+            } else if !self.lit.is_empty() {
+                if lp < s + self.lit_min {
+                    lp = self.find_lit(input, s + self.lit_min);
+                    if lp < 0 {
+                        return Vec::new();
+                    }
+                }
+                if self.lit_max >= 0 && lp - self.lit_max > s {
+                    s = lp - self.lit_max;
+                }
+            }
+            if here {
+                // (checked above)
+            } else if self.first >= 0 {
                 while s < n && input[s as usize] != self.first {
                     s += 1;
                 }
@@ -2558,17 +2984,26 @@ impl Regex {
                     return Vec::new();
                 }
             }
+            if self.unicode && self.mid_pair(input, lo, s) {
+                // under /u no match starts inside a surrogate pair (the
+                // scans above step by units)
+                if self.sticky || self.anchor == 1 {
+                    break;
+                }
+                s += 1;
+                continue;
+            }
             caps.clear();
             let mut i: usize = 0;
             while i < ncap {
                 caps.push(-1);
                 i += 1;
             }
-            let e = self.run(input, s, 0, &mut caps, &mut regs, false, &mut stack);
+            let e = self.run(input, lo, s, 0, &mut caps, regs, false, stack);
             if e >= 0 {
                 return caps;
             }
-            if self.sticky {
+            if self.sticky || self.anchor == 1 {
                 break;
             }
             s += 1;
@@ -2871,4 +3306,22 @@ pub fn id_wide(c: char, start: bool) -> bool {
     } else {
         (c.is_alphanumeric() && c != '\u{2e2f}') || c == '\u{200c}' || c == '\u{200d}'
     }
+}
+
+/// The most backtrack entries one match keeps (24 bytes each: 384 MB).
+const RX_STACK_MAX: int = 16000000;
+
+/// A match attempt is to stop: every 16384 steps, past the deadline, or
+/// with a backtrack list past RX_STACK_MAX (`/(){999999999}/` asked for
+/// 3 GB; a RangeError now, as the backtracking budget gives: Hermes
+/// regexp-exec-fast-path).
+fn rx_stop(steps: int, depth: int) -> bool {
+    if (steps & 16383) != 0 {
+        return false;
+    }
+    if depth > RX_STACK_MAX {
+        crate::builtins::regex_over();
+        return true;
+    }
+    crate::builtins::regex_time(steps)
 }

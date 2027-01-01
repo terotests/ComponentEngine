@@ -6,6 +6,7 @@
 
 use ranger::prelude::*;
 
+use std::rc::Rc;
 use crate::compiler;
 use crate::parser;
 use crate::value::*;
@@ -64,21 +65,21 @@ impl Vm {
         self.add_prop(gf, A_PROTOTYPE, Val::Obj(gfp), P_HIDDEN | P_READONLY | P_FIXED);
         self.add_prop(gfp, A_CONSTRUCTOR, Val::Obj(gf), P_HIDDEN | P_READONLY);
         let fc = self.get_obj(self.global, self.atom_lookup("Function"), &Val::Obj(self.global));
-        if let Val::Obj(f) = fc {
+        if let Some(f) = fc.as_obj() {
             self.put_proto(gf, f);
         }
         let agfp = self.async_generator_function_proto;
         let agf = self.native_fn("AsyncGeneratorFunction", NF_ASYNC_GENERATOR_FUNCTION, 1);
         self.add_prop(agf, A_PROTOTYPE, Val::Obj(agfp), P_HIDDEN | P_READONLY | P_FIXED);
         self.add_prop(agfp, A_CONSTRUCTOR, Val::Obj(agf), P_HIDDEN | P_READONLY);
-        if let Val::Obj(f) = fc {
+        if let Some(f) = fc.as_obj() {
             self.put_proto(agf, f);
         }
         let afp = self.async_function_proto;
         let af = self.native_fn("AsyncFunction", NF_ASYNC_FUNCTION, 1);
         self.add_prop(af, A_PROTOTYPE, Val::Obj(afp), P_HIDDEN | P_READONLY | P_FIXED);
         self.add_prop(afp, A_CONSTRUCTOR, Val::Obj(af), P_HIDDEN | P_READONLY);
-        if let Val::Obj(f) = fc {
+        if let Some(f) = fc.as_obj() {
             self.put_proto(af, f);
         }
     }
@@ -86,6 +87,12 @@ impl Vm {
     /// Compiles `src` as a script and runs it in the global scope; its
     /// completion value, or a thrown SyntaxError.
     pub fn eval_source(&mut self, src: &str, strict: bool, is_eval: bool) -> Val {
+        // the tokens take ~15 bytes a source byte: a 178 MB source is a
+        // RangeError, not 2.6 GB asked of the allocator (JSC
+        // unlinked-metadata-table-finalize-overflow)
+        if self.alloc_refused((src.as_bytes().len() as double) * 16.0) {
+            return Val::Undef();
+        }
         let code = if strict { format!("'use strict';\n{}", src) } else { String::from(src) };
         // a module's text (cerxes module.rs) goes to the parser, which
         // wraps it
@@ -122,13 +129,13 @@ impl Vm {
             if !err.is_empty() {
                 let msg = err.replace("SyntaxError: ", "");
                 self.throw_syntax(msg.as_str());
-                return Val::Undef;
+                return Val::Undef();
             }
             let (entry, error) = self.pcomp_program(js.as_str(), strict, is_eval);
             if entry < 0 {
                 let msg = error.replace("SyntaxError: ", "");
                 self.throw_syntax(msg.as_str());
-                return Val::Undef;
+                return Val::Undef();
             }
             let fp = self.function_proto;
             let f = self.alloc(C_FUNCTION, fp);
@@ -145,31 +152,29 @@ impl Vm {
         if !p.error.is_empty() {
             let msg = p.error.replace("SyntaxError: ", "");
             self.throw_syntax(msg.as_str());
-            return Val::Undef;
+            return Val::Undef();
         }
-        self.atoms_sync();
-        let atoms = self.atoms.clone();
-        let names = self.atom_names.clone();
+        let tab = self.tab_take();
         let base = self.protos.len() as int;
         // strict eval code (the caller's or its own "use strict") keeps its
         // declarations to itself
         let own_strict = (p.ast.nodes[root as usize].flags & crate::ast::F_STRICT) != 0;
-        let mut c = compiler::Compiler::new(p.ast, atoms, names, base);
+        let mut c = compiler::Compiler::new(p.ast, tab, base);
         c.local_program = strict || (own_strict && is_eval);
         let entry = c.compile_program(root);
+        self.tab_give(c.tab);
         if !c.error.is_empty() || entry < 0 {
             let msg = if c.error.is_empty() { String::from("invalid code") } else { c.error.replace("SyntaxError: ", "") };
             self.throw_syntax(msg.as_str());
-            return Val::Undef;
+            return Val::Undef();
         }
-        self.atoms = c.atoms;
-        self.atom_names = c.atom_names;
         for pr in c.protos {
             let mut p2 = pr;
             self.link_strs(&mut p2);
             pack_code(&mut p2);
             self.protos.push(p2);
         }
+        self.link_done();
         let fp = self.function_proto;
         let f = self.alloc(C_FUNCTION, fp);
         self.objs[f as usize].func = entry as i32;
@@ -181,29 +186,28 @@ impl Vm {
     /// proto, or -1 (nothing changed) and the error when pcomp cannot
     /// compile it.
     fn pcomp_program(&mut self, code: &str, strict: bool, is_eval: bool) -> (int, String) {
-        self.atoms_sync();
-        let atoms = self.atoms.clone();
-        let names = self.atom_names.clone();
+        let tab = self.tab_take();
         let base = self.protos.len() as int;
-        let mut c = crate::pcomp::PComp::new(code, atoms, names, base);
+        let mut c = crate::pcomp::PComp::new(code, tab, base);
         c.local_program = strict;
         c.local_if_strict = is_eval;
+        c.lazy_toks = self.lazy_toks_for(code);
         // its classes' private keys: ids of the engine (as unit::link's)
         c.priv_next = self.priv_seq + 1;
         let entry = c.compile_program();
+        self.tab_give(c.tab);
         self.priv_seq = c.priv_next;
         if !c.error.is_empty() || entry < 0 {
             let e = if c.error.is_empty() { String::from("SyntaxError") } else { c.error.clone() };
             return (-1, e);
         }
-        self.atoms = c.atoms;
-        self.atom_names = c.atom_names;
         for pr in c.protos {
             let mut p2 = pr;
             self.link_strs(&mut p2);
             pack_code(&mut p2);
             self.protos.push(p2);
         }
+        self.link_done();
         (entry, String::new())
     }
 
@@ -211,63 +215,183 @@ impl Vm {
     /// caller's bindings (`desc`, pcomp `x_eval_desc`), `this`, and
     /// strictness.
     pub fn direct_eval(&mut self, src: &str, desc: &str) -> Val {
+        if self.alloc_refused((src.as_bytes().len() as double) * 16.0) {
+            return Val::Undef();
+        }
         let strict = self.caller_strict();
         if !self.pcomp || src.starts_with("/*@cerxesModule ") {
             return self.eval_source(src, strict, true);
         }
-        self.atoms_sync();
-        let atoms = self.atoms.clone();
-        let names = self.atom_names.clone();
+        let tab = self.tab_take();
         let base = self.protos.len() as int;
-        let mut c = crate::pcomp::PComp::new(src, atoms, names, base);
+        let mut c = crate::pcomp::PComp::new(src, tab, base);
         c.force_strict = strict;
         c.local_if_strict = true;
         c.outer_desc = String::from(desc);
+        c.lazy_toks = self.lazy_toks_for(src);
         c.priv_next = self.priv_seq + 1;
         let entry = c.compile_program();
+        self.tab_give(c.tab);
         self.priv_seq = c.priv_next;
         if !c.error.is_empty() || entry < 0 {
             let e = if c.error.is_empty() { String::from("invalid code") } else { c.error.replace("SyntaxError: ", "") };
             self.throw_syntax(e.as_str());
-            return Val::Undef;
+            return Val::Undef();
         }
-        self.atoms = c.atoms;
-        self.atom_names = c.atom_names;
         for pr in c.protos {
             let mut p2 = pr;
             self.link_strs(&mut p2);
             pack_code(&mut p2);
             self.protos.push(p2);
         }
+        self.link_done();
         // an arrow over the caller's environment: its `this` and new.target
         self.protos[entry as usize].arrow = true;
         self.protos[entry as usize].lexical_ctor = true;
         let f = self.closure(entry);
-        self.call_value(Val::Obj(f), Val::Undef, Vec::new())
+        self.call_value(Val::Obj(f), Val::Undef(), Vec::new())
+    }
+
+    /// PComp.lazy_toks for the script `src` (Vm.lazy_src).
+    pub fn lazy_toks_for(&self, src: &str) -> int {
+        if self.lazy_toks > 0 && (src.as_bytes().len() as int) >= self.lazy_src {
+            self.lazy_toks
+        } else {
+            0
+        }
+    }
+
+    /// A lazy function's first call (pcomp lazy_stub): its text compiled
+    /// as direct eval code is, over the environments around it
+    /// (Proto.lazy_desc), and the function that makes put in the stub's
+    /// place, where its closures find it; false (a SyntaxError thrown) when
+    /// the text is not a function.
+    pub fn lazy_compile(&mut self, pi: usize) -> bool {
+        let lazy = self.protos[pi].lazy;
+        if lazy == 0 {
+            return true;
+        }
+        let h = match (&self.protos[pi].src).as_str() {
+            Some(h) => h,
+            None => -1,
+        };
+        if h < 0 {
+            self.throw_syntax("a lazy function without its text");
+            return false;
+        }
+        let at = self.protos[pi].lazy_at;
+        let end = self.protos[pi].src_end;
+        let body = self.src_text(h, at, end);
+        // the text compiled: the function alone, in parentheses (a method
+        // in an object literal); `body` starts at its name or `(`
+        let asy = if self.protos[pi].is_async { "async " } else { "" };
+        let gen = if self.protos[pi].generator { "*" } else { "" };
+        let mut head = String::new();
+        let mut tail = String::from(")");
+        if (lazy & 128) != 0 {
+            head.push_str("(");
+            head.push_str(asy);
+        } else if (lazy & 16) != 0 {
+            head.push_str("({ ");
+            if (lazy & 32) != 0 {
+                head.push_str("get m");
+            } else if (lazy & 64) != 0 {
+                head.push_str("set m");
+            } else {
+                head.push_str(asy);
+                head.push_str(gen);
+                head.push_str("m");
+            }
+            tail = String::from(" })");
+        } else {
+            head.push_str("(");
+            head.push_str(asy);
+            head.push_str("function");
+            head.push_str(gen);
+            head.push_str(" ");
+        }
+        let prefix: int = head.as_bytes().len() as int;
+        let text = format!("{}{}{}", head, body, tail);
+        let desc = self.protos[pi].lazy_desc.clone();
+        let tab = self.tab_take();
+        let base = self.protos.len() as int;
+        let mut c = crate::pcomp::PComp::new(text.as_str(), tab, base);
+        c.force_strict = (lazy & 4) != 0;
+        c.lazy_proto_strict = (lazy & 8) != 0;
+        c.local_if_strict = true;
+        c.outer_desc = desc;
+        c.lazy_body = true;
+        c.lazy_toks = self.lazy_toks;
+        c.priv_next = self.priv_seq + 1;
+        let entry = c.compile_program();
+        self.tab_give(c.tab);
+        self.priv_seq = c.priv_next;
+        if !c.error.is_empty() || entry < 0 || c.first_fn < 0 {
+            let e = if c.error.is_empty() { String::from("invalid code") } else { c.error.replace("SyntaxError: ", "") };
+            self.throw_syntax(e.as_str());
+            return false;
+        }
+        let inner = c.first_fn as usize;
+        // the functions' texts lie in the script's (`text` is not kept, and
+        // their lazy ones read the script's text, as the stub did)
+        let delta = at - prefix;
+        let src_val = self.protos[pi].src.clone();
+        for pr in c.protos {
+            let mut p2 = pr;
+            let own = match (&p2.src).as_str() {
+                Some(k) => k,
+                None => -1,
+            };
+            if own >= 0 && (own as usize) < p2.cstrs.len() {
+                p2.cstrs[own as usize] = Rc::new(String::new());
+            }
+            self.link_strs(&mut p2);
+            pack_code(&mut p2);
+            if own >= 0 {
+                p2.src = src_val.clone();
+                p2.src_start += delta;
+                p2.src_end += delta;
+                if p2.lazy != 0 {
+                    p2.lazy_at += delta;
+                }
+            }
+            self.protos.push(p2);
+        }
+        self.link_done();
+        // the stub, with the name and text closures of it show, goes where
+        // the compiled function was (only the program made it there)
+        self.protos.swap(pi, inner);
+        let name = self.protos[inner].name.clone();
+        let src = self.protos[inner].src.clone();
+        let (s0, s1) = (self.protos[inner].src_start, self.protos[inner].src_end);
+        let p = &mut self.protos[pi];
+        p.name = name;
+        p.src = src;
+        p.src_start = s0;
+        p.src_end = s1;
+        true
     }
 
     /// A module's function (`parser::module_source`) compiled with pcomp
     /// and linked: its proto, or -1 (nothing changed).
     fn pcomp_module(&mut self, ms: &parser::ModuleSource) -> int {
-        self.atoms_sync();
-        let atoms = self.atoms.clone();
-        let names = self.atom_names.clone();
+        let tab = self.tab_take();
         let base = self.protos.len() as int;
-        let mut c = crate::pcomp::PComp::new_syntax(ms.body.as_str(), atoms, names, base, ms.jsx, ms.jsx_factory.as_str(), ms.jsx_fragment.as_str());
+        let mut c = crate::pcomp::PComp::new_syntax(ms.body.as_str(), tab, base, ms.jsx, ms.jsx_factory.as_str(), ms.jsx_fragment.as_str());
         c.ts = ms.typescript;
         c.module_path = ms.path.clone();
         let entry = c.compile_program();
+        self.tab_give(c.tab);
         if !c.error.is_empty() || entry < 0 {
             return -1;
         }
-        self.atoms = c.atoms;
-        self.atom_names = c.atom_names;
         for pr in c.protos {
             let mut p2 = pr;
             self.link_strs(&mut p2);
             pack_code(&mut p2);
             self.protos.push(p2);
         }
+        self.link_done();
         entry
     }
 
@@ -289,17 +413,17 @@ impl Vm {
             return self.colds[self.objs[o as usize].cold as usize].prim.clone();
         }
         self.throw_type("Symbol.prototype method called on incompatible receiver");
-        Val::Undef
+        Val::Undef()
     }
 
     pub fn call_native_dynamic_this(&mut self, id: int, this: Val, args: &Vec<Val>) -> Val {
-        let a0 = if args.is_empty() { Val::Undef } else { args[0].clone() };
+        let a0 = if args.is_empty() { Val::Undef() } else { args[0].clone() };
         if id == NF_SYMP_VALUEOF {
             return self.this_symbol(&this);
         }
         if id == NF_THROWER {
             self.throw_type("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them");
-            return Val::Undef;
+            return Val::Undef();
         }
         if id == NF_FN_CALLER {
             // a sloppy function's caller / arguments: null here; a strict,
@@ -310,27 +434,27 @@ impl Vm {
                 let p = &self.protos[pi];
                 if p.strict || p.arrow || p.method || p.class_ctor || p.generator || p.is_async {
                     self.throw_type("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them");
-                    return Val::Undef;
+                    return Val::Undef();
                 }
             }
-            return Val::Null;
+            return Val::Null();
         }
         if id == NF_PROTO_GET {
             let o = self.to_object(&this);
             if self.throwing {
-                return Val::Undef;
+                return Val::Undef();
             }
             let p = self.proto_of(o);
-            return if p >= 0 { Val::Obj(p) } else { Val::Null };
+            return if p >= 0 { Val::Obj(p) } else { Val::Null() };
         }
         if id == NF_PROTO_SET {
-            if matches!(this, Val::Undef) || matches!(this, Val::Null) {
+            if this.is_undef() || this.is_null() {
                 self.throw_type("Object.prototype.__proto__ called on null or undefined");
-                return Val::Undef;
+                return Val::Undef();
             }
             let o = obj_of(&this);
-            if o < 0 || !(is_obj(&a0) || matches!(a0, Val::Null)) {
-                return Val::Undef;
+            if o < 0 || !(is_obj(&a0) || a0.is_null()) {
+                return Val::Undef();
             }
             let p = obj_of(&a0);
             // no cycles
@@ -338,35 +462,35 @@ impl Vm {
             while c >= 0 {
                 if c == o {
                     self.throw_type("Cyclic __proto__ value");
-                    return Val::Undef;
+                    return Val::Undef();
                 }
                 c = self.objs[c as usize].proto as int;
             }
             if !self.objs[o as usize].extensible && self.objs[o as usize].proto != p as i32 {
                 self.throw_type("#<Object> is not extensible");
-                return Val::Undef;
+                return Val::Undef();
             }
             self.put_proto(o, p);
-            return Val::Undef;
+            return Val::Undef();
         }
         if id == NF_RE_COMPILE {
             // Annex B: the regexp takes a new pattern and flags
             let o = obj_of(&this);
             if o < 0 || self.objs[o as usize].class != C_REGEXP {
                 self.throw_type("RegExp.prototype.compile called on incompatible receiver");
-                return Val::Undef;
+                return Val::Undef();
             }
-            let a1 = if args.len() < 2 { Val::Undef } else { args[1].clone() };
+            let a1 = if args.len() < 2 { Val::Undef() } else { args[1].clone() };
             let (src, fl) = if self.class_of(&a0) == C_REGEXP {
                 let s = self.get(&a0, self.atom_lookup("source"));
                 let f = self.get(&a0, self.atom_lookup("flags"));
                 (s, f)
             } else {
-                (if matches!(a0, Val::Undef) { self.str_val("") } else { a0.clone() }, a1)
+                (if a0.is_undef() { self.str_val("") } else { a0.clone() }, a1)
             };
             let fresh = self.new_regexp(&src, &fl);
             if self.throwing {
-                return Val::Undef;
+                return Val::Undef();
             }
             let n = obj_of(&fresh);
             let func = self.objs[n as usize].func as int;
@@ -395,12 +519,12 @@ impl Vm {
             }
             return this;
         }
-        Val::Undef
+        Val::Undef()
     }
 
     pub fn call_native_esm(&mut self, args: &Vec<Val>) -> Val {
-        let a0 = if args.is_empty() { Val::Undef } else { args[0].clone() };
-        let a1 = if args.len() < 2 { Val::Undef } else { args[1].clone() };
+        let a0 = if args.is_empty() { Val::Undef() } else { args[0].clone() };
+        let a1 = if args.len() < 2 { Val::Undef() } else { args[1].clone() };
         let src = self.to_str(&a0);
         let path = self.to_str(&a1);
         let is_async = args.len() > 2 && self.truthy_v(&args[2]);
@@ -409,7 +533,7 @@ impl Vm {
             let msg = m.error.clone();
             let t = if msg.starts_with("SyntaxError: ") { String::from(&msg[13..]) } else { msg };
             self.throw_syntax(t.as_str());
-            return Val::Undef;
+            return Val::Undef();
         }
         self.str_val(m.json.as_str())
     }
@@ -417,9 +541,9 @@ impl Vm {
     pub fn call_native_dynamic(&mut self, id: int, args: &Vec<Val>, new_target: Val) -> Val {
         if id == NF_EVAL {
             if args.is_empty() {
-                return Val::Undef;
+                return Val::Undef();
             }
-            if let Val::Str(s) = &args[0] {
+            if let Some(s) = (&args[0]).as_str() {
                 let s = self.sget(s.clone());
                 let src = s.as_ref().clone();
                 // an indirect eval is sloppy global code (pcomp calls a
@@ -440,11 +564,17 @@ impl Vm {
             }
             let s = self.to_string(&args[i]);
             params.push_str(s.as_str());
+            // 16 parameters of 256 MB each: RangeError, not 4 GB asked of
+            // the allocator (Hermes long-string-function, JSC
+            // dont-reserve-huge-capacity-lexer)
+            if self.throwing || self.str_too_long(params.as_bytes().len() as double) {
+                return Val::Undef();
+            }
             i += 1;
         }
         let body = if n > 0 { self.to_string(&args[n - 1]) } else { String::new() };
-        if self.throwing {
-            return Val::Undef;
+        if self.throwing || self.str_too_long((params.as_bytes().len() + body.as_bytes().len()) as double) || self.alloc_refused(((params.as_bytes().len() + body.as_bytes().len()) as double) * 16.0) {
+            return Val::Undef();
         }
         let head = if id == NF_GENERATOR_FUNCTION {
             "function*"
@@ -455,10 +585,21 @@ impl Vm {
         } else {
             "function"
         };
+        // the parameters and the body each parse on their own (the spec's
+        // separate parses): `new Function("/*", "*/){")` or a body of
+        // "}); (function(){" is a SyntaxError, not code outside the function
+        if !dyn_part_ok(params.as_str()) || !dyn_part_ok(body.as_str()) {
+            self.throw_syntax("Arg string terminates parameters early");
+            return Val::Undef();
+        }
         let src = format!("({} anonymous({}\n) {{\n{}\n}})", head, params, body);
+        // compiled whole: its early errors are the constructor's
+        let lt = self.lazy_toks;
+        self.lazy_toks = 0;
         let f = self.eval_source(src.as_str(), false, false);
+        self.lazy_toks = lt;
         if self.throwing {
-            return Val::Undef;
+            return Val::Undef();
         }
         // a subclass's instance
         let fo = obj_of(&f);
@@ -470,3 +611,30 @@ impl Vm {
         f
     }
 }
+
+/// Whether a Function constructor's parameter or body text stands alone:
+/// it lexes to its end (no comment or string left open) and its brackets
+/// balance without closing one it did not open.
+fn dyn_part_ok(src: &str) -> bool {
+    let mut lx = crate::lexer::Lexer::new(src);
+    let toks = lx.tokenize();
+    if !lx.error.is_empty() {
+        return false;
+    }
+    let mut depth: int = 0;
+    for t in toks.iter() {
+        if t.kind == crate::lexer::T_PUNCT {
+            let s = t.text.as_str();
+            if s == "(" || s == "[" || s == "{" {
+                depth += 1;
+            } else if s == ")" || s == "]" || s == "}" {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+        }
+    }
+    depth == 0
+}
+

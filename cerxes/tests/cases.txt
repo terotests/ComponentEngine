@@ -725,3 +725,869 @@ var o = []; function a(x) { return function (t, e) { return t + e; }(x, 1); } o.
 (function () { var o = []; function qe(t, e, i) { if (Object.prototype.hasOwnProperty.call(t, e)) return t[e]; const s = i(); return t[e] = s, s; } function lp(n, f) { for (let k = 0; k < n; k++) { if (k == 2) return f(); } return 'no'; } function wr(t, f) { t.x = f(); return t.x; } var c = { a: 1 }, n = 0; var p = new Proxy({}, { get: (t, e) => qe(t, e, (() => function (t, e) { n++; return e + t; }(e, '!'))) }); o.push(p.k, p.k, n, qe(c, 'a', () => 9), qe(c, 'b', () => n * 7)); var s = 0; for (var k = 0; k < 4; k++) { s += qe({}, 'z', () => k); } o.push(s, lp(5, () => 'r'), lp(1, () => 'q')); o.push(function () { var Object = { prototype: { hasOwnProperty: { call: () => false } } }; return qe({ a: 1 }, 'a', () => 'shadow'); }()); o.push(function () { 'use strict'; try { return wr(Object.freeze({}), () => 3); } catch (e) { return 'threw'; } }()); var t0 = 0; o.push(qe({}, (t0++, 'w'), () => t0)); return o.join('|'); })()
 ----
 !k|!k|1|1|7|6|r|no|1||1
+
+# Mapped arguments of parameters nothing assigns are mapped when the arguments object is first written: element writes, Array methods, defineProperty, delete, escape to another function, accessors, frozen; parameters assigned anywhere (closure, var, function declaration, for-in, destructuring, ++, +=, eval, with) stay mapped from the start
+==== js
+var r = [];
+function t(f, ...a) { try { r.push(String(f(...a))); } catch (e) { r.push("E:" + e.message); } }
+t(function (a, b) { arguments[0] = 9; return a; }, 1, 2);
+t(function (a) { Array.prototype.shift.call(arguments); return a; }, 1, 2);
+t(function (a) { Array.prototype.reverse.call(arguments); return a; }, 1, 2);
+t(function (a) { Object.defineProperty(arguments, "0", { value: 5 }); return a; }, 1);
+t(function (a) { delete arguments[0]; arguments[0] = 7; return a; }, 1);
+t(function (a) { var g = function (x) { x[0] = 3; }; g(arguments); return a; }, 1);
+t(function (a) { arguments.length = 0; arguments[0] = 4; return a; }, 1);
+t(function (a) { [].sort.call(arguments); return a; }, 3, 1);
+t(function (a) { [].fill.call(arguments, 8); return a; }, 1, 2);
+t(function (a) { [].splice.call(arguments, 0, 1); return a; }, 1, 2);
+t(function (a) { Object.assign(arguments, { 0: 6 }); return a; }, 1);
+t(function (a) { Reflect.set(arguments, 0, 11); return a; }, 1);
+t(function (a) { arguments[0] = 1; return a; });
+t(function (a) { (() => { a = 5; })(); return arguments[0]; }, 1);
+t(function (a) { var a = 3; return arguments[0]; }, 1);
+t(function (a) { function a() {} return typeof arguments[0]; }, 1);
+t(function (a) { for (a in { x: 1 }); return arguments[0]; }, 1);
+t(function (a) { [a] = [9]; return arguments[0]; }, 1);
+t(function (a) { ({ a } = { a: 4 }); return arguments[0]; }, 1);
+t(function (a) { a++; return arguments[0]; }, 1);
+t(function (a) { a += 1; return arguments[0]; }, 1);
+t(function (a) { eval("a = 8"); return arguments[0]; }, 1);
+t(function (a) { with ({}) { a = 2; } return arguments[0]; }, 1);
+t(function (a) { try { throw 1; } catch (a) { a = 5; } return arguments[0]; }, 1);
+t(function (a, b) { var x = arguments; return (function () { x[1] = "q"; return b; })(); }, 1, 2);
+t(function (a) { Object.freeze(arguments); return Object.getOwnPropertyDescriptor(arguments, 0).value + a; }, 1);
+t(function (a) { arguments[0] = 2; delete arguments[0]; return a + ":" + arguments[0]; }, 1);
+t(function (a) { var d = Object.getOwnPropertyDescriptor(arguments, "0"); return JSON.stringify(d) + a; }, 1);
+t(function (a, b) { return Array.prototype.slice.call(arguments, 1).concat(arguments.length, a, b); }, 1, 2, 3);
+t(function (a) { Object.defineProperty(arguments, "0", { get: function () { return 42; } }); arguments[0] = 3; return a + ":" + arguments[0]; }, 1);
+t(function (a) { Object.defineProperty(arguments, "0", { writable: false }); arguments[0] = 3; return a + ":" + arguments[0]; }, 1);
+t(function (a) { "use strict"; arguments[0] = 9; return a; }, 1);
+t(function (a, a) { arguments[1] = 9; return a; }, 1, 2);
+t(function (a, a) { arguments[0] = 9; return a; }, 1, 2);
+r.join(" ")
+----
+9 2 2 5 1 3 4 1 8 2 6 11 undefined 5 3 function x 9 4 2 2 8 2 1 q 2 2:undefined {"value":1,"writable":true,"enumerable":true,"configurable":true}1 2,3,3,1,2 1:42 1:1 1 9 2
+
+# the collector runs inside a sort's comparator, a generator's body and an
+# async body before its first await (Vm::gc_open): the cycles made there go,
+# the sorted values and the comparator stay, also when it empties the array
+==== js
+function cyc(i) { const o = { i: i, s: "v" + i }; o.self = o; o.f = () => o.i; return o; }
+const arr = []; for (let i = 0; i < 400; i++) arr.push({ k: (i * 7919) % 401, s: "s" + i });
+const so = arr.slice().sort((a, b) => { cyc(a.k); return a.k - b.k; });
+let ok = true; for (let i = 1; i < so.length; i++) if (so[i - 1].k > so[i].k) ok = false;
+const ts = arr.toSorted((a, b) => { cyc(b.k); return b.k - a.k; }); for (let i = 1; i < ts.length; i++) if (ts[i - 1].k < ts[i].k) ok = false;
+const a2 = arr.slice(0, 50); a2.sort((a, b) => { a2.length = 0; cyc(1); return a.k - b.k; });
+function* gen(n) { for (let i = 0; i < n; i++) { const c = cyc(i); yield c.s; } }
+let total = 0; const it = gen(500); let r; while (!(r = it.next()).done) total += r.value.length; for (const s of gen(500)) total += s.length;
+let at = 0; async function main() { for (let i = 0; i < 500; i++) at += cyc(i).f(); await null; } main();
+[ok, a2.length, a2[49].s, so[0].s, total, at].join()
+----
+true,50,s4,s0,3780,124750
+
+# bit operations on uint32s, fractions, shifts past 31 and non-finite numbers;
+# typed array and string lengths and charCodeAt at sites that see several
+# kinds, charCodeAt replaced and put back (rvm r_str_method's sm_memo)
+==== js
+function bits(a, b) { return [a & b, a | b, a ^ b, a << b, a >> b, a >>> b].join(); }
+const B = [bits(4294967295, 3), bits(3000000000, 33), bits(-1.9, 2.7), bits(2147483648, -1), bits(NaN, Infinity), bits(9007199254740993, 1)];
+const u8 = new Uint8Array(4), i32 = new Int32Array([-2, 7]);
+function len(x) { return x.length; }
+const L = [len(u8), len("abc"), len(i32), len([1, 2]), len("ä€"), len(u8)];
+function cc(s, i) { return s.charCodeAt(i); }
+const C = [cc("A", 0), cc("ä", 0), cc("x", 5)];
+const keep = String.prototype.charCodeAt;
+String.prototype.charCodeAt = function (i) { return -i; };
+C.push(cc("A", 3));
+String.prototype.charCodeAt = keep;
+C.push(cc("B", 0));
+for (let i = 0; i < 4; i++) u8[i] = 250 + i * 3;
+i32[1] = 4294967295;
+[B.join(" "), L.join(), C.join(), u8.join(), i32.join(), i32[1] ^ i32[0]].join(" | ")
+----
+3,-1,-4,-8,-1,536870911 0,-1294967263,-1294967263,1705032704,-647483648,1500000000 2,-1,-3,-4,-1,1073741823 -2147483648,-1,2147483647,0,-1,1 0,0,0,0,0,0 0,1,1,0,0,0 | 4,3,2,2,2,4 | 65,228,NaN,-3,66 | 250,253,0,3 | -2,-1 | 1
+
+# a base class's field initializer runs as a frame before the constructor's
+# body (rvm r_fields_frame), defines fields with DEFINE_FIELD (rvm win_op):
+# order, this, a throw from an initializer, frozen and non-extensible cases
+==== js
+const log = [];
+class A { x = (log.push("x"), 1); y = this.x + 1; static s = 5; constructor(a) { log.push("ctor" + this.y); this.a = a; } }
+class B extends A { z = this.y * 10; constructor() { super(7); log.push("B" + this.z); } }
+const a = new A(3), b = new B();
+class T { f = (() => { throw new Error("boom"); })(); }
+let caught = ""; try { new T(); } catch (e) { caught = e.message; }
+class P { #p = 4; q = this.#p + 1; get p() { return this.#p; } }
+const p = new P();
+class D { constructor() { Object.preventExtensions(this); } }
+class E extends D { e = 1; }
+let ne = ""; try { new E(); } catch (e) { ne = e.constructor.name; }
+class G { ["c" + 1] = 2; 3 = "n"; }
+const g = new G();
+let n = 0; for (let i = 0; i < 300; i++) n += new A(i).y + new B().z;
+[log.slice(0, 6).join(), a.x, a.y, a.a, b.z, b.a, caught, p.p, p.q, ne, g.c1, g[3], n, A.s].join()
+----
+x,ctor2,x,ctor2,B20,x,1,2,3,20,7,boom,4,5,TypeError,2,n,6600,5
+
+# fuzzing finds (cerxes/fuzz/known): a lone backslash ends with an error,
+# it does not read the same empty name forever
+==== js
+let r = []; for (const s of ["\\", "a \\", "x\\y", "#\\"]) { try { eval(s); r.push("ran"); } catch (e) { r.push(e.name); } } r.join()
+----
+SyntaxError,SyntaxError,SyntaxError,SyntaxError
+
+# a function in a finally block is compiled once (the block is written
+# twice, for the normal path and for the exception's)
+==== js
+let out = ""; try { try { throw 1; } finally { (function () { var [x, ...z] = [1, 2, 3]; out = z.join("-"); })(); } } catch (e) { out += ":" + e; } out
+----
+2-3:1
+
+# early errors the parser reports like pcomp
+==== js
+let r = []; for (const s of ["typeof 2 ** 2", "let [a];", "const {b};", "a: a: ;", "/(?<a b)/"]) { try { eval(s); r.push("ran"); } catch (e) { r.push(e.name); } } r.join()
+----
+SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError
+
+# too long a string or array is a RangeError, not a failed allocation
+==== js
+let r = []; for (const f of [() => "x".padStart(2 ** 31), () => new Array(2 ** 32 - 1), () => { const a = []; a.length = 2 ** 32 - 1; }, () => { let s = "ab"; for (;;) s += s; }]) { try { f(); r.push("ran"); } catch (e) { r.push(e.name); } } r.join()
+----
+RangeError,RangeError,RangeError,RangeError
+
+# deep recursion is a RangeError
+==== js
+function f() { return f(); } let n; try { f(); } catch (e) { n = e.name; } n
+----
+RangeError
+
+# break / continue in a finally block left by a return: the return's value
+# is popped on the way out (both machines; register code checks depths)
+==== js
+function g1(){ for(;;){ try{ return 1 } finally { break } } return 2 }
+function g2(){ var n=0; for(var i=0;i<3;i++){ try{ return 1 } finally { n++; continue } } return n }
+function g3(){ a:{ try{ return 1 } finally { break a } } return 2 }
+function g4(){ for (var x of [1,2,3]) { try { return x } finally { if (x < 3) continue } } return 'end' }
+function g7(){ out: for (var i=0;i<2;i++) { for (var j=0;j<2;j++) { try { return [i,j] } finally { if (j==0) continue out; } } } return 'done' }
+[g1(), g2(), g3(), g4(), g7()].join()
+----
+2,3,2,3,done
+
+# a zero keeps its sign in %: -0 % 5 is -0
+==== js
+function f(a){ return a % 5 } var z = -0; [Object.is(-0 % 5, -0), Object.is(z % 5, -0), Object.is(f(-0), -0), f(7), f(-7)].join()
+----
+true,true,true,2,-2
+
+# try / catch / finally: the caught value stays under the catch block, so
+# a break or continue in the finally after a throw in the catch leaves the
+# stack as it was (both machines; register code checks depths)
+==== js
+function c1() { var n = 0; for (var i = 0; i < 100000; i++) { try { throw i } catch (e) { throw e + 1 } finally { n++; continue; } } return n; }
+function c2() { var s = 0; L: for (var i = 0; i < 3; i++) { for (var j = 0; j < 3; j++) { try { if (j == 1) throw j; s += 1 } catch (e) { s += 10; throw 'x' } finally { if (j == 1) continue L; } } } return s; }
+function c3() { var r = []; for (var x of [1,2,3]) { try { throw x } catch ({ a = x }) { r.push(a); throw 0 } finally { continue } } return r.join('-'); }
+function b1() { for (var i = 0; i < 2; i++) { try { return 1; } catch (e) {} finally { continue; } } return 'end'; }
+function b2() { for (var i = 0; i < 2; i++) { try { i; } catch (e) {} finally { continue; } } return 'end'; }
+function b3() { for (var i = 0; i < 2; i++) { try { i; } catch (e) { return 2 } finally { continue; } } return 'end'; }
+function b4() { for (var i = 0; i < 2; i++) { try { throw 1 } catch (e) { return 2 } finally { continue; } } return 'end'; }
+function b5() { for (var i = 0; i < 2; i++) { try { return 1; } catch (e) {} finally { break; } } return 'end'; }
+function b6() { x: { try { return 1; } catch (e) {} finally { break x; } } return 'end'; }
+[c1(), c2(), c3(), b1(), b2(), b3(), b4(), b5(), b6()].join()
+----
+100000,33,1-2-3,end,end,end,end,end,end
+
+# BigInt results past 2^30 bits throw (V8's limit) instead of computing for
+# hours; shifts past every bit and asUintN / asIntN of a value already in
+# range answer at once
+==== js
+var r = []; for (var f of [() => (2n**64n)**123456789012345678901234567890n, () => 1n<<(2n**40n), () => 5n>>(2n**40n), () => -5n>>(2n**40n), () => 0n<<(2n**40n), () => (-1n)**(10n**30n), () => BigInt.asUintN(2**53-1, 5n), () => BigInt.asIntN(2**53-1, -5n), () => BigInt.asUintN(2**53-1, -5n), () => BigInt.asIntN(3, 5n), () => (-(2n**100n))>>99n]) { try { r.push(String(f())) } catch (e) { r.push(e.name) } }
+r.join()
+----
+RangeError,RangeError,0,-1,0,1,5,-5,RangeError,-3,-2
+
+# a huge number in a small radix
+==== js
+[(1e300).toString(3).length, (255.5).toString(16), (-1e21).toString(36)].join()
+----
+629,ff.8,-5v1j4f4ds7c000
+
+# copyWithin and splice on an array a valueOf shrank
+==== js
+let a = [1, 2, 3, 4, 5, 6, 7, 8]; a.copyWithin({ valueOf() { a.length = 6; return 2; } }, 0); let b = [1, 2, 3, 4, 5, 6]; let r = b.splice(1, { valueOf() { b.length = 3; return 1; } }, "x", "y"); [a.join(), r.join(), b.join(), b.length].join("|")
+----
+1,2,1,2,3,4,5,6|2|1,x,y,3,,,|7
+
+# an index of 2 ** 32 or more is a property, not element 0
+==== js
+let a = [10, 20, 30]; a[2 ** 32] = "X"; [a[0], a[2 ** 32 + 1], a.length, Object.keys(a).join()].join("|")
+----
+10||3|0,1,2,4294967296
+
+# BigInt results past 2 ** 30 bits are a RangeError; asUintN of a small value is quick
+==== js
+let r = []; for (const f of [() => 1n << (2n ** 40n), () => 2n ** (2n ** 40n), () => BigInt.asUintN(2 ** 53 - 1, 5n), () => BigInt.asIntN(2 ** 53 - 1, -5n), () => 5n >> (2n ** 64n), () => (-5n) >> (2n ** 64n), () => (-1n) ** (2n ** 70n), () => (1n << 4000n).toString(16).length]) { try { r.push(String(f())); } catch (e) { r.push(e.name); } } r.join()
+----
+RangeError,RangeError,5,-5,0,-1,1,1001
+
+# a name `of` in a for statement's head (minified code)
+==== js
+function of(x) { return x; } let r = []; for (var e = of([1, 2]); e.length; e = e.slice(1)) r.push(e.length); for (var x of ([3])) r.push(x); r.join()
+----
+2,1,3
+
+# minified bundle: a local function named `of` in a for head with several declarations
+==== js
+(function () { function of(a) { return a.map(function (v) { return v * 2; }); } var s = 0; for (var e = of([1, 2, 3]), t = 0; t < e.length; t++) s += e[t]; return s; })()
+----
+12
+
+# one long + expression of strings
+==== js
+let s = (0, eval)("'a'" + "+'aaaaaaaaaa'".repeat(2000)); s.length
+----
+20001
+
+# deep recursion through compiled code (wasm JIT): calls the JIT runs as
+# nested interpreter runs (f.call, a function using arguments, new) must
+# stop nesting before the native stack's budget, not throw RangeError
+# (Octane EarleyBoyer, 2026-11-13)
+==== js deep recursion through nested runs of compiled code
+function g(n) { var s = 0; for (var i = 0; i < 3; i++) s += i; if (n == 0) return s; return g.call(null, n - 1) + 1; }
+function h(n) { var s = 0; for (var i = 0; i < 3; i++) s += i; if (n == 0) return s; return h(n - 1) + arguments.length; }
+function k(n) { var s = 0; for (var i = 0; i < 3; i++) s += i; if (n == 0) return { v: s }; return { v: new K(n - 1).v + 1 }; }
+function K(n) { this.v = k(n).v; }
+[g(300), h(300), k(150).v].join()
+----
+303,303,153
+
+# JetStream 3 (2026-11-26): RegExp's legacy statics (ARES-6 Basic, WSL)
+==== js RegExp.lastMatch, rightContext, $1
+/^\s+/.test("  abc"); var a = [RegExp.lastMatch.length, RegExp.rightContext]; /(b)(c)/.exec("abcd"); "xay".replace(/a/, "-");
+a.concat([RegExp.$1, RegExp.lastMatch, RegExp["$`"], RegExp.leftContext]).join("|")
+----
+2|abc||a|x|x
+
+# parseInt past 15 digits is rounded once (RexBench OfflineAssembler);
+# compared as numbers, as the C++ build writes such a number in full
+==== js parseInt of a long decimal
+[parseInt("18446462598732840000") === 18446462598732840000, parseInt("123456789012345678") === 123456789012345678, parseInt("-12345678901234567890") === -12345678901234567890].join()
+----
+true,true,true
+
+# Date.parse of what toString and toUTCString give (validatorjs)
+==== js Date.parse of toString and toUTCString forms
+[Date.parse("Sat Sep 10 2011 00:00:00 GMT+0000 (Coordinated Universal Time)"), Date.parse("Thu, 01 Jan 1970 02:00:00 GMT+0200"), Date.parse("Sep 10 2011 10:00 PM GMT"), Date.parse("foo")].join()
+----
+1315612800000,0,1315692000000,NaN
+
+# a switch on spread-out character codes gets a jump table (regs.rs
+# SWITCH_TAB): fall through, the first of two equal keys, non-integers
+==== js switch table with spread-out keys
+function k(t){switch(t){case 9:case 32:return "ws";case 64:return "at";case 125:return "rb";case 64:return "dup";case 40:return "lp";case 10:return "nl";default:return "-"}}
+[9, 32, 64, 125, 40, 10, 11, 64.5, "9", -1, 200, NaN, null].map(k).join()
+----
+ws,ws,at,rb,lp,nl,-,-,-,-,-,-,-
+
+# fields named static and async (esprima-next's classes)
+==== js class fields named static and async
+var A = class { static; async; x; static static = 1; static async }; [Object.keys(new A()), Object.keys(A)].join("|")
+----
+static,async,x|static,async
+
+# BigInts in binary limbs (bigint.rs): operators, shifts, bitwise, the
+# 64-bit typed arrays, Number() rounding, text in other radices
+==== js BigInt arithmetic on large values
+var a = 123456789012345678901234567890n, b = -98765432109876543210987654321098765n, p = (1n << 255n) - 19n;
+[a + b, a - b, a * b, b / a, b % a, (a * a * a) % p, a & b, a | b, a ^ b, ~a, -b].join()
+----
+-98765308653087530865308753086530875,98765555566665555556666555555666655,-12193263113702179522618503273374485542990550701087806784787655850,-800000,-900000000090000000009098765,32982776189164714567781365315106785646798615598274272171007671240650424749385,43376304165097985064396262098,-98765352029391695963293817482792973,-98765395405695861061278881879055071,-123456789012345678901234567891,98765432109876543210987654321098765
+
+==== js BigInt shifts, asIntN, typed arrays, Number
+var a = -(2n ** 100n) + 12345n, ta = new BigInt64Array(1), tu = new BigUint64Array(1);
+ta[0] = 2n ** 64n + 2n ** 63n + 5n; tu[0] = -3n;
+[a >> 7n, a << 70n, a >> 200n, BigInt.asIntN(64, a), BigInt.asUintN(70, a), ta[0], tu[0], Number(2n ** 53n + 1n), Number(2n ** 53n + 3n), (2n ** 70n).toString(36), BigInt("0x" + "f".repeat(30)) % 1000007n].join()
+----
+-9903520314283042199192993696,-1496577676626844588240573254127070254371232383238144,-1,12345,12345,-9223372036854775803,18446744073709551613,9007199254740992,9007199254740996,6x5kxtvuwilukg,765797
+
+# views of several kinds over one buffer (it holds bytes then): every
+# kind read and written, DataView in both byte orders and unaligned
+==== js typed arrays of several kinds over one buffer
+var b = new ArrayBuffer(48), f64 = new Float64Array(b), i32 = new Int32Array(b), u16 = new Uint16Array(b), f32 = new Float32Array(b), i8 = new Int8Array(b), dv = new DataView(b);
+f64[0] = -2.5; f64[1] = 1e-310; i32[4] = -5; u16[10] = 65535; f32[6] = 0.1; f32[7] = -0; i8[32] = -1; dv.setFloat64(33, Math.PI); dv.setUint32(41, 0xdeadbeef, true);
+[f64[0], f64[1], i32[0], i32[1], u16[3], i32[4], u16[10], u16[11], f32[6], 1 / f32[7], i8[32], dv.getFloat64(33), dv.getUint32(41, true), dv.getUint32(41), f32[0], Array.prototype.slice.call(new Uint8Array(b), 24, 48).join(" ")].join()
+----
+-2.5,1e-310,0,-1073479680,49156,-5,65535,0,0.10000000149011612,-Infinity,-1,3.141592653589793,3735928559,4022250974,0,205 204 204 61 0 0 0 128 255 64 9 33 251 84 68 45 24 239 190 173 222 0 0 0
+
+# a buffer of a multiple of 4 bytes holds them as words, another one as
+# bytes: narrow kinds inside a word, NaN, a copy between the two, a copy
+# inside one, a slice
+==== js typed arrays over words and bytes
+var w = new ArrayBuffer(16), o = new ArrayBuffer(15), wi8 = new Int8Array(w), wf = new Float32Array(w), wu16 = new Uint16Array(w), wi16 = new Int16Array(w), wu8 = new Uint8Array(w), ou8 = new Uint8Array(o), ow = new DataView(o);
+wi8[3] = -1; wi8[5] = -128; wf[2] = NaN; wi16[6] = -300; wu16[7] = 70000; wu8[1] = 300; ow.setInt32(3, -2); ow.setFloat32(9, 1.5, true);
+ou8.set(wu8.subarray(2, 9), 1); wu8.copyWithin(9, 0, 6);
+[wf[0] < -1.7e38, wi16[1], wu16[2], wi8[5], new Uint32Array(w)[2], wi16[6], wu16[7], wu8[1], Array.prototype.join.call(wu8, " "), Array.prototype.join.call(ou8, " "), ow.getInt32(3), new Uint8Array(w.slice(5, 11)).join(" ")].join()
+----
+true,-256,32768,-128,2883584,255,4480,44,0 44 0 255 0 128 0 0 0 0 44 0 255 0 128 17,0 0 255 0 128 0 0 0 0 0 0 192 63 0 0,8388608,128 0 0 0 0 44
+
+# `o.p += v;` as a statement (one register op): numbers, a string appended
+# in place, an accessor, a frozen object, an array's length, a deleted
+# property, objects of several shapes at one site
+==== js compound assignment to a property
+var o = {s: "a", n: 1}; for (var i = 0; i < 5; i++) { o.s += "b" + i; o.n += 0.5; }
+var p = {get x() { return this._x || 1; }, set x(v) { this._x = v * 2; }}; p.x += 3; p.x += 1;
+var q = Object.freeze({z: 1}); q.z += 1; var arr = [1, 2]; arr.length += 1; var str = "ab"; var k = {v: str}; k.v += k.v; k.v += 1;
+var r = {}; r.u += 1; var m = {a: 1}; for (var j = 0; j < 3; j++) { m.a += j; if (j == 1) delete m.a; }
+var ps = [{x: 1}, {y: 0, x: 2}, {x: 3}], tot = []; for (var j = 0; j < 6; j++) { var e = ps[j % 3]; e.x += 10; tot.push(e.x); }
+[o.s, o.n, p.x, p._x, q.z, arr.length, k.v, str, r.u, m.a, tot.join(" ")].join()
+----
+ab0b1b2b3b4,3.5,18,18,1,3,abab1,ab,NaN,NaN,11 12 13 21 22 23
+
+# class fields as register ops: public and private, a non-extensible
+# `this`, a private field added twice, a fixed property, an Array subclass
+==== js class fields defined in place
+class A { x = 1; y = this.x + 1; #p = 3; static s = 5; getP() { return this.#p; } }
+class B extends A { z = [this.y]; #q = 7; q() { return this.#q; } }
+var out = [];
+for (var i = 0; i < 3; i++) { var b = new B(); out.push(b.x, b.y, b.z[0], b.getP(), b.q(), Object.keys(b).join("")); }
+class F { constructor() { return Object.preventExtensions({}); } }
+class G extends F { w = 1; }
+for (var i = 0; i < 2; i++) { try { new G(); out.push("no"); } catch (e) { out.push(e.constructor.name); } }
+class J { constructor(o) { return o; } }
+class K extends J { #k = 1; static has(o) { return #k in o; } }
+var tgt = {}; new K(tgt); try { new K(tgt); } catch (e) { out.push(e.constructor.name); } out.push(K.has(tgt));
+class L { a = 1; constructor() { Object.defineProperty(this, "b", { value: 0, configurable: false, writable: true }); } }
+class M extends L { b = 2; }
+try { new M(); } catch (e) { out.push(e.constructor.name); }
+class N extends Array { f = 4; } var na = new N(); na.push(1); out.push(na.f, na.length);
+out.join()
+----
+1,2,2,3,7,xyz,1,2,2,3,7,xyz,1,2,2,3,7,xyz,TypeError,TypeError,TypeError,true,TypeError,4,1
+
+# a second super(...) throws, also from an arrow
+==== js super called twice
+var out = [];
+class A { constructor(x) { this.x = x; } }
+class B extends A { constructor(x) { super(x); try { super(x); } catch (e) { out.push(e.constructor.name, e.message); } } }
+class C extends A { constructor() { var f = () => super(2); f(); try { f(); } catch (e) { out.push(e.constructor.name); } } }
+for (var i = 0; i < 3; i++) { out.push(new B(i).x, new C().x); }
+out.join()
+----
+ReferenceError,Super constructor may only be called once,ReferenceError,0,2,ReferenceError,Super constructor may only be called once,ReferenceError,1,2,ReferenceError,Super constructor may only be called once,ReferenceError,2,2
+
+# Function.prototype.toString over a long non-ASCII source, functions read back to front
+==== js toString over non-ASCII source
+var out = [];
+var src = 'var p1 = "' + "ö".repeat(1500) + '"; function f0() { return "å€"; } var fs = [f0];' +
+  'for (var i = 0; i < 4; i++) fs.push(function g() { return "ü" + i; });' +
+  'var p2 = "' + "漢".repeat(2100) + '"; function f1(a, b) { /* ñ */ return a + b; }' +
+  'fs.push(f1, (x) => x * 2, class Q { m() { return "ß"; } }); fs';
+var fs = eval(src);
+for (var r = 0; r < 3; r++) for (var k = fs.length - 1; k >= 0; k--) out.push(fs[k].toString().length + ":" + fs[k].toString().slice(-6));
+out.join()
+----
+31:"; } },12: x * 2,43:+ b; },32:+ i; },32:+ i; },32:+ i; },32:+ i; },30:å€"; },31:"; } },12: x * 2,43:+ b; },32:+ i; },32:+ i; },32:+ i; },32:+ i; },30:å€"; },31:"; } },12: x * 2,43:+ b; },32:+ i; },32:+ i; },32:+ i; },32:+ i; },30:å€"; }
+
+# o.x++, a[i] += v, ??= / &&= / ||= on members and elements: SWAP / ROT3 / ROT4 as register code (R_PERM)
+==== js stack shuffles of compound assignments
+var out = [];
+function f(o, a, i) {
+  var r = [];
+  for (var k = 0; k < 3; k++) {
+    r.push(o.x++, ++o.x, a[i]++, a[i] += 2, o.y ||= 5, a[i + 1] ??= 7, a[i + 1] &&= 9, o.x--, o.z = o.x = 3);
+    a[i] = a[i] * 2; o["w" + k] = k; a[k] |= 1;
+    var { p = 1, q = p + 1 } = o; r.push(p, q);
+    [a[0], a[1]] = [a[1], a[0]];
+  }
+  return r.join() + "|" + JSON.stringify(o) + "|" + a.join();
+}
+for (var t = 0; t < 4; t++) out.push(f({ x: 1 }, [1, 2, 3, 4], 1));
+var g = { v: 1 }; g.v **= 3; var h = [5]; h[0] -= h[0]++;
+out.push(g.v, h[0]);
+out.join(" / ")
+----
+1,3,2,5,5,3,9,3,3,1,2,3,5,1,4,5,9,9,5,3,1,2,3,5,10,13,5,9,9,5,3,1,2|{"x":3,"y":5,"z":3,"w0":0,"w1":1,"w2":2}|26,9,9,4 / 1,3,2,5,5,3,9,3,3,1,2,3,5,1,4,5,9,9,5,3,1,2,3,5,10,13,5,9,9,5,3,1,2|{"x":3,"y":5,"z":3,"w0":0,"w1":1,"w2":2}|26,9,9,4 / 1,3,2,5,5,3,9,3,3,1,2,3,5,1,4,5,9,9,5,3,1,2,3,5,10,13,5,9,9,5,3,1,2|{"x":3,"y":5,"z":3,"w0":0,"w1":1,"w2":2}|26,9,9,4 / 1,3,2,5,5,3,9,3,3,1,2,3,5,1,4,5,9,9,5,3,1,2,3,5,10,13,5,9,9,5,3,1,2|{"x":3,"y":5,"z":3,"w0":0,"w1":1,"w2":2}|26,9,9,4 / 1 / 0
+
+# lastIndexOf over a long non-ASCII text: its cached UTF-16 units (str_last_index_of)
+==== js lastIndexOf in a long non-ASCII string
+var s = ("äb€c𝒳d" + "x".repeat(50)).repeat(20) + "tail";
+var r = [];
+for (var k = 0; k < 2; k++) r.push(s.lastIndexOf("€c"), s.lastIndexOf("€c", 500), s.lastIndexOf("𝒳d", 3), s.lastIndexOf("", 7), s.lastIndexOf(""), s.lastIndexOf("tail", -5), s.lastIndexOf("zz"), s.lastIndexOf("äb", 0), s.lastIndexOf("tail"), s.lastIndexOf("x", Infinity));
+var a = "abc".repeat(200); r.push(a.lastIndexOf("ca", 100), a.lastIndexOf("abc"));
+r.join()
+----
+1085,458,-1,7,1144,-1,-1,0,1140,1139,1085,458,-1,7,1144,-1,-1,0,1140,1139,98,597
+
+# bit ops on uint32s and numbers past int32 (>>>, ToInt32 through i64 in wjit), stores into holey arrays
+==== js bit ops past int32 and holey array stores
+function bits(a, b) {
+  var h = 0;
+  for (var k = 0; k < 40; k++) {
+    h = (h + (a >>> 3) ^ (b << 7) ^ (a >> 2) ^ (b >>> 0)) >>> 0;
+    h = (h | 0) + (a & b) + (a | 1) + ((a * 4096) ^ 1);
+    a = (a * 1103515245 + 12345) >>> 0;
+    b = b + 0.75;
+  }
+  return h;
+}
+var r = [];
+var big = [4294967295, 2147483648, 3000000000.5, -1, -3000000000, 9007199254740993, 1e19, -1e19, NaN, Infinity, -0];
+for (var t = 0; t < 3; t++) for (var i = 0; i < big.length; i++) r.push(bits(big[i], i), big[i] >>> 0, big[i] | 0, big[i] >>> 31, 7 >>> big[i]);
+function fill(x, n) { for (var i = 0; i < n; i++) { var v = x[i] = i * 0.5; x[i + 1] = v; } return x; }
+var holes = new Array(8), s = [];
+for (var t = 0; t < 70; t++) { fill(holes, 6); s.push(holes.length, 7 in holes, 6 in holes, holes[6]); }
+var obj = ["a", {}, 3]; for (var t = 0; t < 70; t++) { obj[2] = t; obj[0] = t; } s.push(obj.join());
+r.join() + "|" + s.slice(-6).join()
+----
+-1615753612,4294967295,-1,1,0,-2019714141,2147483648,-2147483648,1,7,2095564078,3000000000,-1294967296,1,7,-837818646,4294967295,-1,1,0,1151049161,1294967296,1294967296,0,7,3106413104,0,0,0,7,-591877083,2313682944,-1981284352,1,7,238897774,1981284352,1981284352,0,7,2612823879,0,0,0,7,3001351116,0,0,0,7,877217482,0,0,0,7,-1615753612,4294967295,-1,1,0,-2019714141,2147483648,-2147483648,1,7,2095564078,3000000000,-1294967296,1,7,-837818646,4294967295,-1,1,0,1151049161,1294967296,1294967296,0,7,3106413104,0,0,0,7,-591877083,2313682944,-1981284352,1,7,238897774,1981284352,1981284352,0,7,2612823879,0,0,0,7,3001351116,0,0,0,7,877217482,0,0,0,7,-1615753612,4294967295,-1,1,0,-2019714141,2147483648,-2147483648,1,7,2095564078,3000000000,-1294967296,1,7,-837818646,4294967295,-1,1,0,1151049161,1294967296,1294967296,0,7,3106413104,0,0,0,7,-591877083,2313682944,-1981284352,1,7,238897774,1981284352,1981284352,0,7,2612823879,0,0,0,7,3001351116,0,0,0,7,877217482,0,0,0,7|2.5,8,false,true,2.5,69,[object Object],69
+
+# split of a long non-ASCII text (str::split, no unit scan per piece) and regexps over three long texts in turn (rx_cache keeps them)
+==== js long non-ASCII split and regexps over several long texts
+var a = ("ä:b;\n").repeat(300), b = ("ö-c €\n").repeat(400), c = ("x 𝒳 y\n").repeat(200);
+var r = [a.split("\n").length, b.split("€").length, c.split("𝒳 ").length, a.split(";\n", 5).join("|"), "a€b€".split("€").join(), "€".split("€").length];
+var re = /\n/g, re2 = /[;€𝒳]/y, n = 0;
+for (var k = 0; k < 40; k++) {
+  for (var s of [a, b, c]) { re.lastIndex = k * 3; if (re.test(s)) n += re.lastIndex; re2.lastIndex = k; n += re2.test(s) ? 1 : 0; }
+  n += /a/.test("abc") ? 1 : 0;
+}
+r.push(n);
+r.join()
+----
+301,401,201,ä:b|ä:b|ä:b|ä:b|ä:b,a,b,,2,7545
+
+==== js a lexer's anchored regexps over the rest of a long text (str = str.slice(n))
+var src = ("tok_1 = 0x1f # c\n" + "λx  .y 𝒳 \"s\"\n").repeat(30), toks = [], str = src, n = 0;
+while (str.length) {
+  var m;
+  if (m = str.match(/^#([^\n]*)/)) n++;
+  else if (m = str.match(/^\n/)) n += 2;
+  else if (m = str.match(/^[a-z_]\w*/)) toks.push(m[0]);
+  else if (m = str.match(/^0x([0-9a-f]+)/)) toks.push(parseInt(m[1], 16));
+  else if (m = str.match(/^[ \t]+/)) n += /(?<!\S)\s$/.test(m[0]) ? 0 : 1;
+  else if (m = str.match(/^\".*?\"/)) toks.push(m[0].length);
+  else if (m = str.match(/^\S/u)) toks.push(/^\b/.test(str) ? "b" : m[0]);
+  str = str.slice(m[0].length);
+  if (toks.length === 7) n += str.replace(/\n/g, "").length + str.split("𝒳").length + src.search(/𝒳/) + (/(?<=y) /.exec(str) || []).index;
+}
+[toks.length, toks.slice(0, 9).join(" "), n].join()
+----
+270,tok_1 = 31 λ x . y 𝒳 3,2016
+
+==== js slice views: a lexer's str = str.slice(n) over a long text, slices of slices, appends and prepends around them, RegExp legacy statics on a view
+var src = ("tok_1 = 0x1f # c\n" + "λx  .y 𝒳 \"s\"\n").repeat(200), str = src, toks = 0, n = 0, r = [];
+while (str.length) {
+  var m = str.match(/^[a-z_]\w*/) || str.match(/^0x[0-9a-f]+/) || str.match(/^\s+/) || str.match(/^\S/u);
+  if (/^#/.test(str)) n += str.length;
+  if (m[0] === "λ") r.push(RegExp.leftContext.length, RegExp.rightContext.length, RegExp.input.length);
+  toks++;
+  str = str.slice(m[0].length);
+}
+var a = "ab,".repeat(800), v = a.slice(5), w = a;
+w += "Z";
+var v2 = w.slice(1200), v3 = v2.slice(3, 1300), p = v3;
+for (var i = 0; i < 5; i++) p = "<" + p;
+var o = {}; o[v3] = 7;
+var s2 = src.slice(9, 2000), s3 = s2.substring(1500, 2);
+r = r.slice(0, 3).concat(r.slice(-3));
+[toks, n, r.join("/"), v.length, v2.length, v3.length, w.slice(-3), p.slice(0, 8), o[a.slice(1203) + "Z"], v3.indexOf("b,a"),
+ s2.length, s3.length, s3.charCodeAt(1), s2 === src.substring(9, 2000), v2.split(",").length, v3.replace(/a/g, "").length].join(" ")
+----
+4400 620500 0/6182/6183/0/13/14 2395 1201 1198 b,Z <<<<<ab, 7 1 1991 1498 32 true 401 799
+
+==== js typed arrays of every kind over one buffer (words): reads and writes, the JIT's inline path
+var buf = new ArrayBuffer(256), u8 = new Uint8Array(buf), i8 = new Int8Array(buf), u16 = new Uint16Array(buf), i16 = new Int16Array(buf);
+var u32 = new Uint32Array(buf), i32 = new Int32Array(buf), f32 = new Float32Array(buf), f64 = new Float64Array(buf), c8 = new Uint8ClampedArray(buf), v = new Int16Array(buf, 6, 20);
+var h = 0, k;
+for (k = 0; k < 64; k++) i32[k] = k * 0x01030507 - 0x40000000;
+for (k = 0; k < 256; k++) h = (h * 31 + u8[k] + i8[k]) | 0;
+for (k = 0; k < 128; k++) h = (h * 31 + u16[k] + i16[k]) | 0;
+for (k = 0; k < 64; k++) h = (h * 31 + (u32[k] % 1000003) + i32[k] + (f32[k] === f32[k] ? Math.round(f32[k] * 1e3) % 997 : 7)) | 0;
+for (k = 0; k < 20; k++) { v[k] = -k * 1000 - 5; h = (h * 31 + v[k] + u8[6 + 2 * k]) | 0; }
+for (k = 0; k < 32; k++) { f64[k] = k / 3 - 2.5; h = (h * 31 + Math.round(f64[k] * 1e6) + u16[k * 4 + 3]) | 0; }
+for (k = 0; k < 64; k++) { f32[k] = k * 1.1 - 9; h = (h * 31 + Math.round(f32[k] * 1e4) + u8[k * 4 + 2]) | 0; }
+for (k = 0; k < 256; k++) { u8[k] = 300 + k * 7; i8[(k * 5) & 255] = -k; c8[k] = (k * 3) - 200; }
+for (k = 0; k < 128; k++) { u16[k] = 70000 + k * 999; i16[(k * 3) & 127] = -40000 + k * 77; }
+for (k = 0; k < 64; k++) { u32[k] = -k * 123457 + 0.5; i32[(k * 7) & 63] = 2 ** 33 + k * 3; h = (h * 31 + i32[k] + u32[k] % 9973) | 0; }
+for (k = 0; k < 32; k++) { f64[k] = k === 3 ? NaN : k === 4 ? -0 : 1e300 * k; }
+for (k = 0; k < 32; k++) { f32[k * 2] = k === 5 ? NaN : k === 6 ? 1e40 : k / 7; }
+var nan = 0, s = 0;
+for (k = 0; k < 32; k++) { var x = f64[k]; if (x !== x) nan++; else s += 1 / (x || Infinity); }
+for (k = 0; k < 64; k++) { var y = f32[k]; if (y !== y) nan++; else if (isFinite(y)) s += y; else nan += 10; }
+for (k = 0; k < 256; k++) h = (h * 31 + u8[k] + i8[k] + c8[k]) | 0;
+[h, nan, s.toFixed(6), Object.is(f64[4], -0), [f64[3]].join(), u32[63], i16[100]].join()
+----
+1221937624,13,-Infinity,false,NaN,2122786074,-28087
+
+==== js constant class fields without the initializer call (shape kept), getters that return a field
+class P { #a = 1; #b = null; c = 2; get a() { return this.#a; } static has(o) { return #b in o; } }
+var s = 0; for (var i = 0; i < 5; i++) { var p = new P(); s += p.a + p.c + (P.has(p) ? 10 : 0); }
+class Q { #a = 1; constructor(o) { return o; } }
+class R extends Q { #z = 3; static z(o) { return o.#z; } }
+var o = {}; new R(o); var r = [s, R.z(o)];
+try { new R(o); } catch (e) { r.push(e.constructor.name); }
+var fz = Object.freeze({}); new R(fz); r.push(R.z(fz));
+class S extends Q { y = 5; } try { new S(Object.preventExtensions({})); } catch (e) { r.push(e.constructor.name); }
+class D { x = 1; x = 2; y = 0.5; } var d1 = new D(), d2 = new D(); r.push(d1.x, d2.x, Object.keys(d2).join(""));
+class A { #x = 1; _y = 2; get x() { return this.#x; } get y() { return this._y; } static gx(o) { try { return Object.getOwnPropertyDescriptor(A.prototype, "x").get.call(o); } catch (e) { return e.constructor.name; } } }
+class B extends A { get y() { return this._y; } }
+var a = new A(), b = new B(), t = 0;
+for (var j = 0; j < 5; j++) t += a.x + a.y + b.x + b.y;
+r.push(t, A.gx({}), A.gx(a));
+var pa = Object.create(a); r.push(pa.y, (function () { try { return pa.x; } catch (e) { return e.constructor.name; } })());
+var q = new Proxy(a, {}); r.push(q.y);
+Object.defineProperty(a, "_y", { get() { return 7; } }); r.push(a.y);
+r.join()
+----
+65,3,TypeError,3,TypeError,2,2,xy,30,TypeError,1,2,TypeError,2,7
+==== js proxy traps over arrays, Sets and Maps called directly (invariants checked), a frozen array's element descriptor
+var r = [], log = [];
+var h = { get(t, k, rc) { log.push("g" + String(k)); return Reflect.get(t, k, rc); }, set(t, k, v, rc) { log.push("s" + String(k)); return Reflect.set(t, k, v, rc); }, has(t, k) { log.push("h" + String(k)); return k in t; } };
+var pa = new Proxy([1, 2, 3], h); var s = 0; for (var i = 0; i < pa.length; i++) s += pa[i]; pa.push(4); r.push(s, pa.length, 1 in pa, "x" in pa, log.join(""));
+var ps = new Proxy(new Set([1]), { get(t, k) { var v = Reflect.get(t, k, t); return typeof v === "function" ? v.bind(t) : v; } }); r.push(ps.size, ps.has(1));
+var no = new Proxy([1, 2], { has() { return false; } }); r.push(0 in no, "y" in no);
+try { "length" in no; } catch (e) { r.push(e.constructor.name); }
+var ne = Object.preventExtensions([5]); var pne = new Proxy(ne, { has() { return false; } });
+try { 0 in pne; } catch (e) { r.push(e.constructor.name); }
+var fr = Object.freeze([7]); var pfr = new Proxy(fr, { get() { return 8; } });
+try { pfr[0]; } catch (e) { r.push(e.constructor.name); }
+try { pfr.length; } catch (e) { r.push(e.constructor.name); }
+var o = {}; Object.defineProperty(o, "z", { value: 1 }); var po = new Proxy(o, { has() { return false; }, get() { return 2; } });
+try { "z" in po; } catch (e) { r.push(e.constructor.name); }
+try { po.z; } catch (e) { r.push(e.constructor.name); }
+r.push("q" in po);
+var bad = new Proxy([], { has: 5 }); try { 0 in bad; } catch (e) { r.push(e.constructor.name); }
+var lenp = new Proxy([1, 2], { set(t, k, v) { t[k] = v; return true; } }); lenp.length = 0; r.push(lenp.length);
+var mp = new Proxy(new Map([[1, 2]]), { has(t, k) { return k === "foo"; } }); r.push("foo" in mp, "bar" in mp);
+var f = Object.freeze([1]); var dd = Object.getOwnPropertyDescriptor(f, 0); r.push(dd.writable, dd.configurable);
+r.join()
+----
+6,4,true,false,glengthg0glengthg1glengthg2glengthgpushglengths3slengthglengthh1hx,1,true,false,false,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,false,TypeError,0,true,false,false,false
+==== js two long non-ASCII strings read in turn (str_cache keeps the one before)
+var a = "ä" + "x".repeat(400) + "€y", b = "ö" + "z".repeat(300) + "😀w", c = "q".repeat(500);
+var s = 0;
+for (var i = 0; i < 300; i++) { s += a.charCodeAt(i % a.length) + b.charCodeAt(i % b.length) + c.charCodeAt(i); }
+[s, a.charCodeAt(401), b.charCodeAt(301), b.charCodeAt(302), a.slice(400, 403), b.indexOf("w"), a.length, b.length].join()
+----
+106732,8364,55357,56832,x€y,303,403,304
+==== js one- and two-byte typed arrays given wider integers, a buffer packed into words, plain decimal literals
+var i8 = new Int8Array(4), u8 = new Uint8Array(4), i16 = new Int16Array(2), u16 = new Uint16Array(2), c8 = new Uint8ClampedArray(2);
+var r = [];
+var vs = [191, 65089, -129, 5750081, -2147483648, 2147483647, 4294967295, 1e10, -1e10, 255.5, -0.5];
+for (var k = 0; k < vs.length; k++) { var v = vs[k]; i8[0] = v; u8[0] = v; i16[0] = v; u16[0] = v; c8[0] = v; r.push(i8[0], u8[0], i16[0], u16[0], c8[0]); }
+var buf = new ArrayBuffer(16); var b8 = new Int8Array(buf); b8[1] = 300; b8[5] = -2; var w = new Uint32Array(buf); var dv = new DataView(buf);
+r.push(w[0], w[1], w[2], dv.getInt8(1), dv.getUint16(4, true));
+r.push(0, 12, .25, 3.14159, 123456789012345, 1234567890123456, 0.1 + 0.2, 1., 5..toString(), 2.e2, 1_000, 017, 09, 08.5);
+r.join()
+----
+-65,191,191,191,191,65,65,-447,65089,255,127,127,-129,65407,0,65,65,-17087,48449,255,0,0,0,0,0,-1,255,-1,65535,255,-1,255,-1,65535,255,0,0,-7168,58368,255,0,0,7168,7168,0,-1,255,255,255,255,0,0,0,0,0,11264,65024,0,44,65024,0,12,0.25,3.14159,123456789012345,1234567890123456,0.30000000000000004,1,5,200,1000,15,9,8.5
+==== js a text built by appends, then a prefix view of it, read unit by unit many times
+var s = "ä€";
+for (var i = 0; i < 400; i++) s += "x" + i + "😀;";
+var u = s + "!", v = s.slice(1) + "?";
+var t = v.slice(0, 300) + "#";
+var sum = 0, sum2 = 0, sum3 = 0;
+for (var r = 0; r < 4; r++) for (var i = 0; i < s.length; i++) { sum += s.charCodeAt(i) * (i % 7); sum2 += s[i].length; }
+for (var i = 0; i < 600; i++) sum3 += v.charCodeAt(i) + (v.slice(0, 300)).charCodeAt(i % 300);
+[sum, sum2, sum3, s.length, s.charCodeAt(5), s.charCodeAt(s.length - 2), s.slice(11, 16).charCodeAt(0), u.length, v.charCodeAt(4000), s.charCodeAt(-1)].join()
+----
+339740204,10768,22856066,2692,56832,56832,59,2693,NaN,NaN
+==== js charCodeAt and length at JIT-compiled sites: ASCII, non-ASCII, a view, a String object, odd indexes, a replaced charCodeAt
+function f(s, i) { return s.charCodeAt(i); }
+function g(s) { return s.length; }
+var r = [], big = "abc"; for (var k = 0; k < 50; k++) big += "xy" + k;
+var view = big; var big2 = big + "!";
+var vals = ["hello", "äö€", "", big, view, new String("obj"), 12345];
+for (var k = 0; k < 3; k++) {
+  for (var j = 0; j < vals.length; j++) {
+    var s = vals[j];
+    for (var i of [0, 1, 2, -1, 1.5, 100, NaN, "1", undefined, 4294967296, -0, 2.0]) { try { r.push(typeof s === "string" ? f(s, i) : String.prototype.charCodeAt.call(s, i)); } catch (e) { r.push("E"); } }
+    r.push(g(s), g([1, 2, 3]), g({ length: "L" }));
+  }
+}
+var o = String.prototype.charCodeAt;
+String.prototype.charCodeAt = function (i) { return "patched" + i; };
+r.push(f("abc", 1));
+String.prototype.charCodeAt = o;
+r.push(f("abc", 1));
+r.join()
+----
+104,101,108,NaN,101,NaN,104,101,104,NaN,104,108,5,3,L,228,246,8364,NaN,246,NaN,228,246,228,NaN,228,8364,3,3,L,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,0,3,L,97,98,99,NaN,98,54,97,98,97,NaN,97,99,193,3,L,97,98,99,NaN,98,54,97,98,97,NaN,97,99,193,3,L,111,98,106,NaN,98,NaN,111,98,111,NaN,111,106,3,3,L,49,50,51,NaN,50,NaN,49,50,49,NaN,49,51,,3,L,104,101,108,NaN,101,NaN,104,101,104,NaN,104,108,5,3,L,228,246,8364,NaN,246,NaN,228,246,228,NaN,228,8364,3,3,L,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,0,3,L,97,98,99,NaN,98,54,97,98,97,NaN,97,99,193,3,L,97,98,99,NaN,98,54,97,98,97,NaN,97,99,193,3,L,111,98,106,NaN,98,NaN,111,98,111,NaN,111,106,3,3,L,49,50,51,NaN,50,NaN,49,50,49,NaN,49,51,,3,L,104,101,108,NaN,101,NaN,104,101,104,NaN,104,108,5,3,L,228,246,8364,NaN,246,NaN,228,246,228,NaN,228,8364,3,3,L,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,0,3,L,97,98,99,NaN,98,54,97,98,97,NaN,97,99,193,3,L,97,98,99,NaN,98,54,97,98,97,NaN,97,99,193,3,L,111,98,106,NaN,98,NaN,111,98,111,NaN,111,106,3,3,L,49,50,51,NaN,50,NaN,49,50,49,NaN,49,51,,3,L,patched1,98
+==== js getters, a proxy get trap and class field initializers in hot loops (run nested from compiled code, entered at their start)
+var D = { k: 3 };
+class P { a = 1; b = D.k; c = this.a + this.b; get sum() { return this.a + this.b + this.c; } get deep() { return this.sum * 2 + this.twice(this.c); } twice(x) { return x + x; } get bad() { if (this.a > 900) throw new Error("big " + this.a); return this.a; } }
+class Q extends P { d = this.sum; get sum() { return super.sum + 1; } }
+var pr = new Proxy({}, { get(t, k) { return k === "n" ? 5 : k.length; } });
+var r = [], s = 0, t = 0, u = 0, e = 0;
+for (var i = 0; i < 3000; i++) {
+  var p = i % 3 ? new P() : new Q();
+  p.a = i;
+  s += p.sum + p.deep;
+  t += pr.n + pr.xyz;
+  try { u += p.bad; } catch (x) { e++; }
+  if (i % 1000 == 999) r.push(s, t, u, e, p.c, p.d === undefined ? "u" : p.d);
+}
+r.join()
+----
+1528502,8000,405450,99,4,9,6057001,16000,405450,1099,4,u,13585500,24000,405450,2099,4,u
+==== js Reflect.set with a receiver: a proxy of the target without traps (a plain store), a read-only and a new property, traps that see the define, a plain object receiver, a symbol key
+var log = [];
+var t = { a: 1 }; Object.defineProperty(t, "ro", { value: 1, writable: false, configurable: true });
+var p = new Proxy(t, {});
+var q = new Proxy(t, { defineProperty(tt, k, d) { log.push("def " + k + " " + JSON.stringify(d)); return Reflect.defineProperty(tt, k, d); }, getOwnPropertyDescriptor(tt, k) { log.push("gopd " + k); return Reflect.getOwnPropertyDescriptor(tt, k); } });
+log.push(Reflect.set(t, "a", 2, p), t.a, Reflect.set(t, "ro", 5, p), t.ro, Reflect.set(t, "n", 3, p), t.n);
+log.push(Reflect.set(t, "a", 7, q), t.a);
+var o2 = {}; log.push(Reflect.set(t, "a", 9, o2), t.a, o2.a);
+var s = Symbol("s"); t[s] = 1; log.push(Reflect.set(t, s, 4, p), t[s]);
+log.join("|")
+----
+true|2|false|1|true|3|gopd a|def a {"value":7}|true|7|true|7|9|true|4
+==== js private fields read and written in hot loops (compiled code reads and writes them in place), another shape, string and object values, a missing field
+class A { #x = 1; #s = "a"; #o = null; get x() { return this.#x; } bump(v) { var r = (this.#x = this.#x + v); return r; } tag(i) { this.#s = "s" + (i % 3); this.#o = { i: i }; return this.#s + this.#o.i; } static peek(a) { return a.#x; } }
+class B extends A { y = 2; z = 3; }
+var r = [], s = 0, t = "";
+for (var i = 0; i < 3000; i++) {
+  var a = i % 4 ? new A() : new B();
+  s += a.bump(i) + a.x + A.peek(a);
+  if (i % 500 == 0) t += a.tag(i);
+}
+try { A.peek({}); } catch (e) { r.push(e instanceof TypeError); }
+r.push(s, t);
+r.join()
+----
+true,13504500,s00s2500s11000s01500s22000s12500
+
+==== js charCodeAt and codePointAt of a long non-ASCII text read from str_cache units in compiled code (two texts in turn, a surrogate pair, odd indexes) and Math.imul of two numbers in callx
+var a = "é😀x".repeat(1200) + "tail", b = "ascii text ".repeat(300), c = "ö" + "zz".repeat(900);
+a = JSON.parse(JSON.stringify(a)); c = JSON.parse(JSON.stringify(c));
+function sum(t, n) { var s = 0; for (var i = 0; i < n; i++) s += t.charCodeAt(i) | 0; return s; }
+function cps(t, n) { var s = 0; for (var i = 0; i < n; i++) s += t.codePointAt(i) || 0; return s; }
+function odd(t) { return [t.charCodeAt(1.5), t.charCodeAt(-1), t.charCodeAt(t.length), t.codePointAt(t.length), t.charCodeAt("2"), t.codePointAt(1)].join(" "); }
+var r = [];
+for (var k = 0; k < 3; k++) r.push(sum(a, a.length + 2), cps(a, a.length), sum(c, c.length), sum(b, b.length + 1), cps(b, b.length), cps(c, 5));
+r.push(odd(a), odd(b), odd(c));
+function mix(n) { var x = 0x811c9dc5; for (var i = 0; i < n; i++) x = Math.imul(x ^ i, 16777619) ^ Math.imul(x, 0x9E3779B9) ^ Math.imul(-2.5, i); return x; }
+r.push(mix(500), Math.imul(2147483648, 3), Math.imul(1e20, 3), Math.imul(NaN, 2), Math.imul(-1.9, 5), Math.imul(4294967295, 4294967295), Math.imul(3));
+r.join(",")
+----
+135050826,222836826,219846,311400,311400,734,135050826,222836826,219846,311400,311400,734,135050826,222836826,219846,311400,311400,734,55357 NaN NaN  56832 128512,115 NaN NaN  99 115,122 NaN NaN  122 122,-1351826613,-2147483648,691011584,0,-5,1,0
+
+==== js switch case tests done in one op (R_CASES) and its cache of fixed cases: symbols, duplicates, -0 and NaN, strings with other handles, fall through and a default in the middle, the consts of a scope made per call, let cases that change, a const case in its TDZ, nested switches in a generator, mixed kinds, more new string handles than the cache keeps, member-expression cases (no R_CASES)
+"use strict";
+const out = [];
+const A = Symbol("A"), B = Symbol("B"), C = Symbol("C"), D = Symbol("D"), E = Symbol("E");
+function f(x) {
+  switch (x) {
+    case A: return "a";
+    case B: return "b";
+    case C: return "c";
+    case D: return "d";
+    case E: return "e";
+    default: return "def";
+  }
+}
+for (let r = 0; r < 3; r++) for (const v of [A, B, C, D, E, Symbol("A"), 1, "A", null, undefined]) out.push(f(v));
+// duplicates: first wins
+const X = 1, Y = 1;
+function g(v) { switch (v) { case 0: return 0; case X: return "X"; case Y: return "Y"; case 2: return 2; case 3: return 3; } return "none"; }
+for (let r = 0; r < 3; r++) out.push(g(1), g(2), g(-0), g(0), g(NaN), g("1"));
+// strings with different handles
+function s(v) { switch (v) { case "alpha": return 1; case "beta": return 2; case "gamma": return 3; case "delta": return 4; case "eps": return 5; default: return 0; } }
+for (let r = 0; r < 4; r++) out.push(s("al" + "pha".slice(0, 3)), s(["be","ta"].join("")), s("gamma"), s("delta"), s("zeta"), s(String.fromCharCode(101,112,115)));
+// fallthrough + default in the middle
+function ft(v) { let a = ""; switch (v) { case 1: a += "1"; case 2: a += "2"; default: a += "d"; case 3: a += "3"; break; case 4: a += "4"; case 5: a+="5"; } return a; }
+for (let r = 0; r < 3; r++) for (const v of [1,2,3,4,5,6]) out.push(ft(v));
+// consts of a function scope: a new scope per call
+function mk(seed) {
+  const P = {n: seed}, Q = {n: seed + 1}, R = {n: seed + 2}, S = {n: seed + 3};
+  const pick = (v) => { switch (v) { case P: return "P" + P.n; case Q: return "Q"; case R: return "R"; case S: return "S"; default: return "-"; } };
+  return { P, Q, R, S, pick };
+}
+const m1 = mk(1), m2 = mk(10);
+for (let r = 0; r < 3; r++) out.push(m1.pick(m1.R), m2.pick(m2.R), m1.pick(m2.R), m2.pick(m1.P), m2.pick(m2.P), m1.pick(m1.S));
+// let cases: values change
+let L1 = 1, L2 = 2, L3 = 3, L4 = 4;
+function lt(v) { switch (v) { case L1: return "L1"; case L2: return "L2"; case L3: return "L3"; case L4: return "L4"; } return "no"; }
+out.push(lt(2), lt(2)); L1 = 2; out.push(lt(2)); L1 = 9; out.push(lt(2), lt(9));
+// TDZ: a const case before its declaration
+function tz(v) { switch (v) { case 1: return 1; case 2: return 2; case T1: return "t1"; case T2: return "t2"; case 5: return 5; } return "none"; }
+try { out.push(tz(1), tz(2)); out.push(tz(5)); } catch (e) { out.push(e.constructor.name); }
+const T1 = 3;
+try { out.push(tz(3)); out.push(tz(5)); } catch (e) { out.push(e.constructor.name); }
+const T2 = 4;
+out.push(tz(4), tz(5), tz(3), tz(9));
+// nested switches and switch in generator
+function* gen(vs) { for (const v of vs) { switch (v) { case A: yield 1; break; case B: yield 2; break; case C: switch (v) { case A: yield 9; break; case B: yield 8; break; case C: yield 7; break; case D: yield 6; break; } break; case D: yield 4; break; } } }
+out.push([...gen([A, B, C, D, E, C])].join(","));
+// mixed int and others
+function mx(v) { switch (v) { case 1: return "i1"; case "1": return "s1"; case true: return "t"; case null: return "n"; case undefined: return "u"; case 2.5: return "f"; default: return "d"; } }
+for (let r = 0; r < 3; r++) for (const v of [1, "1", true, null, undefined, 2.5, false, 0, 1.0, void 0]) out.push(mx(v));
+// many cases (int + const mixed) to fill cache past half
+const K = []; for (let i = 0; i < 40; i++) K.push(Symbol(i));
+const src = "(function(K){ return function(v){ switch(v){" + K.map((_, i) => `case K[${i}]: return ${i};`).join("") + "default: return -1; } } })";
+const big = eval(src)(K);
+let sum = 0; for (let r = 0; r < 5; r++) for (let i = 0; i < 40; i++) sum += big(K[i]);
+out.push(sum);
+out.join("|")
+----
+a|b|c|d|e|def|def|def|def|def|a|b|c|d|e|def|def|def|def|def|a|b|c|d|e|def|def|def|def|def|X|2|0|0|none|none|X|2|0|0|none|none|X|2|0|0|none|none|1|2|3|4|0|5|1|2|3|4|0|5|1|2|3|4|0|5|1|2|3|4|0|5|12d3|2d3|3|45|5|d3|12d3|2d3|3|45|5|d3|12d3|2d3|3|45|5|d3|R|R|-|-|P10|S|R|R|-|-|P10|S|R|R|-|-|P10|S|L2|L2|L1|L2|L1|1|2|ReferenceError|t1|ReferenceError|t2|5|t1|none|1,2,7,4,7|i1|s1|t|n|u|f|d|d|i1|u|i1|s1|t|n|u|f|d|d|i1|u|i1|s1|t|n|u|f|d|d|i1|u|3900
+
+==== js rest parameters made in renter (register VM fast call) and spread fast paths: array spread appends in place, call spread of an array to a JS function, holes, generators, methods, constructors, bound functions, a patched Array iterator
+function r1(a, ...xs) { return a + ":" + xs.length + ":" + xs.join(","); }
+function r2(...xs) { return xs; }
+function r3(a, b, ...xs) { return [a, b, xs.length, arguments.length].join("/"); }
+const o = { m(x, ...r) { return this === o ? r.length + x : "bad"; } };
+class C { v(i, f, ...a) { return f(i, ...a); } }
+function* g(...xs) { yield* xs; }
+const out = [];
+for (let i = 0; i < 3; i++) {
+  out.push(r1(1), r1(1, 2), r1(1, 2, 3, 4), r2().length, r2(1, 2).join(), r3(), r3(1), r3(1, 2, 3, 4), o.m(5, 6, 7), o.m(1));
+  out.push(new C().v(1, (a, b, c) => [a, b, c].join("-"), 2, 3), [...g(4, 5, 6)].join());
+  const arr = r2(9); arr.push(1); out.push(arr.length, r2(9).length);
+}
+function f(a,b,c){ return [a,b,c,arguments.length].join(","); }
+function g(...r){ return r.length + ":" + r.join("|"); }
+const a=[1,2,3,4];
+out.push(f(...a), g(...a), g(...[]), f(...[1]));
+const h=[1,,3]; out.push(g(...h), [...h].length, 1 in [...h]);
+const ob={m(x,y){ return this.k+x+y; }, k:10}; out.push(ob.m(...[1,2]));
+out.push([0, ...a, ...a, 9].join());
+class A2 extends Array {} const s=A2.from([5,6]); out.push(g(...s), [...s].join());
+const p=[7,8]; p[Symbol.iterator]=function*(){ yield 42; }; out.push(g(...p), [...p].join());
+function K(x,y){ this.v=x+y; } out.push(new K(...[2,3]).v);
+const saved=Array.prototype[Symbol.iterator];
+Array.prototype[Symbol.iterator]=function*(){ yield "patched"; };
+out.push(g(...[1,2]), [...[1,2]].join());
+Array.prototype[Symbol.iterator]=saved;
+out.push(Math.max(...a), String.fromCharCode(...[72,105]));
+const big=[]; for(let i=0;i<1000;i++) big.push(i); out.push(g(...big).length);
+function d(x=5,...r){ return x+":"+r; } out.push(d(...[undefined,1,2]));
+const bound=f.bind(null,0); out.push(bound(...[1,2]));
+out.push((function(){ "use strict"; return g(...arguments); })(1,2,3));
+out.join("|")
+----
+1:0:|1:1:2|1:3:2,3,4|0|1,2|//0/0|1//0/1|1/2/2/4|7|1|1-2-3|3,:,4,|,5,|,6|2|1|1:0:|1:1:2|1:3:2,3,4|0|1,2|//0/0|1//0/1|1/2/2/4|7|1|1-2-3|3,:,4,|,5,|,6|2|1|1:0:|1:1:2|1:3:2,3,4|0|1,2|//0/0|1//0/1|1/2/2/4|7|1|1-2-3|3,:,4,|,5,|,6|2|1|1,2,3,4|4:1|2|3|4|0:|1,,,1|3:1||3|3|true|13|0,1,2,3,4,1,2,3,4,9|2:5|6|5,6|1:42|42|5|1:patched|patched|4|Hi|3894|5:1,2|0,1,2,3|3:1|2|3
+
+==== js plain function calls entered straight from R_CALL (rstate 2) and method cache hits in R_GET_METHOD: sloppy and strict this, call with a primitive this, missing and extra arguments, recursion, stack overflow, closures with an env
+function sl(){ return typeof this + (this === globalThis); }
+function st(){ "use strict"; return typeof this; }
+var o={sl, st, n:5, m(a,b){ return this.n + (a||0) + (b===undefined); }};
+var out=[];
+for (var i=0;i<3;i++){ out.push(sl(), st(), o.sl(), o.st(), sl.call(5), st.call(5), o.m(), o.m(1,2,3)); }
+function rec(n){ return n ? rec(n-1)+1 : 0; } out.push(rec(500));
+try { (function inf(){ return inf(); })(); } catch(e) { out.push(e instanceof RangeError); }
+function clo(){ var x=1; function g(){ return x++; } return g; } var g=clo(); out.push(g(), g());
+function loc(a){ var u; var w; return [a, u, w].join("-"); } out.push(loc(), loc(1), loc(1,2));
+class K { m(){ return this instanceof K; } } out.push(new K().m());
+out.join(",")
+----
+objecttrue,undefined,objectfalse,object,objectfalse,number,6,6,objecttrue,undefined,objectfalse,object,objectfalse,number,6,6,objecttrue,undefined,objectfalse,object,objectfalse,number,6,6,500,true,1,2,--,1--,1--,true
+==== js Map and Set string keys with the hash kept per string handle: many keys, deletes, freed handles reused after collections, appended strings, non-ASCII and empty keys
+const out = [];
+const m = new Map(), s = new Set();
+for (let r = 0; r < 4; r++) {
+  for (let i = 0; i < 2000; i++) { const k = "k" + (i % 300) + "_" + r; m.set(k, i); s.add(k); }
+  let hits = 0;
+  for (let i = 0; i < 300; i++) { if (m.has("k" + i + "_" + r)) hits++; if (s.has(["k", i, "_", r].join(""))) hits++; }
+  out.push(hits, m.size, s.size);
+  for (let i = 0; i < 300; i += 2) { m.delete("k" + i + "_" + r); s.delete("k" + i + "_" + r); }
+  out.push(m.get("k1_" + r), m.get("k2_" + r), m.size, s.has("k3_" + r), s.has("k4_" + r));
+  let junk = []; for (let i = 0; i < 5000; i++) junk.push("j" + i + "x".repeat(i % 7)); junk = null;
+}
+let a = "ab"; let b = a + "cd"; m.set(b, 1); let c = b + "ef"; m.set(c, 2); out.push(m.get("abcd"), m.get("abcdef"), m.get("ab" + "cd" + "ef"));
+const u = "é" + "ü"; m.set(u, 3); out.push(m.get("éü"), m.get("éü"));
+out.join(",")
+----
+600,300,300,1801,,150,true,false,600,450,450,1801,,300,true,false,600,600,600,1801,,450,true,false,600,750,750,1801,,600,true,false,1,2,2,3,3
+
+==== js /u regexes never start inside a surrogate pair
+var out=[]; var s="a😀b𝒳c";
+out.push(s.replace(/[^\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/gu, "?"));
+out.push("😀".replace(/[\uDE00]/gu, "L") === "😀");
+out.push("😀".search(/\uDE00/u), "😀".search(/\uDE00/));
+var re=/./gu; re.lastIndex=2; var m=re.exec("a😀b"); out.push(m.index+":"+m[0].length+":"+re.lastIndex);
+out.push("x😀y".replace(/(.)/gu, "[$1]"));
+out.join(' | ')
+----
+a😀b𝒳c | true | -1 | 1 | 1:2:3 | [x][😀][y]
+
+==== js a class up to U+10FFFF built from a string (saxes, ExcelJS)
+var CHAR = "\t\n\r -\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}";
+var re = new RegExp("^[" + CHAR + "]$", "u");
+var s = String.fromCodePoint(0x10FFFF);
+[re.test("a"), re.test("\u{1F600}"), re.test("\uFFFE"), re.test(s), s.length, s.charCodeAt(1), s.codePointAt(0)].join(",")
+----
+true,true,false,true,2,57343,1114111
+
+==== js typed arrays of every kind over bytes: values, shared views, DataView, NaN bits, copies
+function fill(t, vals) { for (var i = 0; i < t.length; i++) t[i] = vals[i % vals.length]; return t; }
+function sum(t) { var s = []; for (var i = 0; i < t.length; i++) s.push(Object.is(t[i], -0) ? "-0" : String(t[i])); return s.join(" "); }
+var vals = [0, -0, 1, -1, 127, 128, 255, 256, -129, 65535, 65536, -32769, 2147483647, 2147483648, -2147483649, 4294967296, 1.5, -1.5, 2.5, 3e9, -3e9, NaN, Infinity, -Infinity, 0.1];
+var out = [];
+var kinds = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array];
+for (var k = 0; k < kinds.length; k++) out.push(kinds[k].name + ":" + sum(fill(new kinds[k](vals.length), vals)));
+// views of several kinds over one buffer, at offsets
+var b = new ArrayBuffer(64), f64 = new Float64Array(b), i32 = new Int32Array(b, 8, 4), u8 = new Uint8Array(b), f32 = new Float32Array(b, 16), u16 = new Uint16Array(b, 2, 5);
+for (var r = 0; r < 3; r++) {
+  for (var i = 0; i < f64.length; i++) f64[i] = i * 1.25 - r;
+  for (var i = 0; i < i32.length; i++) i32[i] = i32[i] ^ (i * 0x01010101 + r);
+  for (var i = 0; i < u16.length; i++) u16[i] = u16[i] + 77 * r;
+  for (var i = 0; i < f32.length; i++) f32[i] = f32[i] * 0.5;
+}
+out.push(sum(u8), sum(f64), sum(i32), sum(f32), sum(u16));
+var dv = new DataView(b, 4); dv.setFloat64(1, -2.75); dv.setInt16(30, -2); dv.setUint32(40 % 56, 0xdeadbeef, true);
+out.push(dv.getFloat64(1), dv.getInt16(30), dv.getUint32(40, true), dv.getUint32(40), sum(new Int8Array(b, 40, 8)));
+// a NaN with a payload through Int32 bits read as Float64 and Float32
+var nb = new ArrayBuffer(8), ni = new Uint32Array(nb), nf = new Float64Array(nb), ng = new Float32Array(nb);
+ni[0] = 1; ni[1] = 0x7ff00000; out.push(nf[0], String(nf[0] + 1)); ni[0] = 0x7f800001; out.push(ng[0]);
+// subarray, set, copyWithin, slice, fill, sort over bytes
+var big = fill(new Int16Array(40), [5, -3, 300, -32768, 7]);
+var sub = big.subarray(3, 30); sub.set([9, 8, 7], 2); big.copyWithin(30, 0, 10);
+out.push(sum(big), sum(sub.slice(1, 9)), sum(new Uint8Array(big.buffer, 10, 12)), sum(fill(new Float32Array(6), [3, -1, NaN, 0.5]).sort()));
+var c8 = new Uint8Array(20); c8.set(new Uint8Array([1, 2, 3, 250]), 3); c8.set(c8.subarray(2, 9), 5); out.push(sum(c8));
+var cf = new Float64Array(4); cf.set([1.5, -0, 3]); var cg = new Float64Array(cf.buffer.slice(0)); out.push(sum(cg), sum(new Uint8Array(cf.buffer, 0, 8)));
+out.join("\n")
+----
+Int8Array:0 0 1 -1 127 -128 -1 0 127 -1 0 -1 -1 0 -1 0 1 -1 2 0 0 0 0 0 0
+Uint8Array:0 0 1 255 127 128 255 0 127 255 0 255 255 0 255 0 1 255 2 0 0 0 0 0 0
+Uint8ClampedArray:0 0 1 0 127 128 255 255 0 255 255 0 255 255 0 255 2 0 2 255 0 0 255 0 0
+Int16Array:0 0 1 -1 127 128 255 256 -129 -1 0 32767 -1 0 -1 0 1 -1 2 24064 -24064 0 0 0 0
+Uint16Array:0 0 1 65535 127 128 255 256 65407 65535 0 32767 65535 0 65535 0 1 65535 2 24064 41472 0 0 0 0
+Int32Array:0 0 1 -1 127 128 255 256 -129 65535 65536 -32769 2147483647 -2147483648 2147483647 0 1 -1 2 -1294967296 1294967296 0 0 0 0
+Uint32Array:0 0 1 4294967295 127 128 255 256 4294967167 65535 65536 4294934527 2147483647 2147483648 2147483647 0 1 4294967295 2 3000000000 1294967296 0 0 0 0
+Float32Array:0 -0 1 -1 127 128 255 256 -129 65535 65536 -32769 2147483648 2147483648 -2147483648 4294967296 1.5 -1.5 2.5 3000000000 -3000000000 NaN Infinity -Infinity 0.10000000149011612
+Float64Array:0 -0 1 -1 127 128 255 256 -129 65535 65536 -32769 2147483647 2147483648 -2147483649 4294967296 1.5 -1.5 2.5 3000000000 -3000000000 NaN Infinity -Infinity 0.1
+0 0 154 0 154 0 154 192 156 0 154 0 3 1 233 190 4 2 130 1 5 3 99 60 0 0 0 0 0 0 124 63 0 0 0 0 0 0 136 63 0 0 0 0 0 0 145 63 0 0 0 0 0 0 150 63 0 0 0 0 0 0 155 63
+-1664.1503929197788 -0.000011922813445197897 8.245051834774696e-18 0.0068359375 0.01171875 0.0166015625 0.021484375 0.0263671875
+10092700 -1092026109 25297412 1013121797
+4.77573502821858e-38 0.013855700381100178 0 0.984375 0 1.0625 0 1.1328125 0 1.171875 0 1.2109375
+154 154 49306 156 154
+-2.75
+-2
+3735928559
+4022250974
+0 0 0 0 -17 -66 -83 -34
+NaN
+NaN
+NaN
+5 -3 300 -32768 7 9 8 7 -32768 7 5 -3 300 -32768 7 5 -3 300 -32768 7 5 -3 300 -32768 7 5 -3 300 -32768 7 5 -3 300 -32768 7 9 8 7 -32768 7
+7 9 8 7 -32768 7 5 -3
+9 0 8 0 7 0 0 128 7 0 5 0
+-1 -1 0.5 3 3 NaN
+0 0 0 1 2 0 1 2 3 250 0 0 0 0 0 0 0 0 0 0
+1.5 -0 3 0
+0 0 0 0 0 0 248 63
+
+==== js s += x on a long string: the old value, a second append from it, reads between appends
+var s = '';
+for (var i = 0; i < 400; i++) s += String.fromCharCode(97 + i % 26);
+var keep = s;
+s += 'X';
+var t = keep + 'Y';
+var u = s + 'Z';
+var mid = s.length + ' ' + keep.length + ' ' + t.length + ' ' + u.length;
+s += '\u00e9\ud83d\ude00';
+var c = s.charCodeAt(s.length - 1) + ' ' + s.slice(-4) + ' ' + keep.slice(-3) + ' ' + t.slice(-2) + ' ' + u.slice(-3);
+var o = { text: '' };
+for (var j = 0; j < 300; j++) o.text += j % 10;
+[mid, c, s.length > 400, o.text.length, o.text.slice(295), (s + s).length, s.indexOf('X'), u === s.slice(0, 401) + 'Z'].join(',')
+----
+401 400 401 402,56832 Xé😀 hij jY jXZ,true,300,56789,808,400,true

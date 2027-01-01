@@ -93,13 +93,19 @@ struct FnState {
 
 pub struct Compiler {
     pub ast: Ast,
-    pub atoms: HashMap<String, int>,
-    pub atom_names: Vec<String>,
+    pub tab: AtomTab,
     pub protos: Vec<Proto>,
     pub proto_base: int,
     pub scopes: Vec<Scope>,
     pub binds: Vec<Binding>,
     node_scope: HashMap<int, int>,
+    /// The proto each function node compiled to: a block compiled twice
+    /// (a finally block, once for the normal path and once for the
+    /// exception path) reuses it; compiling it again would place its
+    /// bindings a second time.
+    fn_protos: HashMap<int, int>,
+    /// the native stack where compiling began (stack_deeper_than)
+    sp0: int,
     ref_bind: HashMap<int, int>,
     /// the references that check for the uninitialized marker
     tdz_refs: HashMap<int, bool>,
@@ -137,16 +143,17 @@ pub struct Compiler {
 }
 
 impl Compiler {
-    pub fn new(ast: Ast, atoms: HashMap<String, int>, atom_names: Vec<String>, proto_base: int) -> Compiler {
+    pub fn new(ast: Ast, tab: AtomTab, proto_base: int) -> Compiler {
         Compiler {
             ast: ast,
-            atoms: atoms,
-            atom_names: atom_names,
+            tab: tab,
             protos: Vec::new(),
             proto_base: proto_base,
             scopes: Vec::new(),
             binds: Vec::new(),
             node_scope: HashMap::new(),
+            fn_protos: HashMap::new(),
+            sp0: crate::vm::native_sp(),
             ref_bind: HashMap::new(),
             tdz_refs: HashMap::new(),
             decl_idents: HashMap::new(),
@@ -168,21 +175,26 @@ impl Compiler {
     }
 
     pub fn atom(&mut self, s: &str) -> int {
-        match self.atoms.get(s) {
-            Some(a) => *a,
-            None => {
-                let a = self.atom_names.len() as int;
-                self.atom_names.push(String::from(s));
-                self.atoms.insert(String::from(s), a);
-                a
-            }
-        }
+        self.tab.atom(s)
     }
 
     fn fail(&mut self, msg: &str) {
         if self.error.is_empty() {
             self.error = String::from(msg);
         }
+    }
+
+    /// Whether the nesting has used the native stack up: an error, and the
+    /// walk stops there.
+    fn too_nested(&mut self) -> bool {
+        if !self.error.is_empty() {
+            return true;
+        }
+        if !crate::vm::stack_deeper_than(self.sp0, crate::vm::parse_stack_budget()) {
+            return false;
+        }
+        self.fail("SyntaxError: Maximum call stack size exceeded");
+        true
     }
 
     // =====================================================================
@@ -259,6 +271,9 @@ impl Compiler {
 
     /// `var` declarations of a function body, not entering nested functions.
     fn hoist_vars(&mut self, n: int, scope: int) {
+        if self.too_nested() {
+            return;
+        }
         if n < 0 {
             return;
         }
@@ -433,6 +448,9 @@ impl Compiler {
     }
 
     fn resolve(&mut self, n: int, scope: int) {
+        if self.too_nested() {
+            return;
+        }
         let name = self.ast.nodes[n as usize].s.clone();
         let b = self.lookup(scope, name.as_str());
         if !self.with_scopes.is_empty() && !self.decl_idents.contains_key(&n) {
@@ -636,6 +654,9 @@ impl Compiler {
     }
 
     fn visit(&mut self, n: int, scope: int) {
+        if self.too_nested() {
+            return;
+        }
         if n < 0 {
             return;
         }
@@ -1092,7 +1113,7 @@ impl Compiler {
         for wb in list.iter() {
             self.push_str(name.as_str());
             self.load_bind(*wb);
-            self.op(OP_IN);
+            self.emit(OP_IN, 1, 0);
             let jf = self.emit(OP_JF, 0, 0);
             self.load_bind(*wb);
             if store {
@@ -1329,6 +1350,15 @@ impl Compiler {
 
     /// Compiles the function node `n`; answers its proto index.
     fn function(&mut self, n: int) -> int {
+        if let Some(p) = self.fn_protos.get(&n) {
+            return *p;
+        }
+        let p = self.function_new(n);
+        self.fn_protos.insert(n, p);
+        p
+    }
+
+    fn function_new(&mut self, n: int) -> int {
         let flags = self.ast.nodes[n as usize].flags;
         let scope = match self.node_scope.get(&n) {
             Some(s) => *s,
@@ -1513,6 +1543,9 @@ impl Compiler {
     // ---- statements
 
     fn statement(&mut self, n: int) {
+        if self.too_nested() {
+            return;
+        }
         if n < 0 {
             return;
         }
@@ -1791,11 +1824,18 @@ impl Compiler {
                 if fin >= 0 {
                     // the finally block runs with the entries below it
                     let saved: Vec<Ctl> = self.split_ctl(i);
-                    if ret {
-                        // keep the return value under the finally block
-                        self.block(fin);
-                    } else {
-                        self.block(fin);
+                    // a return's value (and what lies above it) stays on
+                    // the stack through the finally block: a break or
+                    // continue there pops them on its way out
+                    let mut k: int = 0;
+                    while ret && k < above {
+                        self.f().ctl.push(Ctl { kind: CT_ITEM, labels: Vec::new(), breaks: Vec::new(), conts: Vec::new(), finally_node: -1, installed: false });
+                        k += 1;
+                    }
+                    self.block(fin);
+                    while k > 0 {
+                        self.f().ctl.pop();
+                        k -= 1;
                     }
                     self.join_ctl(saved);
                 }
@@ -2195,8 +2235,11 @@ impl Compiler {
         if c >= 0 {
             let mut t2: int = -1;
             if d >= 0 {
+                // the caught value stays under the catch block (its
+                // handler's depth includes it); a copy is bound
                 t2 = self.emit(OP_TRY, 0, 0);
                 self.f().ctl.push(Ctl { kind: CT_TRY, labels: Vec::new(), breaks: Vec::new(), conts: Vec::new(), finally_node: d, installed: true });
+                self.f().ctl.push(Ctl { kind: CT_ITEM, labels: Vec::new(), breaks: Vec::new(), conts: Vec::new(), finally_node: -1, installed: false });
             }
             let scope = match self.node_scope.get(&c) {
                 Some(s) => *s,
@@ -2206,8 +2249,11 @@ impl Compiler {
             self.cur_scope = scope;
             let pushed = self.enter_scope(scope, false);
             if b >= 0 {
+                if d >= 0 {
+                    self.op(OP_DUP);
+                }
                 self.assign_pattern(b, true);
-            } else {
+            } else if d < 0 {
                 self.op(OP_POP);
             }
             let list = self.ast.nodes[c as usize].list.clone();
@@ -2219,11 +2265,16 @@ impl Compiler {
             self.cur_scope = saved;
             if d >= 0 {
                 self.f().ctl.pop();
+                self.f().ctl.pop();
                 self.op(OP_END_TRY);
+                self.op(OP_POP);
                 self.block(d);
                 let j2 = self.emit(OP_JUMP, 0, 0);
                 self.patch(t2);
+                // under the new exception lies the caught value
+                self.f().ctl.push(Ctl { kind: CT_ITEM, labels: Vec::new(), breaks: Vec::new(), conts: Vec::new(), finally_node: -1, installed: false });
                 self.finally_on_exception(d);
+                self.f().ctl.pop();
                 self.patch(j2);
             }
         } else {
@@ -2401,6 +2452,9 @@ impl Compiler {
     }
 
     fn expr(&mut self, n: int) {
+        if self.too_nested() {
+            return;
+        }
         let k = self.ast.nodes[n as usize].kind;
         let (a, b, c) = (self.ast.nodes[n as usize].a, self.ast.nodes[n as usize].b, self.ast.nodes[n as usize].c);
         if k == N_YIELD {
@@ -2796,7 +2850,7 @@ impl Compiler {
         // the site's template object is made once: a constant slot keeps it
         let fi = self.fs.len() - 1;
         let slot = self.fs[fi].proto.consts.len() as int;
-        self.fs[fi].proto.consts.push(Val::Undef);
+        self.fs[fi].proto.consts.push(Val::Undef());
         let cnt = strs.len() as int;
         let site = self.emit(OP_TEMPLATE_OBJ, 0, slot);
         for s in strs.iter() {

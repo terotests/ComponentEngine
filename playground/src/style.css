@@ -131,6 +131,7 @@ button:disabled { opacity: .5; cursor: default; }
 .results .ratio { color: var(--text-muted); font-size: 11px; margin-left: 4px; }
 .results .wrong { color: var(--bad); }
 .results .err { color: var(--bad); }
+.results .err .errmsg { display: block; font-size: 11px; line-height: 1.3; white-space: normal; word-break: break-word; max-width: 22em; margin-left: auto; text-align: right; }
 .results .pending { color: var(--text-muted); }
 .results td[title] { cursor: help; }
 
@@ -173,3 +174,10 @@ textarea#code {
 .zoo-details .why { color: var(--text-muted); font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; }
 .zoo-details .err { color: var(--bad); }
 progress { width: 140px; }
+.results.js3 td:first-child, .results.js3 th:first-child { text-align: left; }
+.results.js3 tr.member td { font-size: 12px; color: var(--text-secondary); }
+.results.js3 tr.member td:first-child { padding-left: 24px; }
+.results.js3 tr.total td { border-bottom: 2px solid var(--border); }
+.js3-gaps { font-size: 12px; line-height: 1.45; background: var(--surface-1); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; overflow-x: auto; white-space: pre; max-height: 32em; }
+.js3-skipped { font-size: 13px; color: var(--text-secondary); }
+.workload-list .ratio { color: var(--text-muted); font-size: 11px; }

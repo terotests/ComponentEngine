@@ -35,19 +35,23 @@ use crate::vm::{A_LENGTH, A_NAME, A_PROTOTYPE};
 
 // ---------------------------------------------------------------- layout
 
+/// a value's size in memory (value.rs Val: 8 bytes, NaN-boxed)
+pub const VS: u32 = 8;
+const VSU: usize = VS as usize;
+
 /// Where the parts of a Val lie in memory.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
     pub ok: bool,
     pub size: u32,
-    pub t_undef: u8,
-    pub t_null: u8,
-    pub t_bool: u8,
-    pub t_num: u8,
-    pub t_str: u8,
-    pub t_obj: u8,
+    pub t_undef: u32,
+    pub t_null: u32,
+    pub t_bool: u32,
+    pub t_num: u32,
+    pub t_str: u32,
+    pub t_obj: u32,
     /// Val::Big (a small BigInt): its value is a double at off_num
-    pub t_big: u8,
+    pub t_big: u32,
     /// offsets of the payloads
     pub off_bool: u32,
     pub off_num: u32,
@@ -134,8 +138,15 @@ pub struct Layout {
     pub str_data: u32,
     /// the String's byte length there, beside str_data
     pub str_blen: u32,
+    /// Vm.sc_s (the Rc's pointer), sc_ascii and sc_units (str_cache)
+    pub vm_sc_s: u32,
+    pub vm_sc_ascii: u32,
+    pub vm_sc_units_ptr: u32,
+    pub vm_sc_units_len: u32,
     pub off_pos: u32,
     pub off_cold: u32,
+    /// Cold.elems2's buffer word (hole marks)
+    pub cold_e2_ptr: u32,
     pub vm_shapes_ptr: u32,
     pub shape_size: u32,
     pub sh_nkeys: u32,
@@ -155,27 +166,18 @@ pub struct Layout {
     /// Cold.prim (an arrow's this)
     pub cold_prim: u32,
     pub vm_global: u32,
-    /// Cold.nums' buffer and length words (a typed array's buffer)
+    /// Cold.nums' and Cold.bytes' buffer and length words (a typed
+    /// array's buffer)
     pub cold_nums_p: u32,
     pub cold_nums_l: u32,
+    pub cold_bytes_p: u32,
+    pub cold_bytes_l: u32,
 }
 
 fn bytes_of(v: Val) -> [u8; 16] {
-    let mut buf = [0u8; 16];
+    // a value's 8 bytes, then 8 zero bytes
     let mut out = [0u8; 16];
-    if std::mem::size_of::<Val>() != 16 {
-        return out;
-    }
-    // SAFETY: buf is 16 bytes, zeroed, and Val (Copy, 16 bytes) is written
-    // into it unaligned; the bytes are then read one at a time with volatile
-    // loads, so a padding byte the write left alone reads as its zero and
-    // the compiler cannot reason the reads away
-    unsafe {
-        std::ptr::write_unaligned(buf.as_mut_ptr() as *mut Val, v);
-        for i in 0..16 {
-            out[i] = std::ptr::read_volatile(buf.as_ptr().add(i));
-        }
-    }
+    out[..8].copy_from_slice(&v.b.to_le_bytes());
     out
 }
 
@@ -257,8 +259,13 @@ pub fn probe() -> Layout {
         vm_jit_calls_len: 0,
         str_data: 0,
         str_blen: 0,
+        vm_sc_s: 0,
+        vm_sc_ascii: 0,
+        vm_sc_units_ptr: 0,
+        vm_sc_units_len: 0,
         off_pos: 0,
         off_cold: 0,
+        cold_e2_ptr: 0,
         vm_shapes_ptr: 0,
         shape_size: 0,
         sh_nkeys: 0,
@@ -278,76 +285,33 @@ pub fn probe() -> Layout {
         vm_global: 0,
         cold_nums_p: 0,
         cold_nums_l: 0,
+        cold_bytes_p: 0,
+        cold_bytes_l: 0,
     };
-    if l.size != 16 || std::mem::align_of::<Val>() != 8 {
+    if l.size != VS || std::mem::align_of::<Val>() != 8 {
         return l;
     }
-    let u = bytes_of(Val::Undef);
-    let n = bytes_of(Val::Null);
-    let bt = bytes_of(Val::Bool(true));
-    let bf = bytes_of(Val::Bool(false));
-    let x = 1.2345678901234567e-300f64;
-    let nm = bytes_of(Val::Num(x));
-    let s = bytes_of(Val::Str(0x5a3c_1e2d));
-    let o = bytes_of(Val::Obj(0x1b2c_3d4e));
-    let bg = bytes_of(Val::Big(x));
-    l.t_undef = u[0];
-    l.t_null = n[0];
-    l.t_bool = bt[0];
-    l.t_num = nm[0];
-    l.t_str = s[0];
-    l.t_obj = o[0];
-    l.t_big = bg[0];
-    let tags = [l.t_undef, l.t_null, l.t_bool, l.t_num, l.t_str, l.t_obj, l.t_big];
-    for i in 0..tags.len() {
-        for j in (i + 1)..tags.len() {
-            if tags[i] == tags[j] {
-                return l;
-            }
-        }
-    }
-    if bf[0] != bt[0] {
+    // NaN-boxed (value.rs): the tag is a value's top 16 bits, a number's
+    // is taken as 0xFFF8 (tag_at); the payloads are the low bits
+    l.t_undef = (crate::value::V_UNDEF >> 48) as u32;
+    l.t_null = (crate::value::V_NULL >> 48) as u32;
+    l.t_bool = (crate::value::V_BOOL >> 48) as u32;
+    l.t_num = 0xFFF8;
+    l.t_str = (crate::value::V_STR >> 48) as u32;
+    l.t_obj = (crate::value::V_OBJ >> 48) as u32;
+    l.t_big = (crate::value::V_BIG >> 48) as u32;
+    if Val::Obj(0x1b2c_3d4e).b != crate::value::V_OBJ | 0x1b2c_3d4e || Val::Num(1.5).b != 1.5f64.to_bits() {
         return l;
     }
-    // the bool: the one byte true and false differ in
-    let mut ob: i32 = -1;
-    for i in 1..16 {
-        if bt[i] != bf[i] {
-            if ob >= 0 || bt[i] != 1 || bf[i] != 0 {
-                return l;
-            }
-            ob = i as i32;
-        }
-    }
-    let xb = x.to_le_bytes();
-    let mut on: i32 = -1;
-    for off in [8usize, 4, 1] {
-        if off + 8 <= 16 && nm[off..off + 8] == xb {
-            on = off as i32;
-            break;
-        }
-    }
-    let sb = 0x5a3c_1e2di32.to_le_bytes();
-    let obb = 0x1b2c_3d4ei32.to_le_bytes();
-    let mut oi: i32 = -1;
-    for off in [4usize, 8, 1] {
-        if s[off..off + 4] == sb && o[off..off + 4] == obb {
-            oi = off as i32;
-            break;
-        }
-    }
-    if ob < 0 || on < 0 || oi < 0 || bg[on as usize..on as usize + 8] != xb {
-        return l;
-    }
-    l.off_bool = ob as u32;
-    l.off_num = on as u32;
-    l.off_int = oi as u32;
+    l.off_bool = 0;
+    l.off_num = 0;
+    l.off_int = 0;
     l.ok = true;
     // the buffer pointer of a Vec<Val>: the word of the Vec that holds it
     let mut v: Vec<Val> = Vec::with_capacity(7);
-    v.push(Val::Undef);
-    v.push(Val::Undef);
-    v.push(Val::Undef);
+    v.push(Val::Undef());
+    v.push(Val::Undef());
+    v.push(Val::Undef());
     let ptr = v.as_ptr() as usize;
     let mut vl: i32 = -1;
     let vs = std::mem::size_of::<Vec<Val>>();
@@ -376,10 +340,11 @@ pub fn probe() -> Layout {
         l.obj_ok = true;
         l.obj_size = std::mem::size_of::<JsObj>() as u32;
         l.off_shape = std::mem::offset_of!(JsObj, shape) as u32;
-        l.off_vals = (std::mem::offset_of!(JsObj, vals) + vp as usize) as u32;
+        // Slots.v is an SVec: its pointer (value 0) is all there is
+        l.off_vals = std::mem::offset_of!(JsObj, vals) as u32;
         l.off_inl0 = std::mem::offset_of!(JsObj, inl0) as u32;
         l.off_nv = std::mem::offset_of!(JsObj, nv) as u32;
-        assert!(std::mem::offset_of!(JsObj, inl1) == std::mem::offset_of!(JsObj, inl0) + 16);
+        assert!(std::mem::offset_of!(JsObj, inl1) == std::mem::offset_of!(JsObj, inl0) + VS as usize);
         l.off_proto = std::mem::offset_of!(JsObj, proto) as u32;
         l.off_class = std::mem::offset_of!(JsObj, class) as u32;
         l.off_epoch = std::mem::offset_of!(crate::vm::Vm, shape_epoch) as u32;
@@ -400,11 +365,14 @@ pub fn probe() -> Layout {
         // Elems.v is an EVec whose first field is its Vec (evec.rs)
         l.elems_vp = std::mem::offset_of!(crate::value::Elems, v) as u32 + std::mem::offset_of!(crate::evec::EVec, inner) as u32 + vp;
         l.elems_vl = std::mem::offset_of!(crate::value::Elems, v) as u32 + std::mem::offset_of!(crate::evec::EVec, inner) as u32 + vl;
+        l.cold_e2_ptr = std::mem::offset_of!(crate::value::Cold, elems2) as u32 + vp;
         l.off_rc = std::mem::offset_of!(JsObj, rc) as u32;
         let vc = 12 - vp - vl;
         l.off_ext = std::mem::offset_of!(JsObj, extensible) as u32;
-        l.off_vals_len = (std::mem::offset_of!(JsObj, vals)) as u32 + vl;
-        l.off_vals_cap = (std::mem::offset_of!(JsObj, vals)) as u32 + vc;
+        // in the SVec's header (vals_hdr: the pointer less 8)
+        l.off_vals_len = 0;
+        l.off_vals_cap = 4;
+        let _ = vc;
         l.vm_proxy_made = std::mem::offset_of!(crate::vm::Vm, proxy_made) as u32;
         l.vm_setters_ptr = std::mem::offset_of!(crate::vm::Vm, setter_atoms) as u32 + vp;
         l.vm_setters_len = std::mem::offset_of!(crate::vm::Vm, setter_atoms) as u32 + vl;
@@ -439,7 +407,7 @@ pub fn probe() -> Layout {
         l.vm_jit_calls_ptr = std::mem::offset_of!(crate::vm::Vm, jit_calls) as u32 + vp;
         l.vm_jit_calls_len = std::mem::offset_of!(crate::vm::Vm, jit_calls) as u32 + vl;
         l.str_data = str_probe(vp, vl);
-        let u = bytes_of(Val::Undef);
+        let u = bytes_of(Val::Undef());
         // SAFETY: written on the VM's thread before any code reads it
         unsafe {
             *std::ptr::addr_of_mut!(UNDEF16) = [
@@ -448,6 +416,10 @@ pub fn probe() -> Layout {
             ];
         }
         l.str_blen = 8 + vl;
+        l.vm_sc_s = std::mem::offset_of!(crate::vm::Vm, sc_s) as u32;
+        l.vm_sc_ascii = std::mem::offset_of!(crate::vm::Vm, sc_ascii) as u32;
+        l.vm_sc_units_ptr = std::mem::offset_of!(crate::vm::Vm, sc_units) as u32 + vp;
+        l.vm_sc_units_len = std::mem::offset_of!(crate::vm::Vm, sc_units) as u32 + vl;
         l.off_pos = std::mem::offset_of!(JsObj, pos) as u32;
         l.off_cold = std::mem::offset_of!(JsObj, cold) as u32;
         l.vm_shapes_ptr = std::mem::offset_of!(crate::vm::Vm, shapes) as u32 + vp;
@@ -470,6 +442,9 @@ pub fn probe() -> Layout {
         // words found above)
         l.cold_nums_p = std::mem::offset_of!(crate::value::Cold, nums) as u32 + vp;
         l.cold_nums_l = std::mem::offset_of!(crate::value::Cold, nums) as u32 + vl;
+        // and so is Vec<u8> (one RawVec layout for every element type)
+        l.cold_bytes_p = std::mem::offset_of!(crate::value::Cold, bytes) as u32 + vp;
+        l.cold_bytes_l = std::mem::offset_of!(crate::value::Cold, bytes) as u32 + vl;
     }
     l
 }
@@ -562,6 +537,27 @@ const I32_LOAD: u8 = 0x28;
 const I64_LOAD: u8 = 0x29;
 const F64_LOAD: u8 = 0x2b;
 const I32_LOAD8_U: u8 = 0x2d;
+const I32_LOAD16_U: u8 = 0x2f;
+const F32_LOAD: u8 = 0x2a;
+const I32_LOAD8_S: u8 = 0x2c;
+const I32_LOAD16_S: u8 = 0x2e;
+const I32_STORE16: u8 = 0x3b;
+const I32_GT_U: u8 = 0x4b;
+const I64_EXTEND_I32_U: u8 = 0xad;
+const I64_OR: u8 = 0x84;
+const I64_SHL: u8 = 0x86;
+const I64_SHR_U: u8 = 0x88;
+const I64_NE: u8 = 0x52;
+const I64_EQ: u8 = 0x51;
+const I64_AND: u8 = 0x83;
+const I32_WRAP_I64: u8 = 0xa7;
+const I64_TRUNC_F64_S: u8 = 0xb0;
+const F32_DEMOTE_F64: u8 = 0xb6;
+const F64_PROMOTE_F32: u8 = 0xbb;
+const I32_REINTERPRET_F32: u8 = 0xbc;
+const I64_REINTERPRET_F64: u8 = 0xbd;
+const F32_REINTERPRET_I32: u8 = 0xbe;
+const F64_REINTERPRET_I64: u8 = 0xbf;
 const I64_STORE: u8 = 0x37;
 const F64_STORE: u8 = 0x39;
 const I32_STORE8: u8 = 0x3a;
@@ -640,6 +636,8 @@ const L_DB: u32 = 30;
 /// callx: the caller's proto and frame size (CARGS 7, 8)
 const L_CPI: u32 = 31;
 const L_CFS: u32 = 32;
+// callx: f's object (callx_body)
+const L_FO: u32 = 33;
 /// the compiled function's own extra locals (inline_call): the caller's
 /// sp and bp while an inlined callee's body runs, and the callee's scope
 const L_SSP: u32 = 22;
@@ -659,8 +657,10 @@ const H_SET_PROP: u32 = 3;
 const H_OP: u32 = 4;
 const H_CALL: u32 = 5;
 const H_SLOW: u32 = 6;
-/// R_SWITCH tables up to this size are written as a chain of selects
-const SWITCH_MAX: usize = 64;
+/// R_SWITCH tables up to this size (every table regs.rs makes: at most
+/// 1024 keys, four slots a key) are written as a chain of selects, one
+/// for each slot that is not the default
+const SWITCH_MAX: usize = 4 * 1024 + 8;
 const H_RET: u32 = 7;
 const NHELPERS: u32 = 8;
 /// the largest function body compiled (bytes)
@@ -789,7 +789,7 @@ enum KnFx {
 fn kn_fx(ins: Op, spec: bool) -> KnFx {
     let kind = (ins.code & 255) as int;
     let sub = ((ins.code >> 8) & 255) as int;
-    if spec && ins.a >= 0 && (kind == R_ADD || kind == R_SUB || kind == R_MUL || (kind == R_ARITH && (sub == OP_SUB || sub == OP_MUL || sub == OP_DIV))) {
+    if spec && ins.a >= 0 && (kind == R_ADD || kind == R_SUB || kind == R_MUL || (kind == R_ARITH && (sub == OP_SUB || sub == OP_MUL || sub == OP_DIV || (sub >= OP_BAND && sub <= OP_USHR)))) {
         return KnFx::Spec(ins.a, ins.b, ins.c);
     }
     match kind {
@@ -894,6 +894,15 @@ fn kn_plan(code: &[Op], rtab: &[int], spec: &[bool], starts: &[bool], skip_to: &
     (fix, inb)
 }
 
+/// A callee's register code as inline_call sees it: an R_CASES (a
+/// switch's tests in one op, regs.rs case_run) as the R_NOP it stands on.
+pub fn jit_ops(code: &[Op]) -> std::borrow::Cow<'_, [Op]> {
+    if !code.iter().any(|o| (o.code & 255) as int == R_CASES) {
+        return std::borrow::Cow::Borrowed(code);
+    }
+    std::borrow::Cow::Owned(code.iter().map(|o| if (o.code & 255) as int == R_CASES { Op { code: (R_NOP as i32) | (o.code & !0xFFFF), a: 0, b: 0, c: 0 } } else { *o }).collect())
+}
+
 /// A callee to write in place of its call (call_op): straight register
 /// code with no call, no helper and no write to its parameters, so that a
 /// failed check can still make the call itself.
@@ -939,7 +948,7 @@ fn settles(code: &[Op], from: usize, np: i32, fwd: Option<(i32, i32)>, out: &mut
                 pc += 1
             }
             // a scope read has no check that could fail
-            R_GET_ENV if op.a >= np && ((op.code >> 8) & 255) == 0 && op.b >= 0 && op.c >= 0 => {
+            R_GET_ENV if op.a >= np && ((op.code >> 8) & 255) != 1 && op.b >= 0 && op.c >= 0 => {
                 fwd = kill(fwd, op.a);
                 pc += 1
             }
@@ -993,9 +1002,9 @@ pub fn inline_ok(code: &[Op], entry: usize, nparams: u32) -> Option<Vec<i32>> {
         let is_this = |r: i32| r >= 0 && r < 64 && this_regs & (1u64 << r) != 0;
         let ok = match k {
             R_MOVE | R_ADD | R_SUB | R_MUL => w >= np,
-            R_ARITH => w >= np && matches!(sub, OP_SUB | OP_MUL | OP_DIV | OP_BAND | OP_BOR | OP_BXOR | OP_SHL | OP_SHR),
+            R_ARITH => w >= np && matches!(sub, OP_SUB | OP_MUL | OP_DIV | OP_BAND | OP_BOR | OP_BXOR | OP_SHL | OP_SHR | OP_USHR),
             R_LOAD2 => w >= np,
-            R_GET_ENV => w >= np && sub <= 1 && op.b >= 0 && op.c >= 0,
+            R_GET_ENV => w >= np && sub <= 2 && op.b >= 0 && op.c >= 0,
             R_THIS | R_GET_THIS_PROP => w >= np,
             R_GET_PROP => w >= np && op.b >= 0,
             R_SET_ENV => op.b >= 0 && op.c >= 0 && return if settles(code, pc + 1, np, None, &mut out) { Some(out) } else { None },
@@ -1050,16 +1059,16 @@ impl<'a> Cg<'a> {
             return Opnd::Reg(x as u32);
         }
         let k = (-1 - x) as usize;
-        match self.kvals.get(k) {
-            Some(Val::Num(n)) => Opnd::Num(*n),
+        match self.kvals.get(k).map(|v| v.kind()) {
+            Some(VK::Num(n)) => Opnd::Num(n),
             _ => Opnd::K(k as u32),
         }
     }
     /// base local and byte offset of an operand's value in memory
     fn place(&self, o: Opnd) -> (u32, u32) {
         match o {
-            Opnd::Reg(r) => (L_SP, r * 16),
-            Opnd::K(k) => (L_KV, k * 16),
+            Opnd::Reg(r) => (L_SP, r * VS),
+            Opnd::K(k) => (L_KV, k * VS),
             Opnd::Num(_) => (L_SP, 0),
         }
     }
@@ -1117,8 +1126,7 @@ impl<'a> Cg<'a> {
             }
             _ => {
                 let (b, off) = self.place(o);
-                self.get(b);
-                self.mem(I32_LOAD8_U, 0, off);
+                self.tag_at(b, off);
             }
         }
     }
@@ -1153,10 +1161,7 @@ impl<'a> Cg<'a> {
                 self.fail(pc);
             }
             Opnd::Reg(_) => {
-                self.tag(o);
-                let t = self.lay.t_num as i64;
-                self.i32c(t);
-                self.op(I32_NE);
+                self.not_num_o(o);
                 self.fail_if(pc);
             }
         }
@@ -1221,53 +1226,75 @@ impl<'a> Cg<'a> {
     /// slot r = Num(local l)
     fn store_num(&mut self, r: u32, l: u32) {
         self.get(L_SP);
-        let t = self.lay.t_num as i64;
-        self.i32c(t);
-        self.mem(I32_STORE8, 0, r * 16);
-        self.get(L_SP);
         self.get(l);
-        let on = self.lay.off_num;
-        self.mem(F64_STORE, 3, r * 16 + on);
+        self.mem(F64_STORE, 3, r * VS);
     }
-    /// slot r = Bool(the i32 on the wasm stack); it goes through L_TAG
+    /// slot r = Bool(the i32 on the wasm stack)
     fn store_bool(&mut self, r: u32) {
         self.set(L_TAG);
         self.get(L_SP);
-        let t = self.lay.t_bool as i64;
-        self.i32c(t);
-        self.mem(I32_STORE8, 0, r * 16);
-        self.get(L_SP);
         self.get(L_TAG);
-        let ob = self.lay.off_bool;
-        self.mem(I32_STORE8, 0, r * 16 + ob);
+        self.op(I64_EXTEND_I32_U);
+        self.i64c(crate::value::V_BOOL as i64);
+        self.op(I64_OR);
+        self.mem(I64_STORE, 3, r * VS);
     }
-    /// the 16 bytes of an operand as two i64 into locals q, q + 1
+    /// an i64 constant on the wasm stack
+    fn i64c(&mut self, x: i64) {
+        self.w.byte(I64_CONST);
+        self.w.s(x);
+    }
+    /// the raw top 16 bits of the value at b + off: its tag for any value
+    /// but a number (compare with any tag but t_num)
+    fn rtag(&mut self, b: u32, off: u32) {
+        self.get(b);
+        self.mem(I32_LOAD16_U, 1, off + 6);
+    }
+    /// 1 when the value at b + off is not a number (top bits above 0xFFF8)
+    fn not_num(&mut self, b: u32, off: u32) {
+        self.rtag(b, off);
+        self.i32c(0xFFF9);
+        self.op(I32_GE_U);
+    }
+    /// not_num for an operand (a number constant never fails)
+    fn not_num_o(&mut self, o: Opnd) {
+        match o {
+            Opnd::Num(_) => self.i32c(0),
+            _ => {
+                let (b, off) = self.place(o);
+                self.not_num(b, off);
+            }
+        }
+    }
+    /// the tag of the value at b + off on the wasm stack: its top 16 bits
+    /// for undefined .. a small BigInt (value.rs V_UNDEF ..), t_num
+    /// (0xFFF8) for a number
+    fn tag_at(&mut self, b: u32, off: u32) {
+        self.get(b);
+        self.mem(I32_LOAD16_U, 1, off + 6);
+        self.i32c(0xFFF8);
+        self.get(b);
+        self.mem(I32_LOAD16_U, 1, off + 6);
+        self.i32c(0xFFF8);
+        self.op(I32_GT_U);
+        self.op(SELECT);
+    }
+    /// the address on the wasm stack gets the bits of a value of tag t
+    /// with a payload of 0 (a payload store at the same address after it
+    /// makes the whole value)
+    fn st_tag(&mut self, off: u32, t: u32) {
+        self.i64c(((t as u64) << 48) as i64);
+        self.mem(I64_STORE, 3, off);
+    }
+    /// the 8 bytes of an operand as an i64 into local q
     fn load_val(&mut self, o: Opnd, q: u32) -> bool {
         match o {
-            Opnd::Num(_) | Opnd::K(_) => {
-                let (b, off) = match o {
-                    Opnd::Num(_) => {
-                        // a number constant: its kvals entry
-                        return false;
-                    }
-                    _ => self.place(o),
-                };
-                self.get(b);
-                self.mem(I64_LOAD, 3, off);
-                self.set(q);
-                self.get(b);
-                self.mem(I64_LOAD, 3, off + 8);
-                self.set(q + 1);
-                true
-            }
-            Opnd::Reg(_) => {
+            Opnd::Num(_) => false,
+            _ => {
                 let (b, off) = self.place(o);
                 self.get(b);
                 self.mem(I64_LOAD, 3, off);
                 self.set(q);
-                self.get(b);
-                self.mem(I64_LOAD, 3, off + 8);
-                self.set(q + 1);
                 true
             }
         }
@@ -1275,10 +1302,7 @@ impl<'a> Cg<'a> {
     fn store_val(&mut self, r: u32, q: u32) {
         self.get(L_SP);
         self.get(q);
-        self.mem(I64_STORE, 3, r * 16);
-        self.get(L_SP);
-        self.get(q + 1);
-        self.mem(I64_STORE, 3, r * 16 + 8);
+        self.mem(I64_STORE, 3, r * VS);
     }
     /// the raw operand (a kvals index for constants, numbers included)
     fn raw(&self, x: i32) -> Opnd {
@@ -1305,7 +1329,7 @@ impl<'a> Cg<'a> {
         self.tag(o);
         self.set(L_TAG);
         let l = self.lay;
-        // number or small BigInt: n != 0 && n == n
+        // number: n != 0 && n == n
         self.get(b);
         self.mem(F64_LOAD, 3, off + l.off_num);
         self.set(L_A);
@@ -1317,33 +1341,37 @@ impl<'a> Cg<'a> {
         self.get(L_A);
         self.op(F64_EQ);
         self.op(I32_AND);
-        // bool: its byte; a string: its handle is not 0 (the empty
-        // string); otherwise object
+        // small BigInt: its 48 payload bits are not all 0
         self.get(b);
-        self.mem(I32_LOAD8_U, 0, off + l.off_bool);
+        self.mem(I64_LOAD, 3, off);
+        self.i64c(16);
+        self.op(I64_SHL);
+        self.i64c(0);
+        self.op(I64_NE);
+        // bool or string: the low word (bool's bit, the string handle,
+        // 0 for the empty string) is not 0; otherwise object
         self.get(b);
-        self.mem(I32_LOAD, 2, off + l.off_int);
+        self.mem(I32_LOAD, 2, off);
         self.i32c(0);
         self.op(I32_NE);
-        // an object (0n is a Val::Big)
         self.get(L_TAG);
         self.i32c(l.t_obj as i64);
         self.op(I32_EQ);
         self.get(L_TAG);
         self.i32c(l.t_str as i64);
         self.op(I32_EQ);
-        self.op(SELECT);
         self.get(L_TAG);
         self.i32c(l.t_bool as i64);
+        self.op(I32_EQ);
+        self.op(I32_OR);
+        self.op(SELECT);
+        self.get(L_TAG);
+        self.i32c(l.t_big as i64);
         self.op(I32_EQ);
         self.op(SELECT);
         self.get(L_TAG);
         self.i32c(l.t_num as i64);
         self.op(I32_EQ);
-        self.get(L_TAG);
-        self.i32c(l.t_big as i64);
-        self.op(I32_EQ);
-        self.op(I32_OR);
         self.op(SELECT);
     }
     /// x <cmp> y for two numbers as an i32, or return pc
@@ -1375,7 +1403,7 @@ impl<'a> Cg<'a> {
     /// * 65536 + slot, as the interpreter's R_GET_PROP) saw when this was
     /// compiled: the slot read from the object's vals
     fn get_prop_ic(&mut self, dst: u32, obj: u32, c: i32, pc: i64) -> bool {
-        self.get_prop_at(dst, L_SP, obj * 16, c, pc)
+        self.get_prop_at(dst, L_SP, obj * VS, c, pc)
     }
     /// &objs[id] for the object id on the wasm stack
     fn obj_addr(&mut self) {
@@ -1387,14 +1415,23 @@ impl<'a> Cg<'a> {
         self.mem(I32_LOAD, 2, 16);
         self.op(I32_ADD);
     }
+    /// The object address on the stack becomes its vals' header address:
+    /// the SVec's pointer less 8 (svec.rs; len at 0, cap at 4).
+    fn vals_hdr(&mut self) {
+        let l = self.lay;
+        self.mem(I32_LOAD, 2, l.off_vals);
+        self.i32c(8);
+        self.op(I32_SUB);
+    }
     /// The value at b + off into the heap slot at L_T2, counted as
     /// Vm::inc and dec count it: fails (before writing) for a string, old
     /// or new, and for an old object the write would leave unreferenced
     /// (Vm::dec_o puts it in the zct).
-    /// tags 0..4 are typeof's indices (vm.rs type_index)
+    /// tags 0xFFF8 (number) .. 0xFFFC (string) map to typeof's indices
+    /// (vm.rs type_index) by TYPE_NIB
     fn typeof_ok(&self) -> bool {
         let l = self.lay;
-        l.t_undef == 0 && l.t_null == 1 && l.t_bool == 2 && l.t_num == 3 && l.t_str == 4
+        l.t_num == 0xFFF8 && l.t_undef == 0xFFF9 && l.t_null == 0xFFFA && l.t_bool == 0xFFFB && l.t_str == 0xFFFC
     }
     /// heap_store through the module's hstore(src, slot, .., vm, ..)
     fn heap_store(&mut self, b: u32, off: u32, pc: i64) {
@@ -1452,8 +1489,7 @@ impl<'a> Cg<'a> {
         let to = l.t_obj as i64;
         // an old string the write would leave unreferenced (Vm::sdec puts
         // it in szct): the helper
-        self.get(L_T2);
-        self.mem(I32_LOAD8_U, 0, 0);
+        self.rtag(L_T2, 0);
         self.i32c(ts);
         self.op(I32_EQ);
         self.op(IF);
@@ -1476,8 +1512,7 @@ impl<'a> Cg<'a> {
         // an old object: rc > 1, then rc - 1 (L_T3 its &objs[id])
         self.i32c(0);
         self.set(L_T3);
-        self.get(L_T2);
-        self.mem(I32_LOAD8_U, 0, 0);
+        self.rtag(L_T2, 0);
         self.i32c(to);
         self.op(I32_EQ);
         self.op(IF);
@@ -1512,8 +1547,7 @@ impl<'a> Cg<'a> {
         self.extra -= 1;
         self.op(END);
         // a new object: rc + 1
-        self.get(b);
-        self.mem(I32_LOAD8_U, 0, off);
+        self.rtag(b, off);
         self.i32c(to);
         self.op(I32_EQ);
         self.op(IF);
@@ -1592,10 +1626,6 @@ impl<'a> Cg<'a> {
         self.get(b);
         self.mem(I64_LOAD, 3, off);
         self.mem(I64_STORE, 3, 0);
-        self.get(L_T2);
-        self.get(b);
-        self.mem(I64_LOAD, 3, off + 8);
-        self.mem(I64_STORE, 3, 8);
     }
     /// &Vm.strs[local h].rc on the wasm stack
     fn srcs_addr(&mut self, h: u32) {
@@ -1612,8 +1642,7 @@ impl<'a> Cg<'a> {
     /// the string at b + off, if one (handle > 0): srcs[h] op= 1
     fn str_count(&mut self, b: u32, off: u32, op: u8) {
         let l = self.lay;
-        self.get(b);
-        self.mem(I32_LOAD8_U, 0, off);
+        self.rtag(b, off);
         self.i32c(l.t_str as i64);
         self.op(I32_EQ);
         self.op(IF);
@@ -1663,7 +1692,7 @@ impl<'a> Cg<'a> {
         self.mem(I32_LOAD, 2, l.vm_evecs_ptr);
         self.op(I32_ADD);
         self.mem(I32_LOAD, 2, l.elems_vp);
-        self.i32c(slot as i64 * 16);
+        self.i32c(slot as i64 * VS as i64);
         self.op(I32_ADD);
         self.set(L_T2);
     }
@@ -1677,9 +1706,9 @@ impl<'a> Cg<'a> {
     /// fails to the helper.
     fn for_in_step(&mut self, it: u32, dst: u32, pc: i64) {
         let l = self.lay;
-        self.need_obj(L_SP, it * 16, pc);
+        self.need_obj(L_SP, it * VS, pc);
         self.get(L_SP);
-        self.mem(I32_LOAD, 2, it * 16 + l.off_int);
+        self.mem(I32_LOAD, 2, it * VS + l.off_int);
         self.obj_addr();
         self.w.byte(LOCAL_TEE);
         self.w.u(L_T2 as u64);
@@ -1759,16 +1788,13 @@ impl<'a> Cg<'a> {
             self.get(L_T5);
             self.mem(I32_LOAD, 2, l.elems_vp);
             self.get(L_T6);
-            self.i32c(16);
+            self.i32c(VS as i64);
             self.op(I32_MUL);
             self.op(I32_ADD);
             self.set(L_T4);
             self.get(L_T4);
             self.mem(I64_LOAD, 3, 0);
             self.set(L_Q0);
-            self.get(L_T4);
-            self.mem(I64_LOAD, 3, 8);
-            self.set(L_Q0 + 1);
             self.store_val(dst, L_Q0);
             self.op(BR);
             self.w.u((self.extra - ok) as u64);
@@ -1878,12 +1904,11 @@ impl<'a> Cg<'a> {
         self.get(L_VM);
         self.mem(I32_LOAD, 2, l.vm_avals_ptr);
         self.get(L_T4);
-        self.i32c(16);
+        self.i32c(VS as i64);
         self.op(I32_MUL);
         self.op(I32_ADD);
-        self.w.byte(LOCAL_TEE);
-        self.w.u(L_T4 as u64);
-        self.mem(I32_LOAD8_U, 0, 0);
+        self.set(L_T4);
+        self.rtag(L_T4, 0);
         self.i32c(l.t_str as i64);
         self.op(I32_NE);
         self.fail_if(pc);
@@ -1895,9 +1920,6 @@ impl<'a> Cg<'a> {
         self.get(L_T4);
         self.mem(I64_LOAD, 3, 0);
         self.set(L_Q0);
-        self.get(L_T4);
-        self.mem(I64_LOAD, 3, 8);
-        self.set(L_Q0 + 1);
         self.store_val(dst, L_Q0);
         self.extra -= 1;
         self.op(END);
@@ -1905,9 +1927,9 @@ impl<'a> Cg<'a> {
     /// dst = the array at register ob's length
     fn array_len(&mut self, dst: u32, ob: u32, pc: i64) -> bool {
         let l = self.lay;
-        self.need_obj(L_SP, ob * 16, pc);
+        self.need_obj(L_SP, ob * VS, pc);
         self.get(L_SP);
-        self.mem(I32_LOAD, 2, ob * 16 + l.off_int);
+        self.mem(I32_LOAD, 2, ob * VS + l.off_int);
         self.obj_addr();
         self.w.byte(LOCAL_TEE);
         self.w.u(L_T2 as u64);
@@ -1930,7 +1952,7 @@ impl<'a> Cg<'a> {
     }
     fn get_elem_fast(&mut self, dst: u32, ob: u32, key: Opnd, pc: i64) -> bool {
         let l = self.lay;
-        self.need_obj(L_SP, ob * 16, pc);
+        self.need_obj(L_SP, ob * VS, pc);
         let skey = match key {
             Opnd::Reg(r) if MASK.with(|m| m.get()) & (1u64 << 50) == 0 => Some(r),
             _ => None,
@@ -1942,8 +1964,7 @@ impl<'a> Cg<'a> {
             self.op(BLOCK);
             self.op(T_VOID);
             self.extra += 1;
-            self.get(L_SP);
-            self.mem(I32_LOAD8_U, 0, r * 16);
+            self.rtag(L_SP, r * VS);
             self.i32c(l.t_str as i64);
             self.op(I32_EQ);
             self.op(IF);
@@ -1952,7 +1973,7 @@ impl<'a> Cg<'a> {
             let sz = std::mem::size_of::<crate::vm::SEnt>() as i64;
             let o_atom = std::mem::offset_of!(crate::vm::SEnt, atom) as u32;
             self.get(L_SP);
-            self.mem(I32_LOAD, 2, r * 16 + l.off_int);
+            self.mem(I32_LOAD, 2, r * VS + l.off_int);
             self.i32c(sz);
             self.op(I32_MUL);
             self.get(L_VM);
@@ -1965,7 +1986,7 @@ impl<'a> Cg<'a> {
             self.op(I32_LT_S);
             self.fail_if(pc);
             self.get(L_SP);
-            self.mem(I32_LOAD, 2, ob * 16 + l.off_int);
+            self.mem(I32_LOAD, 2, ob * VS + l.off_int);
             self.obj_addr();
             self.get(L_T3);
             self.get(L_VM);
@@ -1978,9 +1999,6 @@ impl<'a> Cg<'a> {
             self.get(L_T4);
             self.mem(I64_LOAD, 3, 0);
             self.set(L_Q0);
-            self.get(L_T4);
-            self.mem(I64_LOAD, 3, 8);
-            self.set(L_Q0 + 1);
             self.store_val(dst, L_Q0);
             self.op(BR);
             self.w.u((self.extra - done) as u64);
@@ -1989,7 +2007,7 @@ impl<'a> Cg<'a> {
         }
         self.need_num(key, pc);
         self.get(L_SP);
-        self.mem(I32_LOAD, 2, ob * 16 + l.off_int);
+        self.mem(I32_LOAD, 2, ob * VS + l.off_int);
         self.obj_addr();
         self.set(L_T2);
         let typed = MASK.with(|m| m.get()) & (1u64 << 61) == 0;
@@ -2007,10 +2025,25 @@ impl<'a> Cg<'a> {
             self.op(T_VOID);
             self.extra += 1;
             self.index_key(key, pc);
-            self.typed_at(pc);
+            self.typed_view(pc);
+            self.typed_home_is_kind();
+            self.op(IF);
+            self.op(T_VOID);
+            self.extra += 1;
+            // the buffer holds this kind's elements (Float64)
+            self.typed_slot(pc);
             self.get(L_T4);
             self.mem(F64_LOAD, 3, 0);
             self.set(L_A);
+            self.op(ELSE);
+            // a buffer of bytes (Vm::ta_fast_get): the runtime module's
+            // bget
+            self.bytes_call(F_BGET, pc);
+            self.i32c(wval_addr() as i64);
+            self.mem(F64_LOAD, 3, 0);
+            self.set(L_A);
+            self.extra -= 1;
+            self.op(END);
             self.store_num(dst, L_A);
             self.op(BR);
             self.w.u((self.extra - tdone) as u64);
@@ -2067,16 +2100,13 @@ impl<'a> Cg<'a> {
         self.get(L_T4);
         self.mem(I32_LOAD, 2, l.elems_vp);
         self.get(L_T3);
-        self.i32c(16);
+        self.i32c(VS as i64);
         self.op(I32_MUL);
         self.op(I32_ADD);
         self.set(L_T4);
         self.get(L_T4);
         self.mem(I64_LOAD, 3, 0);
         self.set(L_Q0);
-        self.get(L_T4);
-        self.mem(I64_LOAD, 3, 8);
-        self.set(L_Q0 + 1);
         self.store_val(dst, L_Q0);
         if typed {
             self.extra -= 1;
@@ -2112,11 +2142,11 @@ impl<'a> Cg<'a> {
         self.op(F64_NE);
         self.fail_if(pc);
     }
-    /// For the typed array at L_T2 and the index in L_T3: the address of
-    /// its element's number in L_T4, as Vm::ta_slot finds it (a fixed-length
-    /// view of a buffer neither detached nor resizable that holds this
-    /// kind, the index inside both); fails otherwise. Uses L_T5, L_T6.
-    fn typed_at(&mut self, pc: i64) {
+    /// For the typed array at L_T2 and the index in L_T3, Vm::ta_slot's
+    /// checks: a fixed-length view of a buffer neither detached nor
+    /// resizable, the index inside it; L_T6 the buffer's Cold. Fails
+    /// otherwise. Uses L_T5.
+    fn typed_view_in(&mut self, pc: i64) {
         let l = self.lay;
         // the buffer: an object, not detached (pos bit 0)
         self.get(L_T2);
@@ -2142,11 +2172,8 @@ impl<'a> Cg<'a> {
         self.i32c(l.cold_size as i64);
         self.op(I32_MUL);
         self.op(I32_ADD);
-        self.w.byte(LOCAL_TEE);
-        self.w.u(L_T6 as u64);
-        self.mem(I32_LOAD8_U, 0, l.cold_prim);
-        self.i32c(l.t_num as i64);
-        self.op(I32_NE);
+        self.set(L_T6);
+        self.not_num(L_T6, l.cold_prim);
         self.fail_if(pc);
         self.get(L_T3);
         self.op(F64_CONVERT_I32_U);
@@ -2168,18 +2195,28 @@ impl<'a> Cg<'a> {
         self.i32c(l.cold_size as i64);
         self.op(I32_MUL);
         self.op(I32_ADD);
-        self.w.byte(LOCAL_TEE);
-        self.w.u(L_T6 as u64);
-        self.mem(I32_LOAD8_U, 0, l.cold_prim);
-        self.i32c(l.t_num as i64);
-        self.op(I32_EQ);
+        self.set(L_T6);
+        self.not_num(L_T6, l.cold_prim);
+        self.op(I32_EQZ);
         self.fail_if(pc);
+    }
+    /// typed_at's checks but the buffer's home: L_T6 its Cold's address.
+    fn typed_view(&mut self, pc: i64) {
+        self.typed_view_in(pc);
+    }
+    /// 1 on the wasm stack when the buffer (L_T6) holds the view's (L_T2)
+    /// kind as its elements (typed_slot then), else 0.
+    fn typed_home_is_kind(&mut self) {
+        let l = self.lay;
         self.get(L_T6);
         self.mem(I32_LOAD, 2, l.cold_home);
         self.get(L_T2);
         self.mem(I32_LOAD, 2, l.off_pos);
-        self.op(I32_NE);
-        self.fail_if(pc);
+        self.op(I32_EQ);
+    }
+    /// typed_at's end: the element's address in L_T4 (home == kind).
+    fn typed_slot(&mut self, pc: i64) {
+        let l = self.lay;
         // log2 of the element size: (kind >= 3) + (kind >= 5) + (kind >= 8)
         // - 2 (kind == 11, Float16)
         self.get(L_T2);
@@ -2220,6 +2257,319 @@ impl<'a> Cg<'a> {
         self.op(I32_ADD);
         self.set(L_T4);
     }
+    /// f(L_T2, L_T3, L_T6, 0, vm, 0) of the runtime module (bget, bput):
+    /// fails when it answers 0.
+    fn bytes_call(&mut self, f: u32, pc: i64) {
+        self.get(L_T2);
+        self.get(L_T3);
+        self.get(L_T6);
+        self.i32c(0);
+        self.get(L_VM);
+        self.i32c(0);
+        self.op(CALL);
+        self.w.u(f as u64);
+        self.op(I32_EQZ);
+        self.fail_if(pc);
+    }
+    /// The runtime module's bget(view, index, cold, .., vm, ..) and
+    /// bput(...): bytes_get into wval / bytes_put from wval, 1; 0 when
+    /// they cannot (the helper then). One copy of that code for every
+    /// typed array site, not one at each (a function's body has a limit,
+    /// MAX_BODY).
+    fn bytes_body(&mut self, put: bool) -> Vec<u8> {
+        let saved_w = std::mem::replace(&mut self.w, WBuf::new());
+        let (se, sx, ss) = (self.extra, self.exit_d, self.slow_at);
+        // hstore_body's locals
+        self.w.u(4);
+        self.w.u(3);
+        self.w.byte(T_I32);
+        self.w.u(2);
+        self.w.byte(T_F64);
+        self.w.u(4);
+        self.w.byte(T_I64);
+        self.w.u(7);
+        self.w.byte(T_I32);
+        self.extra = 0;
+        self.exit_d = 0;
+        self.op(BLOCK);
+        self.op(T_VOID);
+        self.extra += 1;
+        self.slow_at = Some(self.extra);
+        self.get(0);
+        self.set(L_T2);
+        self.get(1);
+        self.set(L_T3);
+        self.get(2);
+        self.set(L_T6);
+        if put {
+            self.i32c(wval_addr() as i64);
+            self.mem(F64_LOAD, 3, 0);
+            self.set(L_A);
+            self.bytes_put(0);
+        } else {
+            self.bytes_get(0);
+            self.i32c(wval_addr() as i64);
+            self.get(L_A);
+            self.mem(F64_STORE, 3, 0);
+        }
+        self.i32c(1);
+        self.op(RETURN);
+        self.extra -= 1;
+        self.op(END);
+        self.i32c(0);
+        self.op(END);
+        let out = std::mem::replace(&mut self.w, saved_w).b;
+        self.extra = se;
+        self.exit_d = sx;
+        self.slow_at = ss;
+        out
+    }
+    /// For a typed array (L_T2, index L_T3 inside it, buffer Cold L_T6)
+    /// over a buffer holding bytes (TK_BYTES, or -1: zeros): its element's
+    /// address in L_T3, the kind in L_T5; fails for a BigInt or Float16
+    /// view or an element past the bytes. Uses L_T4, L_C.
+    fn bytes_at(&mut self, pc: i64) {
+        let l = self.lay;
+        // home == TK_BYTES or home < 0
+        self.get(L_T6);
+        self.mem(I32_LOAD, 2, l.cold_home);
+        self.w.byte(LOCAL_TEE);
+        self.w.u(L_C as u64);
+        self.i32c(crate::typed::TK_BYTES as i64);
+        self.op(I32_NE);
+        self.get(L_C);
+        self.i32c(0);
+        self.op(I32_GE_S);
+        self.op(I32_AND);
+        self.fail_if(pc);
+        self.get(L_T2);
+        self.mem(I32_LOAD, 2, l.off_pos);
+        self.w.byte(LOCAL_TEE);
+        self.w.u(L_T5 as u64);
+        self.i32c(crate::typed::TK_FLOAT64 as i64);
+        self.op(I32_GT_U);
+        self.fail_if(pc);
+        // log2 of the element size
+        for k in [3i64, 5, 8] {
+            self.get(L_T5);
+            self.i32c(k);
+            self.op(I32_GE_S);
+        }
+        self.op(I32_ADD);
+        self.op(I32_ADD);
+        self.set(L_C);
+        // byteOffset + index << log2; its end inside the bytes
+        self.get(L_T2);
+        self.mem(I32_LOAD, 2, l.off_func);
+        self.get(L_T3);
+        self.get(L_C);
+        self.op(I32_SHL);
+        self.op(I32_ADD);
+        self.w.byte(LOCAL_TEE);
+        self.w.u(L_T4 as u64);
+        self.i32c(1);
+        self.get(L_C);
+        self.op(I32_SHL);
+        self.op(I32_ADD);
+        self.get(L_T6);
+        self.mem(I32_LOAD, 2, l.cold_bytes_l);
+        self.op(I32_GT_U);
+        self.fail_if(pc);
+        self.get(L_T6);
+        self.mem(I32_LOAD, 2, l.cold_bytes_p);
+        self.get(L_T4);
+        self.op(I32_ADD);
+        self.set(L_T3);
+    }
+    /// `if kind (L_T5) == k` with an f64 result (else follows).
+    fn if_kind(&mut self, k: i64, ty: u8) {
+        self.get(L_T5);
+        self.i32c(k);
+        self.op(I32_EQ);
+        self.op(IF);
+        self.op(ty);
+        self.extra += 1;
+    }
+    /// typed array element over a buffer of bytes (bytes_at) into L_A, as
+    /// typed::elem_get reads it; a NaN as the one NaN.
+    fn bytes_get(&mut self, pc: i64) {
+        use crate::typed::*;
+        self.bytes_at(pc);
+        let mut opened = 0;
+        // (kind, load, its conversion to f64)
+        let kinds: [(i64, u8, u8); 6] = [
+            (TK_UINT8, I32_LOAD8_U, F64_CONVERT_I32_S),
+            (TK_INT32, I32_LOAD, F64_CONVERT_I32_S),
+            (TK_UINT32, I32_LOAD, F64_CONVERT_I32_U),
+            (TK_UINT16, I32_LOAD16_U, F64_CONVERT_I32_S),
+            (TK_INT16, I32_LOAD16_S, F64_CONVERT_I32_S),
+            (TK_INT8, I32_LOAD8_S, F64_CONVERT_I32_S),
+        ];
+        for (k, ld, cv) in kinds.iter() {
+            self.if_kind(*k, T_F64);
+            self.get(L_T3);
+            self.mem(*ld, 0, 0);
+            self.op(*cv);
+            self.op(ELSE);
+            opened += 1;
+        }
+        self.if_kind(TK_FLOAT64, T_F64);
+        self.get(L_T3);
+        self.mem(F64_LOAD, 0, 0);
+        self.op(ELSE);
+        opened += 1;
+        self.if_kind(TK_FLOAT32, T_F64);
+        self.get(L_T3);
+        self.mem(F32_LOAD, 0, 0);
+        self.op(F64_PROMOTE_F32);
+        self.op(ELSE);
+        opened += 1;
+        // Uint8Clamped
+        self.get(L_T3);
+        self.mem(I32_LOAD8_U, 0, 0);
+        self.op(F64_CONVERT_I32_S);
+        for _ in 0..opened {
+            self.extra -= 1;
+            self.op(END);
+        }
+        self.set(L_A);
+        // a NaN (Float32 / Float64 bits) as the one NaN
+        self.get(L_A);
+        self.get(L_A);
+        self.op(F64_NE);
+        self.op(IF);
+        self.op(T_VOID);
+        self.extra += 1;
+        self.op(F64_CONST);
+        self.w.b.extend_from_slice(&f64::NAN.to_bits().to_le_bytes());
+        self.set(L_A);
+        self.extra -= 1;
+        self.op(END);
+    }
+    /// `ta[i] = L_A` (a number) over a buffer of bytes (bytes_at), as
+    /// typed::elem_put writes it; fails for Uint8Clamped and an integer
+    /// kind's value outside +-9.2e18 (NaN too), as elem_put declines them
+    /// (Uint8Clamped: but for an integer 0..255).
+    fn bytes_put(&mut self, pc: i64) {
+        use crate::typed::*;
+        self.bytes_at(pc);
+        // the buffer holds written bytes from now: home = TK_BYTES
+        let l = self.lay;
+        self.get(L_T6);
+        self.i32c(TK_BYTES);
+        self.mem(I32_STORE, 2, l.cold_home);
+        self.op(BLOCK);
+        self.op(T_VOID);
+        self.extra += 1;
+        let stored = self.extra;
+        // Float64: its bits (a NaN as the one NaN)
+        self.if_kind(TK_FLOAT64, T_VOID);
+        self.get(L_T3);
+        self.get(L_A);
+        self.op(F64_CONST);
+        self.w.b.extend_from_slice(&f64::NAN.to_bits().to_le_bytes());
+        self.get(L_A);
+        self.get(L_A);
+        self.op(F64_EQ);
+        self.op(SELECT);
+        self.mem(F64_STORE, 0, 0);
+        self.op(BR);
+        self.w.u((self.extra - stored) as u64);
+        self.extra -= 1;
+        self.op(END);
+        // Float32: its bits (a NaN as 0x7fc00000)
+        self.if_kind(TK_FLOAT32, T_VOID);
+        self.get(L_T3);
+        self.get(L_A);
+        self.op(F32_DEMOTE_F64);
+        self.op(I32_REINTERPRET_F32);
+        self.i32c(0x7fc00000);
+        self.get(L_A);
+        self.get(L_A);
+        self.op(F64_EQ);
+        self.op(SELECT);
+        self.mem(I32_STORE, 0, 0);
+        self.op(BR);
+        self.w.u((self.extra - stored) as u64);
+        self.extra -= 1;
+        self.op(END);
+        // Uint8Clamped: an integer 0..255 as it is, else the helper
+        self.if_kind(TK_UINT8C, T_VOID);
+        self.get(L_A);
+        self.op(F64_CONST);
+        self.w.b.extend_from_slice(&0f64.to_le_bytes());
+        self.op(F64_GE);
+        self.get(L_A);
+        self.op(F64_CONST);
+        self.w.b.extend_from_slice(&255f64.to_le_bytes());
+        self.op(F64_LE);
+        self.op(I32_AND);
+        self.get(L_A);
+        self.op(F64_FLOOR);
+        self.get(L_A);
+        self.op(F64_EQ);
+        self.op(I32_AND);
+        self.op(I32_EQZ);
+        self.fail_if(pc);
+        self.get(L_T3);
+        self.get(L_A);
+        self.op(I32_TRUNC_F64_S);
+        self.mem(I32_STORE8, 0, 0);
+        self.op(BR);
+        self.w.u((self.extra - stored) as u64);
+        self.extra -= 1;
+        self.op(END);
+        // an integer kind: (x as i64) as u32, x inside +-9.2e18
+        self.get(L_A);
+        self.op(F64_CONST);
+        self.w.b.extend_from_slice(&(-9.2e18f64).to_le_bytes());
+        self.op(F64_GT);
+        self.get(L_A);
+        self.op(F64_CONST);
+        self.w.b.extend_from_slice(&9.2e18f64.to_le_bytes());
+        self.op(F64_LT);
+        self.op(I32_AND);
+        self.op(I32_EQZ);
+        self.fail_if(pc);
+        self.get(L_A);
+        self.op(I64_TRUNC_F64_S);
+        self.op(I32_WRAP_I64);
+        self.set(L_C);
+        // 32-bit kinds: the word
+        self.get(L_T5);
+        self.i32c(TK_INT32);
+        self.op(I32_GE_S);
+        self.op(IF);
+        self.op(T_VOID);
+        self.extra += 1;
+        self.get(L_T3);
+        self.get(L_C);
+        self.mem(I32_STORE, 0, 0);
+        self.op(BR);
+        self.w.u((self.extra - stored) as u64);
+        self.extra -= 1;
+        self.op(END);
+        // 16 bits
+        self.get(L_T5);
+        self.i32c(TK_INT16);
+        self.op(I32_GE_S);
+        self.op(IF);
+        self.op(T_VOID);
+        self.extra += 1;
+        self.get(L_T3);
+        self.get(L_C);
+        self.mem(I32_STORE16, 0, 0);
+        self.op(BR);
+        self.w.u((self.extra - stored) as u64);
+        self.extra -= 1;
+        self.op(END);
+        // 8 bits
+        self.get(L_T3);
+        self.get(L_C);
+        self.mem(I32_STORE8, 0, 0);
+        self.extra -= 1;
+        self.op(END);
+    }
     /// R_SET_ELEM on a typed array by a whole number in range: a number
     /// the element kind holds as it is (Float64 any, the integer kinds a
     /// whole number in their range) stored, the rest to H_SET_ELEM. sub 1:
@@ -2229,20 +2579,48 @@ impl<'a> Cg<'a> {
         if keep && matches!(val, Opnd::Num(_)) {
             return false;
         }
-        self.need_obj(L_SP, ob * 16, pc);
+        self.need_obj(L_SP, ob * VS, pc);
         self.need_num(key, pc);
         self.need_num(val, pc);
         self.get(L_SP);
-        self.mem(I32_LOAD, 2, ob * 16 + l.off_int);
+        self.mem(I32_LOAD, 2, ob * VS + l.off_int);
         self.obj_addr();
-        self.w.byte(LOCAL_TEE);
-        self.w.u(L_T2 as u64);
+        self.set(L_T2);
+        // a plain array's element (set_elem_array); typed arrays go on
+        self.op(BLOCK);
+        self.op(T_VOID);
+        self.extra += 1;
+        let all = self.extra;
+        self.get(L_T2);
         self.mem(I32_LOAD, 2, l.off_class);
         self.i32c(C_TYPED as i64);
         self.op(I32_NE);
-        self.fail_if(pc);
+        self.op(IF);
+        self.op(T_VOID);
+        self.extra += 1;
+        self.set_elem_array(key, val, pc);
+        self.op(BR);
+        self.w.u((self.extra - all) as u64);
+        self.extra -= 1;
+        self.op(END);
         self.index_key(key, pc);
-        self.typed_at(pc);
+        self.typed_view(pc);
+        self.typed_home_is_kind();
+        self.op(I32_EQZ);
+        self.op(IF);
+        self.op(T_VOID);
+        self.extra += 1;
+        // a buffer of bytes (Vm::ta_put_num): the runtime module's bput,
+        // the number through wval
+        self.i32c(wval_addr() as i64);
+        self.num(val);
+        self.mem(F64_STORE, 3, 0);
+        self.bytes_call(F_BPUT, pc);
+        self.op(BR);
+        self.w.u((self.extra - all) as u64);
+        self.extra -= 1;
+        self.op(END);
+        self.typed_slot(pc);
         self.get(L_T2);
         self.mem(I32_LOAD, 2, l.off_pos);
         self.set(L_T6);
@@ -2312,6 +2690,8 @@ impl<'a> Cg<'a> {
         self.mem(F64_STORE, 3, 0);
         self.extra -= 1;
         self.op(END);
+        self.extra -= 1;
+        self.op(END);
         if keep {
             if !self.load_val(val, L_Q0) {
                 return false;
@@ -2320,11 +2700,91 @@ impl<'a> Cg<'a> {
         }
         true
     }
+    /// The array at L_T2 (key and val checked numbers): an element inside
+    /// its length that holds no string or object gets the number `val`, as
+    /// rrun's R_SET_ELEM does (pos < 2; a Cold's hole mark cleared); fails
+    /// otherwise. Nothing to count: neither the old value nor the new one
+    /// is on the heap.
+    fn set_elem_array(&mut self, key: Opnd, val: Opnd, pc: i64) {
+        let l = self.lay;
+        self.get(L_T2);
+        self.mem(I32_LOAD, 2, l.off_class);
+        self.i32c(C_ARRAY as i64);
+        self.op(I32_NE);
+        self.get(L_T2);
+        self.mem(I32_LOAD, 2, l.off_pos);
+        self.i32c(2);
+        self.op(I32_GE_S);
+        self.fail_if(pc);
+        self.index_key(key, pc);
+        // its Elems: k < v.len()
+        self.get(L_T2);
+        self.mem(I32_LOAD, 2, l.off_elems);
+        self.i32c(l.elems_size as i64);
+        self.op(I32_MUL);
+        self.get(L_VM);
+        self.mem(I32_LOAD, 2, l.vm_evecs_ptr);
+        self.op(I32_ADD);
+        self.w.byte(LOCAL_TEE);
+        self.w.u(L_T4 as u64);
+        self.mem(I32_LOAD, 2, l.elems_vl);
+        self.get(L_T3);
+        self.op(I32_LE_U);
+        self.fail_if(pc);
+        self.get(L_T4);
+        self.mem(I32_LOAD, 2, l.elems_vp);
+        self.get(L_T3);
+        self.i32c(VS as i64);
+        self.op(I32_MUL);
+        self.op(I32_ADD);
+        self.set(L_T4);
+        // the old value: a number, undefined, null or a boolean
+        self.rtag(L_T4, 0);
+        self.i32c((crate::value::V_STR >> 48) as i64);
+        self.op(I32_GE_U);
+        self.fail_if(pc);
+        self.get(L_T4);
+        self.num(val);
+        self.mem(F64_STORE, 3, 0);
+        // a Cold's elems2 (hole marks) inside its length: false there
+        self.get(L_T2);
+        self.mem(I32_LOAD, 2, l.off_cold);
+        self.w.byte(LOCAL_TEE);
+        self.w.u(L_T5 as u64);
+        self.op(IF);
+        self.op(T_VOID);
+        self.extra += 1;
+        self.get(L_T5);
+        self.i32c(l.cold_size as i64);
+        self.op(I32_MUL);
+        self.get(L_VM);
+        self.mem(I32_LOAD, 2, l.vm_colds_ptr);
+        self.op(I32_ADD);
+        self.w.byte(LOCAL_TEE);
+        self.w.u(L_T5 as u64);
+        self.mem(I32_LOAD, 2, l.cold_e2_len);
+        self.get(L_T3);
+        self.op(I32_GT_U);
+        self.op(IF);
+        self.op(T_VOID);
+        self.extra += 1;
+        self.get(L_T5);
+        self.mem(I32_LOAD, 2, l.cold_e2_ptr);
+        self.get(L_T3);
+        self.i32c(VS as i64);
+        self.op(I32_MUL);
+        self.op(I32_ADD);
+        self.i64c(crate::value::V_BOOL as i64);
+        self.mem(I64_STORE, 3, 0);
+        self.extra -= 1;
+        self.op(END);
+        self.extra -= 1;
+        self.op(END);
+    }
     /// fail unless the value at b + off is an object
     fn need_obj(&mut self, b: u32, off: u32, pc: i64) {
         let t = self.lay.t_obj as i64;
-        self.get(b);
-        self.mem(I32_LOAD8_U, 0, off);
+        self.rtag(b, off);
         self.i32c(t);
         self.op(I32_NE);
         self.fail_if(pc);
@@ -2345,19 +2805,16 @@ impl<'a> Cg<'a> {
         let slot = (c & 65535) as u32;
         // slots 0 and 1 in the object, the rest in vals
         let at = if slot < 2 {
-            l.off_inl0 + slot * 16
+            l.off_inl0 + slot * VS
         } else {
             self.get(L_T2);
             self.mem(I32_LOAD, 2, l.off_vals);
             self.set(L_T2);
-            (slot - 2) * 16
+            (slot - 2) * VS
         };
         self.get(L_T2);
         self.mem(I64_LOAD, 3, at);
         self.set(L_Q0);
-        self.get(L_T2);
-        self.mem(I64_LOAD, 3, at + 8);
-        self.set(L_Q0 + 1);
         self.store_val(dst, L_Q0);
         true
     }
@@ -2367,15 +2824,15 @@ impl<'a> Cg<'a> {
         let l = self.lay;
         let vo = self.raw(v);
         if let Opnd::K(k) = vo {
-            match self.kvals.get(k as usize) {
-                Some(Val::Str(_)) | Some(Val::Obj(_)) | None => return false,
+            match (self.kvals.get(k as usize)).map(|v| v.kind()) {
+                Some(VK::Str(_)) | Some(VK::Obj(_)) | None => return false,
                 _ => {}
             }
         }
         let (vb, voff) = self.place(vo);
-        self.need_obj(L_SP, obj * 16, pc);
+        self.need_obj(L_SP, obj * VS, pc);
         self.get(L_SP);
-        self.mem(I32_LOAD, 2, obj * 16 + l.off_int);
+        self.mem(I32_LOAD, 2, obj * VS + l.off_int);
         self.obj_addr();
         self.w.byte(LOCAL_TEE);
         self.w.u(L_T2 as u64);
@@ -2387,10 +2844,10 @@ impl<'a> Cg<'a> {
         let slot = (c & 65535) as u32;
         self.get(L_T2);
         if slot < 2 {
-            self.i32c((l.off_inl0 + slot * 16) as i64);
+            self.i32c((l.off_inl0 + slot * VS) as i64);
         } else {
             self.mem(I32_LOAD, 2, l.off_vals);
-            self.i32c(((slot - 2) * 16) as i64);
+            self.i32c(((slot - 2) * VS) as i64);
         }
         self.op(I32_ADD);
         self.set(L_T2);
@@ -2403,13 +2860,13 @@ impl<'a> Cg<'a> {
     fn set_prop_cached(&mut self, obj: u32, v: i32, a: u32, t: i32, atom: i32, pc: i64) -> bool {
         let l = self.lay;
         let (vb, voff) = self.place(self.raw(v));
-        self.need_obj(L_SP, obj * 16, pc);
+        self.need_obj(L_SP, obj * VS, pc);
         // block $done
         self.op(BLOCK);
         self.op(T_VOID);
         self.extra += 1;
         self.get(L_SP);
-        self.mem(I32_LOAD, 2, obj * 16 + l.off_int);
+        self.mem(I32_LOAD, 2, obj * VS + l.off_int);
         self.obj_addr();
         self.i32c(a as i64);
         self.get(L_VM);
@@ -2438,17 +2895,12 @@ impl<'a> Cg<'a> {
     }
     /// slot r = undefined
     fn store_undef(&mut self, r: u32) {
-        let u = bytes_of(Val::Undef);
+        let u = bytes_of(Val::Undef());
         let lo = i64::from_le_bytes([u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]]);
-        let hi = i64::from_le_bytes([u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]]);
         self.get(L_SP);
         self.w.byte(I64_CONST);
         self.w.s(lo);
-        self.mem(I64_STORE, 3, r * 16);
-        self.get(L_SP);
-        self.w.byte(I64_CONST);
-        self.w.s(hi);
-        self.mem(I64_STORE, 3, r * 16 + 8);
+        self.mem(I64_STORE, 3, r * VS);
     }
     /// A plain call's frame pushed as renter pushes it, for the callee the
     /// site's call cache at `a` names (h_call fills it: proto, table
@@ -2461,7 +2913,7 @@ impl<'a> Cg<'a> {
             cg.i32c(a as i64);
             cg.mem(I32_LOAD, 2, k * 4);
         };
-        let fo = f as u32 * 16;
+        let fo = f as u32 * VS;
         // f: a script function of the cached proto
         self.need_obj(L_SP, fo, pc);
         self.get(L_SP);
@@ -2509,8 +2961,7 @@ impl<'a> Cg<'a> {
         // a sloppy function's this must be an object already
         ld(self, 6);
         self.op(I32_EQZ);
-        self.get(L_SP);
-        self.mem(I32_LOAD8_U, 0, fo + 16);
+        self.rtag(L_SP, fo + VS);
         self.i32c(l.t_obj as i64);
         self.op(I32_NE);
         self.op(I32_AND);
@@ -2540,26 +2991,25 @@ impl<'a> Cg<'a> {
             cg.op(I32_LT_S);
             cg.op(SELECT);
         };
-        let cbp = (f as u32 + 2) * 16;
+        let cbp = (f as u32 + 2) * VS;
         self.get(L_SP);
         self.i32c(cbp as i64);
         self.op(I32_ADD);
         self.w.byte(LOCAL_TEE);
         self.w.u(L_C as u64);
         keep(self);
-        self.i32c(16);
+        self.i32c(VS as i64);
         self.op(I32_MUL);
         self.op(I32_ADD);
         self.set(L_T3);
         self.get(L_C);
         ld(self, 3);
-        self.i32c(16);
+        self.i32c(VS as i64);
         self.op(I32_MUL);
         self.op(I32_ADD);
         self.set(L_T4);
-        let u = bytes_of(Val::Undef);
+        let u = bytes_of(Val::Undef());
         let lo = i64::from_le_bytes([u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]]);
-        let hi = i64::from_le_bytes([u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]]);
         self.op(BLOCK);
         self.op(T_VOID);
         self.op(LOOP);
@@ -2574,11 +3024,7 @@ impl<'a> Cg<'a> {
         self.w.s(lo);
         self.mem(I64_STORE, 3, 0);
         self.get(L_T3);
-        self.w.byte(I64_CONST);
-        self.w.s(hi);
-        self.mem(I64_STORE, 3, 8);
-        self.get(L_T3);
-        self.i32c(16);
+        self.i32c(VS as i64);
         self.op(I32_ADD);
         self.set(L_T3);
         self.op(BR);
@@ -2625,14 +3071,9 @@ impl<'a> Cg<'a> {
         // this_val = the slot after f
         self.get(L_T3);
         self.get(L_SP);
-        self.mem(I64_LOAD, 3, fo + 16);
+        self.mem(I64_LOAD, 3, fo + VS);
         self.mem(I64_STORE, 3, l.frame_this);
-        self.get(L_T3);
-        self.get(L_SP);
-        self.mem(I64_LOAD, 3, fo + 24);
-        self.mem(I64_STORE, 3, l.frame_this + 8);
         st_k(self, l.fr_new_target, lo);
-        st_k(self, l.fr_new_target + 8, hi);
         st_k(self, l.fr_args_obj, -1);
         self.get(L_T3);
         self.i32c(0);
@@ -2696,15 +3137,14 @@ impl<'a> Cg<'a> {
         let l = self.lay;
         let vo = self.raw(v);
         if let Opnd::K(k) = vo {
-            match self.kvals.get(k as usize) {
-                Some(Val::Str(_)) | Some(Val::Obj(_)) | None => return false,
+            match (self.kvals.get(k as usize)).map(|v| v.kind()) {
+                Some(VK::Str(_)) | Some(VK::Obj(_)) | None => return false,
                 _ => {}
             }
         }
         let (vb, voff) = self.place(vo);
         // the value: no string (Vm::inc's other case)
-        self.get(vb);
-        self.mem(I32_LOAD8_U, 0, voff);
+        self.rtag(vb, voff);
         self.i32c(l.t_str as i64);
         self.op(I32_EQ);
         self.fail_if(pc);
@@ -2727,9 +3167,9 @@ impl<'a> Cg<'a> {
         self.extra -= 1;
         self.op(END);
         }
-        self.need_obj(L_SP, obj * 16, pc);
+        self.need_obj(L_SP, obj * VS, pc);
         self.get(L_SP);
-        self.mem(I32_LOAD, 2, obj * 16 + l.off_int);
+        self.mem(I32_LOAD, 2, obj * VS + l.off_int);
         self.obj_addr();
         self.w.byte(LOCAL_TEE);
         self.w.u(L_T2 as u64);
@@ -2746,8 +3186,10 @@ impl<'a> Cg<'a> {
         self.op(I32_EQZ);
         self.op(I32_OR);
         self.get(L_T2);
+        self.vals_hdr();
         self.mem(I32_LOAD, 2, l.off_vals_len);
         self.get(L_T2);
+        self.vals_hdr();
         self.mem(I32_LOAD, 2, l.off_vals_cap);
         self.op(I32_GE_U);
         self.get(L_T2);
@@ -2762,8 +3204,7 @@ impl<'a> Cg<'a> {
         self.get(L_T2);
         self.i32c((t & 65535) as i64);
         self.mem(I32_STORE, 2, l.off_shape);
-        self.get(vb);
-        self.mem(I32_LOAD8_U, 0, voff);
+        self.rtag(vb, voff);
         self.i32c(l.t_obj as i64);
         self.op(I32_EQ);
         self.op(IF);
@@ -2785,7 +3226,7 @@ impl<'a> Cg<'a> {
         self.op(I32_ADD);
         self.get(L_T2);
         self.mem(I32_LOAD, 2, l.off_nv);
-        self.i32c(16);
+        self.i32c(VS as i64);
         self.op(I32_MUL);
         self.op(I32_ADD);
         self.set(L_T3);
@@ -2798,13 +3239,16 @@ impl<'a> Cg<'a> {
         self.get(L_T2);
         self.mem(I32_LOAD, 2, l.off_vals);
         self.get(L_T2);
+        self.vals_hdr();
         self.mem(I32_LOAD, 2, l.off_vals_len);
-        self.i32c(16);
+        self.i32c(VS as i64);
         self.op(I32_MUL);
         self.op(I32_ADD);
         self.set(L_T3);
         self.get(L_T2);
+        self.vals_hdr();
         self.get(L_T2);
+        self.vals_hdr();
         self.mem(I32_LOAD, 2, l.off_vals_len);
         self.i32c(1);
         self.op(I32_ADD);
@@ -2814,10 +3258,6 @@ impl<'a> Cg<'a> {
         self.get(vb);
         self.mem(I64_LOAD, 3, voff);
         self.mem(I64_STORE, 3, 0);
-        self.get(L_T3);
-        self.get(vb);
-        self.mem(I64_LOAD, 3, voff + 8);
-        self.mem(I64_STORE, 3, 8);
         self.get(L_T2);
         self.get(L_T2);
         self.mem(I32_LOAD, 2, l.off_nv);
@@ -2830,9 +3270,12 @@ impl<'a> Cg<'a> {
     /// read through the cache at `a` (flags 0 a property, 1 a method that
     /// must be a function, 2 a method)
     fn pget(&mut self, dst: u32, b: u32, off: u32, a: u32, flags: i64, pc: i64) -> bool {
-        if flags == 0 && MASK.with(|m| m.get()) & (1u64 << 53) != 0 {
-            // experiment (mask 53): the cache's first way, an own data property of a shared
-            // shape, here; any other case through pget
+        let global = self.cur_kind == R_GET_GLOBAL as u32;
+        if flags == 0 && (global || MASK.with(|m| m.get()) & (1u64 << 53) != 0) {
+            // the cache's first way, an own data property, here: of the
+            // global object also under its shape epoch (the global's shape
+            // is its own), else of a shared shape (experiment, mask 53);
+            // any other case through pget
             let l = self.lay;
             let ai = a as i64;
             self.op(BLOCK);
@@ -2841,8 +3284,7 @@ impl<'a> Cg<'a> {
             self.op(BLOCK);
             self.op(T_VOID);
             self.extra += 1;
-            self.get(b);
-            self.mem(I32_LOAD8_U, 0, off);
+            self.rtag(b, off);
             self.i32c(l.t_obj as i64);
             self.op(I32_NE);
             self.op(BR_IF);
@@ -2863,6 +3305,14 @@ impl<'a> Cg<'a> {
             self.mem(I32_LOAD, 2, 12);
             self.i32c(-1);
             self.op(I32_NE);
+            if global {
+                self.i32c(ai);
+                self.mem(I32_LOAD, 2, 12);
+                self.get(L_VM);
+                self.mem(I32_LOAD, 2, l.off_epoch);
+                self.op(I32_NE);
+                self.op(I32_AND);
+            }
             self.op(I32_OR);
             self.get(L_T2);
             self.mem(I32_LOAD, 2, l.off_class);
@@ -2879,7 +3329,7 @@ impl<'a> Cg<'a> {
             self.op(I32_OR);
             self.op(BR_IF);
             self.w.u(0);
-            // slot * 16 < 32 in the object, else in vals
+            // slot * VS < 2 * VS in the object, else in vals
             self.get(L_T2);
             self.i32c(l.off_inl0 as i64);
             self.op(I32_ADD);
@@ -2889,19 +3339,16 @@ impl<'a> Cg<'a> {
             self.mem(I32_LOAD, 2, l.off_vals);
             self.get(L_T3);
             self.op(I32_ADD);
-            self.i32c(32);
+            self.i32c(2 * VS as i64);
             self.op(I32_SUB);
             self.get(L_T3);
-            self.i32c(32);
+            self.i32c(2 * VS as i64);
             self.op(I32_LT_U);
             self.op(SELECT);
             self.set(L_T4);
             self.get(L_T4);
             self.mem(I64_LOAD, 3, 0);
             self.set(L_Q0);
-            self.get(L_T4);
-            self.mem(I64_LOAD, 3, 8);
-            self.set(L_Q0 + 1);
             self.store_val(dst, L_Q0);
             self.op(BR);
             self.w.u(1);
@@ -2929,8 +3376,7 @@ impl<'a> Cg<'a> {
         self.op(BLOCK);
         self.op(T_VOID);
         self.extra += 1;
-        self.get(b);
-        self.mem(I32_LOAD8_U, 0, off);
+        self.rtag(b, off);
         self.i32c(l.t_obj as i64);
         self.op(I32_NE);
         self.op(BR_IF);
@@ -2947,19 +3393,16 @@ impl<'a> Cg<'a> {
         self.w.u(0);
         let slot = (ic & 65535) as u32;
         let at = if slot < 2 {
-            l.off_inl0 + slot * 16
+            l.off_inl0 + slot * VS
         } else {
             self.get(L_T2);
             self.mem(I32_LOAD, 2, l.off_vals);
             self.set(L_T2);
-            (slot - 2) * 16
+            (slot - 2) * VS
         };
         self.get(L_T2);
         self.mem(I64_LOAD, 3, at);
         self.set(L_Q0);
-        self.get(L_T2);
-        self.mem(I64_LOAD, 3, at + 8);
-        self.set(L_Q0 + 1);
         self.store_val(dst, L_Q0);
         self.op(BR);
         self.w.u(1);
@@ -2988,8 +3431,7 @@ impl<'a> Cg<'a> {
         self.op(BLOCK);
         self.op(T_VOID);
         self.extra += 1;
-        self.get(b);
-        self.mem(I32_LOAD8_U, 0, off);
+        self.rtag(b, off);
         self.i32c(l.t_obj as i64);
         self.op(I32_NE);
         self.op(BR_IF);
@@ -3019,23 +3461,19 @@ impl<'a> Cg<'a> {
         self.op(BR_IF);
         self.w.u(0);
         let vat = if slot < 2 {
-            l.off_inl0 + slot * 16
+            l.off_inl0 + slot * VS
         } else {
             self.get(L_T2);
             self.mem(I32_LOAD, 2, l.off_vals);
             self.set(L_T2);
-            (slot - 2) * 16
+            (slot - 2) * VS
         };
         self.get(L_T2);
         self.mem(I64_LOAD, 3, vat);
         self.set(L_Q0);
-        self.get(L_T2);
-        self.mem(I64_LOAD, 3, vat + 8);
-        self.set(L_Q0 + 1);
         if flags == 1 {
             // a script or native function (prop_cache's check)
-            self.get(L_T2);
-            self.mem(I32_LOAD8_U, 0, vat);
+            self.rtag(L_T2, vat);
             self.i32c(l.t_obj as i64);
             self.op(I32_NE);
             self.op(BR_IF);
@@ -3059,9 +3497,6 @@ impl<'a> Cg<'a> {
             self.get(b);
             self.mem(I64_LOAD, 3, off);
             self.set(L_Q2);
-            self.get(b);
-            self.mem(I64_LOAD, 3, off + 8);
-            self.set(L_Q2 + 1);
         }
         self.store_val(dst, L_Q0);
         if flags != 0 {
@@ -3079,7 +3514,7 @@ impl<'a> Cg<'a> {
     fn pget_call(&mut self, dst: u32, b: u32, off: u32, a: u32, flags: i64, pc: i64) -> bool {
         self.get(L_SP);
         if dst != 0 {
-            self.i32c(dst as i64 * 16);
+            self.i32c(dst as i64 * VS as i64);
             self.op(I32_ADD);
         }
         self.i32c(a as i64);
@@ -3160,8 +3595,7 @@ impl<'a> Cg<'a> {
         let l = self.lay;
         if method {
             // L_T5 = the object, or a string's or number's prototype
-            self.get(b);
-            self.mem(I32_LOAD8_U, 0, off);
+            self.tag_at(b, off);
             self.set(L_T6);
             self.get(b);
             self.mem(I32_LOAD, 2, off + l.off_int);
@@ -3200,9 +3634,6 @@ impl<'a> Cg<'a> {
             self.get(b);
             self.mem(I64_LOAD, 3, off);
             self.set(L_Q2);
-            self.get(b);
-            self.mem(I64_LOAD, 3, off + 8);
-            self.set(L_Q2 + 1);
         }
         // look(&objs[id], cache, epoch): &value, or 0 (a miss)
         self.get(L_T5);
@@ -3241,9 +3672,6 @@ impl<'a> Cg<'a> {
         self.get(L_T4);
         self.mem(I64_LOAD, 3, 0);
         self.set(L_Q0);
-        self.get(L_T4);
-        self.mem(I64_LOAD, 3, 8);
-        self.set(L_Q0 + 1);
         self.store_val(dst, L_Q0);
         if method {
             self.store_val(dst + 1, L_Q2);
@@ -3337,7 +3765,7 @@ impl<'a> Cg<'a> {
         let (bb, bo) = self.place(b);
         let num_k = matches!(a, Opnd::Num(_)) || matches!(b, Opnd::Num(_));
         if !num_k {
-            // two small BigInts: their values
+            // two small BigInts: their bits
             self.get(L_TAG);
             self.i32c(l.t_big as i64);
             self.op(I32_EQ);
@@ -3345,10 +3773,10 @@ impl<'a> Cg<'a> {
             self.op(T_VOID);
             self.extra += 1;
             self.get(ab);
-            self.mem(F64_LOAD, 3, ao + l.off_num);
+            self.mem(I64_LOAD, 3, ao);
             self.get(bb);
-            self.mem(F64_LOAD, 3, bo + l.off_num);
-            self.op(F64_EQ);
+            self.mem(I64_LOAD, 3, bo);
+            self.op(I64_EQ);
             self.op(BR);
             self.w.u(1);
             self.extra -= 1;
@@ -3472,7 +3900,7 @@ impl<'a> Cg<'a> {
                 self.op(T_VOID);
                 self.extra += 1;
                 // the byte lengths (SEnt.len counts units): String.len
-                let o_s = std::mem::offset_of!(crate::vm::SEnt, s) as u32;
+                let o_s = std::mem::offset_of!(crate::vm::SEnt, buf) as u32;
                 let blen = l.str_blen;
                 self.get(L_T3);
                 self.mem(I32_LOAD, 2, o_s);
@@ -3522,7 +3950,7 @@ impl<'a> Cg<'a> {
             OP_SUB => F64_SUB,
             OP_MUL => F64_MUL,
             OP_DIV => F64_DIV,
-            OP_BAND | OP_BOR | OP_BXOR | OP_SHL | OP_SHR => 0,
+            OP_BAND | OP_BOR | OP_BXOR | OP_SHL | OP_SHR | OP_USHR => 0,
             _ => return false,
         };
         if dst < 0 {
@@ -3540,40 +3968,51 @@ impl<'a> Cg<'a> {
             self.store_num(dst as u32, L_A);
             return true;
         }
-        // int32 operands only (the interpreter's fast path); others return
-        self.num(a);
+        self.int32(a, L_A, pc);
+        self.int32(b, L_B, pc);
+        self.bit_op(code);
         self.set(L_A);
-        self.num(b);
-        self.set(L_B);
-        for l in [L_A, L_B] {
-            // !(v >= -2^31 && v <= 2^31 - 1)
-            self.get(l);
-            self.op(F64_CONST);
-            self.w.b.extend_from_slice(&(-2147483648.0f64).to_le_bytes());
-            self.op(F64_GE);
-            self.get(l);
-            self.op(F64_CONST);
-            self.w.b.extend_from_slice(&2147483647.0f64.to_le_bytes());
-            self.op(F64_LE);
-            self.op(I32_AND);
-            self.op(I32_EQZ);
-            self.fail_if(pc);
+        self.store_num(dst as u32, L_A);
+        true
+    }
+    /// ToInt32 of a number operand on the wasm stack (an i32): a constant's
+    /// at compile time; a register's through i64 (exact below 2^63, the low
+    /// 32 bits are ToInt32 there), larger or NaN fails. `l`: an f64 local
+    /// to use.
+    fn int32(&mut self, o: Opnd, l: u32, pc: i64) {
+        if let Opnd::Num(n) = o {
+            let v = if n.is_finite() { (n.trunc() % 4294967296.0) as i64 as i32 } else { 0 };
+            self.i32c(v as i64);
+            return;
         }
-        self.get(L_A);
-        self.op(I32_TRUNC_F64_S);
-        self.get(L_B);
-        self.op(I32_TRUNC_F64_S);
+        self.num(o);
+        self.int32_top(l, pc);
+    }
+    /// int32 for the f64 on the wasm stack; a failed check returns pc
+    fn int32_top(&mut self, l: u32, pc: i64) {
+        self.w.byte(LOCAL_TEE);
+        self.w.u(l as u64);
+        self.op(F64_ABS);
+        self.op(F64_CONST);
+        self.w.b.extend_from_slice(&9223372036854775808.0f64.to_le_bytes());
+        self.op(F64_LT);
+        self.op(I32_EQZ);
+        self.fail_if(pc);
+        self.get(l);
+        self.op(I64_TRUNC_F64_S);
+        self.op(I32_WRAP_I64);
+    }
+    /// the bit op on the two i32s on the wasm stack, its number (f64)
+    fn bit_op(&mut self, code: int) {
         self.op(match code {
             OP_BAND => I32_AND,
             OP_BOR => I32_OR,
             OP_BXOR => I32_XOR,
             OP_SHL => I32_SHL,
-            _ => I32_SHR_S,
+            OP_SHR => I32_SHR_S,
+            _ => I32_SHR_U,
         });
-        self.op(F64_CONVERT_I32_S);
-        self.set(L_A);
-        self.store_num(dst as u32, L_A);
-        true
+        self.op(if code == OP_USHR { F64_CONVERT_I32_U } else { F64_CONVERT_I32_S });
     }
 
     /// A helper for the op at pc: 0 it did it, 1 it did not (return pc),
@@ -3585,6 +4024,213 @@ impl<'a> Cg<'a> {
     /// R_CALL: H_CALL, and when it pushed a compiled callee's frame (6) the
     /// call of its code from here and H_RET for what it returned
     fn call_op(&mut self, pc: i64, next: i64, plain: bool, dst: i32, f: i32, argc: i32, sub: int) {
+        let (cca, cid) = CCA.with(|c| {
+            let c = c.borrow();
+            let k = if (pc as usize) < c.2.len() { c.2[pc as usize] } else { 0 };
+            if k == 1 {
+                (c.0, crate::builtins::NF_SP_CHARCODEAT)
+            } else if k == 2 {
+                (c.1, crate::builtins::NF_SP_CODEPOINTAT)
+            } else {
+                (0, 0)
+            }
+        });
+        if cca != 0 && !self.inlining && plain && sub == 0 && argc == 1 && dst >= 0 && f >= 0 && self.lay.str_data != 0 && MASK.with(|m| m.get()) & (1u64 << 41) == 0 {
+            // a site that called String.prototype.charCodeAt: an ASCII
+            // string's unit read here, any other case the call
+            self.op(BLOCK);
+            self.op(T_VOID);
+            self.extra += 1;
+            self.op(BLOCK);
+            self.op(T_VOID);
+            self.extra += 1;
+            let saved = self.slow_at;
+            self.slow_at = Some(self.extra);
+            self.char_code(dst as u32, f as u32, cca, cid, pc);
+            self.slow_at = saved;
+            self.op(BR);
+            self.w.u(1);
+            self.extra -= 1;
+            self.op(END);
+            self.call_op_any(pc, next, plain, dst, f, argc, sub);
+            self.extra -= 1;
+            self.op(END);
+            return;
+        }
+        self.call_op_any(pc, next, plain, dst, f, argc, sub);
+    }
+    /// charCodeAt or codePointAt (native id, the one at f, whose Val bits
+    /// are fbits) of the string at f + 1 and the index at f + 2 into dst,
+    /// when the string is a whole buffer (not a view) and the index a whole
+    /// number in range, and the text is ASCII (its unit length known and
+    /// equal to its bytes) or the long one str_cache holds the units of
+    /// (Vm::char_unit); codePointAt not at a lead surrogate. Else fails
+    fn char_code(&mut self, dst: u32, f: u32, fbits: i64, id: int, pc: i64) {
+        let l = self.lay;
+        let sz = std::mem::size_of::<crate::vm::SEnt>() as i64;
+        let o_up = std::mem::offset_of!(crate::vm::SEnt, up) as u32;
+        let o_ulen = std::mem::offset_of!(crate::vm::SEnt, ulen) as u32;
+        let o_s = std::mem::offset_of!(crate::vm::SEnt, buf) as u32;
+        let f64c = |cg: &mut Cg<'a>, x: f64| {
+            cg.op(F64_CONST);
+            cg.w.b.extend_from_slice(&x.to_le_bytes());
+        };
+        // the function: the same object, still that native
+        self.get(L_SP);
+        self.mem(I64_LOAD, 3, f * VS);
+        self.i64c(fbits);
+        self.op(I64_NE);
+        self.fail_if(pc);
+        self.get(L_SP);
+        self.mem(I32_LOAD, 2, f * VS + l.off_int);
+        self.obj_addr();
+        self.w.byte(LOCAL_TEE);
+        self.w.u(L_T2 as u64);
+        self.mem(I32_LOAD, 2, l.off_class);
+        self.i32c(C_NATIVE as i64);
+        self.op(I32_NE);
+        self.get(L_T2);
+        self.mem(I32_LOAD, 2, l.off_func);
+        self.i32c(id as i64);
+        self.op(I32_NE);
+        self.op(I32_OR);
+        self.fail_if(pc);
+        // the receiver: a string, a whole buffer
+        self.rtag(L_SP, (f + 1) * VS);
+        self.i32c(l.t_str as i64);
+        self.op(I32_NE);
+        self.fail_if(pc);
+        self.get(L_SP);
+        self.mem(I32_LOAD, 2, (f + 1) * VS + l.off_int);
+        self.i32c(sz);
+        self.op(I32_MUL);
+        self.get(L_VM);
+        self.mem(I32_LOAD, 2, l.vm_srcs_ptr);
+        self.op(I32_ADD);
+        self.w.byte(LOCAL_TEE);
+        self.w.u(L_T3 as u64);
+        self.mem(I32_LOAD, 2, o_up);
+        self.i32c(0);
+        self.op(I32_GE_S);
+        self.fail_if(pc);
+        // L_T2 its Rc, L_T4 its unit length (-1 not known yet)
+        self.get(L_T3);
+        self.mem(I32_LOAD, 2, o_s);
+        self.set(L_T2);
+        self.get(L_T3);
+        self.mem(I32_LOAD, 2, o_ulen);
+        self.set(L_T4);
+        // the index: a whole number 0 <= k (anything not a number is a NaN
+        // here) into L_T3
+        self.get(L_SP);
+        self.mem(F64_LOAD, 3, (f + 2) * VS);
+        self.set(L_A);
+        self.get(L_A);
+        f64c(self, 0.0);
+        self.op(F64_GE);
+        self.get(L_A);
+        f64c(self, 2147483647.0);
+        self.op(F64_LE);
+        self.op(I32_AND);
+        self.op(I32_EQZ);
+        self.fail_if(pc);
+        self.get(L_A);
+        self.op(I32_TRUNC_F64_S);
+        self.w.byte(LOCAL_TEE);
+        self.w.u(L_T3 as u64);
+        self.op(F64_CONVERT_I32_S);
+        self.get(L_A);
+        self.op(F64_NE);
+        self.fail_if(pc);
+        // ASCII (unit length = byte length): the byte, k < length
+        self.get(L_T4);
+        self.get(L_T2);
+        self.mem(I32_LOAD, 2, l.str_blen);
+        self.op(I32_EQ);
+        self.op(IF);
+        self.op(T_VOID);
+        self.extra += 1;
+        self.get(L_T3);
+        self.get(L_T4);
+        self.op(I32_GE_U);
+        self.fail_if(pc);
+        self.get(L_T2);
+        self.mem(I32_LOAD, 2, l.str_data);
+        self.get(L_T3);
+        self.op(I32_ADD);
+        self.mem(I32_LOAD8_U, 0, 0);
+        self.op(F64_CONVERT_I32_U);
+        self.set(L_A);
+        self.op(ELSE);
+        // the text str_cache holds (the same Rc, not ASCII): its unit k,
+        // k < its units
+        self.get(L_T2);
+        self.get(L_VM);
+        self.mem(I32_LOAD, 2, l.vm_sc_s);
+        self.op(I32_NE);
+        self.get(L_VM);
+        self.mem(I32_LOAD8_U, 0, l.vm_sc_ascii);
+        self.op(I32_OR);
+        self.get(L_T3);
+        self.get(L_VM);
+        self.mem(I32_LOAD, 2, l.vm_sc_units_len);
+        self.op(I32_GE_U);
+        self.op(I32_OR);
+        self.fail_if(pc);
+        self.get(L_VM);
+        self.mem(I32_LOAD, 2, l.vm_sc_units_ptr);
+        self.get(L_T3);
+        self.i32c(8);
+        self.op(I32_MUL);
+        self.op(I32_ADD);
+        self.mem(I32_LOAD, 2, 0);
+        self.w.byte(LOCAL_TEE);
+        self.w.u(L_T4 as u64);
+        if id == crate::builtins::NF_SP_CODEPOINTAT {
+            // a lead surrogate: the call (a pair's code point)
+            self.i32c(0xd800);
+            self.op(I32_SUB);
+            self.i32c(0x400);
+            self.op(I32_LT_U);
+            self.fail_if(pc);
+            self.get(L_T4);
+        }
+        self.op(F64_CONVERT_I32_U);
+        self.set(L_A);
+        self.extra -= 1;
+        self.op(END);
+        self.store_num(dst, L_A);
+    }
+    /// a string's length (an R_GET_PROP site that read one: rrun's c = -6)
+    /// when its unit length is known; else fails
+    fn str_len(&mut self, dst: u32, ob: u32, pc: i64) -> bool {
+        let l = self.lay;
+        let sz = std::mem::size_of::<crate::vm::SEnt>() as i64;
+        let o_ulen = std::mem::offset_of!(crate::vm::SEnt, ulen) as u32;
+        self.rtag(L_SP, ob * VS);
+        self.i32c(l.t_str as i64);
+        self.op(I32_NE);
+        self.fail_if(pc);
+        self.get(L_SP);
+        self.mem(I32_LOAD, 2, ob * VS + l.off_int);
+        self.i32c(sz);
+        self.op(I32_MUL);
+        self.get(L_VM);
+        self.mem(I32_LOAD, 2, l.vm_srcs_ptr);
+        self.op(I32_ADD);
+        self.mem(I32_LOAD, 2, o_ulen);
+        self.w.byte(LOCAL_TEE);
+        self.w.u(L_T3 as u64);
+        self.i32c(0);
+        self.op(I32_LT_S);
+        self.fail_if(pc);
+        self.get(L_T3);
+        self.op(F64_CONVERT_I32_S);
+        self.set(L_A);
+        self.store_num(dst, L_A);
+        true
+    }
+    fn call_op_any(&mut self, pc: i64, next: i64, plain: bool, dst: i32, f: i32, argc: i32, sub: int) {
         let inl = if plain && dst >= 0 && f >= 0 && argc >= 0 && MASK.with(|m| m.get()) & (1u64 << 43) == 0 {
             self.inl.get(pc as usize).cloned().flatten()
         } else {
@@ -3634,7 +4280,7 @@ impl<'a> Cg<'a> {
             self.store_undef(f as u32 + 1);
         }
         // f: c's function object; room on the stack for its frame
-        let fo = f as u32 * 16;
+        let fo = f as u32 * VS;
         self.need_obj(L_SP, fo, pc);
         self.get(L_SP);
         self.mem(I32_LOAD, 2, fo + l.off_int);
@@ -3662,7 +4308,7 @@ impl<'a> Cg<'a> {
         self.set(L_SENV);
         // the callee's frame: sp and bp at f + 2
         self.get(L_SP);
-        self.i32c((f as i64 + 2) * 16);
+        self.i32c((f as i64 + 2) * VS as i64);
         self.op(I32_ADD);
         self.set(L_SP);
         self.get(L_BP);
@@ -3680,7 +4326,7 @@ impl<'a> Cg<'a> {
         self.caches = c.caches.clone();
         self.atoms = c.atoms.clone();
         self.fsize = c.fsize;
-        self.inl_this = Some(((f as u32 + 1) * 16, c.strict));
+        self.inl_this = Some(((f as u32 + 1) * VS, c.strict));
         let mut cp = c.entry;
         let mut ret = false;
         while cp < c.code.len() && !self.inl_bad {
@@ -3693,13 +4339,10 @@ impl<'a> Cg<'a> {
                 break;
             }
             if k == R_RET_UNDEF {
-                let u = bytes_of(Val::Undef);
+                let u = bytes_of(Val::Undef());
                 self.w.byte(I64_CONST);
                 self.w.s(i64::from_le_bytes([u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]]));
                 self.set(L_Q0);
-                self.w.byte(I64_CONST);
-                self.w.s(i64::from_le_bytes([u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]]));
-                self.set(L_Q0 + 1);
                 ret = true;
                 break;
             }
@@ -3877,7 +4520,7 @@ impl<'a> Cg<'a> {
             self.get(L_VM);
             self.mem(I32_LOAD, 2, l.vm_stack_ptr);
             self.get(L_BP);
-            self.i32c(16);
+            self.i32c(VS as i64);
             self.op(I32_MUL);
             self.op(I32_ADD);
             self.set(L_SP);
@@ -3901,11 +4544,7 @@ impl<'a> Cg<'a> {
             self.get(L_SP);
             self.i32c(cell);
             self.mem(I64_LOAD, 3, 48);
-            self.mem(I64_STORE, 3, dst as u32 * 16);
-            self.get(L_SP);
-            self.i32c(cell);
-            self.mem(I64_LOAD, 3, 56);
-            self.mem(I64_STORE, 3, dst as u32 * 16 + 8);
+            self.mem(I64_STORE, 3, dst as u32 * VS);
             self.i32c(0);
             self.set(L_TAG);
             self.op(ELSE);
@@ -3951,7 +4590,7 @@ impl<'a> Cg<'a> {
         self.w.byte(T_I64);
         self.w.u(7);
         self.w.byte(T_I32);
-        self.w.u(11);
+        self.w.u(12);
         self.w.byte(T_I32);
         // the site's cache from CARGS[6], the operands from its record
         self.i32c(ca);
@@ -3969,7 +4608,7 @@ impl<'a> Cg<'a> {
         for (lb, lr) in [(L_FB, L_F), (L_DB, L_DST)] {
             self.get(L_SP);
             self.get(lr);
-            self.i32c(16);
+            self.i32c(VS as i64);
             self.op(I32_MUL);
             self.op(I32_ADD);
             self.set(lb);
@@ -3984,30 +4623,43 @@ impl<'a> Cg<'a> {
             cg.i32c(2);
             cg.op(I32_ADD);
         };
+        // block $done / block $slow
+        self.op(BLOCK);
+        self.op(T_VOID);
+        self.extra += 1;
+        self.op(BLOCK);
+        self.op(T_VOID);
+        self.extra += 1;
+        self.slow_at = Some(self.extra);
+        // f not an object: the slow call; f's object at L_FO, a native
+        // one into block $nat (its fast paths), else on past it
+        let f_obj = |cg: &mut Cg<'a>, out: u64| {
+            cg.need_obj(L_FB, 0, 0);
+            cg.get(L_FB);
+            cg.mem(I32_LOAD, 2, l.off_int);
+            cg.obj_addr();
+            cg.w.byte(LOCAL_TEE);
+            cg.w.u(L_FO as u64);
+            cg.mem(I32_LOAD, 2, l.off_class);
+            cg.i32c(C_NATIVE as i64);
+            cg.op(I32_NE);
+            cg.op(BR_IF);
+            cg.w.u(out);
+        };
+        self.op(BLOCK);
+        self.op(T_VOID);
+        self.extra += 1;
+        f_obj(self, 0);
         // f.call(this, a...): [call, f, this, a...] is f's call one slot
         // on (r_call_slow); H_CALL still reads the op as it is
         {
             self.op(BLOCK);
             self.op(T_VOID);
-            self.get(L_FB);
-            self.mem(I32_LOAD8_U, 0, 0);
-            self.i32c(l.t_obj as i64);
-            self.op(I32_NE);
+            self.extra += 1;
             self.get(L_ARGC);
             self.i32c(1);
             self.op(I32_LT_S);
-            self.op(I32_OR);
-            self.op(BR_IF);
-            self.w.u(0);
-            self.get(L_FB);
-            self.mem(I32_LOAD, 2, l.off_int);
-            self.obj_addr();
-            self.w.byte(LOCAL_TEE);
-            self.w.u(L_T2 as u64);
-            self.mem(I32_LOAD, 2, l.off_class);
-            self.i32c(C_NATIVE as i64);
-            self.op(I32_NE);
-            self.get(L_T2);
+            self.get(L_FO);
             self.mem(I32_LOAD, 2, l.off_func);
             self.i32c(crate::builtins::NF_CALL as i64);
             self.op(I32_NE);
@@ -4023,9 +4675,12 @@ impl<'a> Cg<'a> {
             self.op(I32_SUB);
             self.set(L_ARGC);
             self.get(L_FB);
-            self.i32c(16);
+            self.i32c(VS as i64);
             self.op(I32_ADD);
             self.set(L_FB);
+            // the function it calls, as f above
+            f_obj(self, 1);
+            self.extra -= 1;
             self.op(END);
         }
         // Math.abs, floor, ceil, round, sqrt of a number, min and max of
@@ -4037,24 +4692,7 @@ impl<'a> Cg<'a> {
             let on = l.off_num;
             self.op(BLOCK);
             self.op(T_VOID);
-            // a native function
-            self.get(L_FB);
-            self.mem(I32_LOAD8_U, 0, 0);
-            self.i32c(l.t_obj as i64);
-            self.op(I32_NE);
-            self.op(BR_IF);
-            self.w.u(0);
-            self.get(L_FB);
-            self.mem(I32_LOAD, 2, l.off_int);
-            self.obj_addr();
-            self.w.byte(LOCAL_TEE);
-            self.w.u(L_T2 as u64);
-            self.mem(I32_LOAD, 2, l.off_class);
-            self.i32c(C_NATIVE as i64);
-            self.op(I32_NE);
-            self.op(BR_IF);
-            self.w.u(0);
-            self.get(L_T2);
+            self.get(L_FO);
             self.mem(I32_LOAD, 2, l.off_func);
             self.i32c(m);
             self.op(I32_SUB);
@@ -4063,15 +4701,12 @@ impl<'a> Cg<'a> {
             self.get(L_ARGC);
             self.i32c(1);
             self.op(I32_LT_S);
-            self.get(L_FB);
-            self.mem(I32_LOAD8_U, 0, 32);
-            self.i32c(tn);
-            self.op(I32_NE);
+            self.not_num(L_FB, 2 * VS);
             self.op(I32_OR);
             self.op(BR_IF);
             self.w.u(0);
             self.get(L_FB);
-            self.mem(F64_LOAD, 3, 32 + on);
+            self.mem(F64_LOAD, 3, 2 * VS + on);
             self.set(L_A);
             let done = |cg: &mut Cg<'a>| {
                 // L_A into dst; 0 (the caller reloads its registers' address
@@ -4080,9 +4715,6 @@ impl<'a> Cg<'a> {
                 cg.i32c(cell);
                 cg.get(L_SP);
                 cg.mem(I32_STORE, 2, 0);
-                cg.get(L_DB);
-                cg.i32c(tn);
-                cg.mem(I32_STORE8, 0, 0);
                 cg.get(L_DB);
                 cg.get(L_A);
                 cg.mem(F64_STORE, 3, on);
@@ -4161,10 +4793,7 @@ impl<'a> Cg<'a> {
             self.get(L_ARGC);
             self.i32c(2);
             self.op(I32_NE);
-            self.get(L_FB);
-            self.mem(I32_LOAD8_U, 0, 48);
-            self.i32c(tn);
-            self.op(I32_NE);
+            self.not_num(L_FB, 3 * VS);
             self.op(I32_OR);
             self.op(BR_IF);
             self.w.u(0);
@@ -4172,11 +4801,43 @@ impl<'a> Cg<'a> {
                 is(self, k);
                 self.get(L_A);
                 self.get(L_FB);
-                self.mem(F64_LOAD, 3, 48 + on);
+                self.mem(F64_LOAD, 3, 3 * VS + on);
                 self.op(op);
                 done(self);
                 self.op(END);
             }
+            // imul: ToInt32 of each (trunc, then its low 32 bits: exact
+            // while |x| < 2^63), their product's low 32 bits
+            is(self, 30);
+            {
+                let lim = 9223372036854775808.0f64;
+                self.get(L_A);
+                self.op(F64_ABS);
+                self.op(F64_CONST);
+                self.w.b.extend_from_slice(&lim.to_le_bytes());
+                self.op(F64_LT);
+                self.get(L_FB);
+                self.mem(F64_LOAD, 3, 3 * VS + on);
+                self.op(F64_ABS);
+                self.op(F64_CONST);
+                self.w.b.extend_from_slice(&lim.to_le_bytes());
+                self.op(F64_LT);
+                self.op(I32_AND);
+                self.op(IF);
+                self.op(T_VOID);
+                self.get(L_A);
+                self.op(I64_TRUNC_F64_S);
+                self.op(I32_WRAP_I64);
+                self.get(L_FB);
+                self.mem(F64_LOAD, 3, 3 * VS + on);
+                self.op(I64_TRUNC_F64_S);
+                self.op(I32_WRAP_I64);
+                self.op(I32_MUL);
+                self.op(F64_CONVERT_I32_S);
+                done(self);
+                self.op(END);
+            }
+            self.op(END);
             self.op(END);
         }
         // __isRegExp, Array.isArray of one argument and hasOwnProperty of a
@@ -4190,43 +4851,30 @@ impl<'a> Cg<'a> {
                 cg.get(L_SP);
                 cg.mem(I32_STORE, 2, 0);
                 cg.get(L_DB);
-                cg.i32c(l.t_bool as i64);
-                cg.mem(I32_STORE8, 0, 0);
-                cg.get(L_DB);
                 cg.get(L_TAG);
-                cg.mem(I32_STORE8, 0, l.off_bool);
+                cg.op(I64_EXTEND_I32_U);
+                cg.i64c(crate::value::V_BOOL as i64);
+                cg.op(I64_OR);
+                cg.mem(I64_STORE, 3, 0);
                 cg.i32c(0);
                 cg.op(RETURN);
             };
             // slot k of the call (0 f, 1 this, 2 the first argument) not an
             // object: br_if out of the innermost block
             let not_obj = |cg: &mut Cg<'a>, k: u32| {
-                cg.get(L_FB);
-                cg.mem(I32_LOAD8_U, 0, k * 16);
+                cg.rtag(L_FB, k * VS);
                 cg.i32c(to);
                 cg.op(I32_NE);
             };
             self.op(BLOCK);
             self.op(T_VOID);
-            // a native function, one argument or more: its id in L_T3
-            not_obj(self, 0);
+            // one argument or more: the function's id in L_T3
             self.get(L_ARGC);
             self.i32c(1);
             self.op(I32_LT_S);
-            self.op(I32_OR);
             self.op(BR_IF);
             self.w.u(0);
-            self.get(L_FB);
-            self.mem(I32_LOAD, 2, l.off_int);
-            self.obj_addr();
-            self.w.byte(LOCAL_TEE);
-            self.w.u(L_T2 as u64);
-            self.mem(I32_LOAD, 2, l.off_class);
-            self.i32c(C_NATIVE as i64);
-            self.op(I32_NE);
-            self.op(BR_IF);
-            self.w.u(0);
-            self.get(L_T2);
+            self.get(L_FO);
             self.mem(I32_LOAD, 2, l.off_func);
             self.set(L_T3);
             for (id, class) in [(crate::proxy::NF_IS_REGEXP, C_REGEXP), (crate::builtins::NF_A_ISARRAY, C_ARRAY)] {
@@ -4242,7 +4890,7 @@ impl<'a> Cg<'a> {
                 done(self);
                 self.op(END);
                 self.get(L_FB);
-                self.mem(I32_LOAD, 2, 32 + l.off_int);
+                self.mem(I32_LOAD, 2, 2 * VS + l.off_int);
                 self.obj_addr();
                 self.mem(I32_LOAD, 2, l.off_class);
                 self.i32c(class as i64);
@@ -4267,7 +4915,7 @@ impl<'a> Cg<'a> {
                 self.op(BR_IF);
                 self.w.u(0);
                 self.get(L_FB);
-                self.mem(I32_LOAD, 2, 16 + l.off_int);
+                self.mem(I32_LOAD, 2, VS + l.off_int);
                 self.obj_addr();
                 self.w.byte(LOCAL_TEE);
                 self.w.u(L_T2 as u64);
@@ -4320,8 +4968,7 @@ impl<'a> Cg<'a> {
                 self.w.u(0);
                 // the value's reference (Vm::inc): an object's rc, a
                 // string handle's (> 0) rc
-                self.get(L_FB);
-                self.mem(I32_LOAD8_U, 0, 32);
+                self.tag_at(L_FB, 2 * VS);
                 self.w.byte(LOCAL_TEE);
                 self.w.u(L_TAG as u64);
                 self.i32c(to);
@@ -4329,7 +4976,7 @@ impl<'a> Cg<'a> {
                 self.op(IF);
                 self.op(T_VOID);
                 self.get(L_FB);
-                self.mem(I32_LOAD, 2, 32 + l.off_int);
+                self.mem(I32_LOAD, 2, 2 * VS + l.off_int);
                 self.obj_addr();
                 self.w.byte(LOCAL_TEE);
                 self.w.u(L_T4 as u64);
@@ -4345,14 +4992,14 @@ impl<'a> Cg<'a> {
                 self.i32c(l.t_str as i64);
                 self.op(I32_EQ);
                 self.get(L_FB);
-                self.mem(I32_LOAD, 2, 32 + l.off_int);
+                self.mem(I32_LOAD, 2, 2 * VS + l.off_int);
                 self.i32c(0);
                 self.op(I32_GT_S);
                 self.op(I32_AND);
                 self.op(IF);
                 self.op(T_VOID);
                 self.get(L_FB);
-                self.mem(I32_LOAD, 2, 32 + l.off_int);
+                self.mem(I32_LOAD, 2, 2 * VS + l.off_int);
                 self.i32c(ssz);
                 self.op(I32_MUL);
                 self.get(L_VM);
@@ -4370,18 +5017,14 @@ impl<'a> Cg<'a> {
                 self.get(L_T5);
                 self.mem(I32_LOAD, 2, l.elems_vp);
                 self.get(L_T6);
-                self.i32c(16);
+                self.i32c(VS as i64);
                 self.op(I32_MUL);
                 self.op(I32_ADD);
                 self.w.byte(LOCAL_TEE);
                 self.w.u(L_T4 as u64);
                 self.get(L_FB);
-                self.mem(I64_LOAD, 3, 32);
+                self.mem(I64_LOAD, 3, 2 * VS);
                 self.mem(I64_STORE, 3, 0);
-                self.get(L_T4);
-                self.get(L_FB);
-                self.mem(I64_LOAD, 3, 40);
-                self.mem(I64_STORE, 3, 8);
                 self.get(L_T6);
                 self.i32c(1);
                 self.op(I32_ADD);
@@ -4393,9 +5036,6 @@ impl<'a> Cg<'a> {
                 self.i32c(cell);
                 self.get(L_SP);
                 self.mem(I32_STORE, 2, 0);
-                self.get(L_DB);
-                self.i32c(l.t_num as i64);
-                self.mem(I32_STORE8, 0, 0);
                 self.get(L_DB);
                 self.get(L_T6);
                 self.op(F64_CONVERT_I32_S);
@@ -4410,15 +5050,14 @@ impl<'a> Cg<'a> {
             self.op(I32_NE);
             not_obj(self, 1);
             self.op(I32_OR);
-            self.get(L_FB);
-            self.mem(I32_LOAD8_U, 0, 32);
+            self.rtag(L_FB, 2 * VS);
             self.i32c(l.t_str as i64);
             self.op(I32_NE);
             self.op(I32_OR);
             self.op(BR_IF);
             self.w.u(0);
             self.get(L_FB);
-            self.mem(I32_LOAD, 2, 16 + l.off_int);
+            self.mem(I32_LOAD, 2, VS + l.off_int);
             self.obj_addr();
             self.w.byte(LOCAL_TEE);
             self.w.u(L_T2 as u64);
@@ -4431,7 +5070,7 @@ impl<'a> Cg<'a> {
             let sz = std::mem::size_of::<crate::vm::SEnt>() as i64;
             let o_atom = std::mem::offset_of!(crate::vm::SEnt, atom) as u32;
             self.get(L_FB);
-            self.mem(I32_LOAD, 2, 32 + l.off_int);
+            self.mem(I32_LOAD, 2, 2 * VS + l.off_int);
             self.i32c(sz);
             self.op(I32_MUL);
             self.get(L_VM);
@@ -4500,21 +5139,12 @@ impl<'a> Cg<'a> {
             self.op(END);
             self.op(END);
         }
-        // block $done / block $slow
-        self.op(BLOCK);
-        self.op(T_VOID);
-        self.extra += 1;
-        self.op(BLOCK);
-        self.op(T_VOID);
-        self.extra += 1;
-        self.slow_at = Some(self.extra);
+        self.extra -= 1;
+        self.op(END); // $nat
         {
             // f: a script function whose proto has compiled code it can be
             // called with (Vm.jit_calls; L_CA its words)
-            self.need_obj(L_FB, 0, 0);
-            self.get(L_FB);
-            self.mem(I32_LOAD, 2, l.off_int);
-            self.obj_addr();
+            self.get(L_FO);
             self.w.byte(LOCAL_TEE);
             self.w.u(L_T2 as u64);
             self.mem(I32_LOAD, 2, l.off_class);
@@ -4543,15 +5173,14 @@ impl<'a> Cg<'a> {
             {
                 let ob = bytes_of(Val::Obj(0));
                 let lo = i64::from_le_bytes([ob[0], ob[1], ob[2], ob[3], ob[4], ob[5], ob[6], ob[7]]);
-                let hi = i64::from_le_bytes([ob[8], ob[9], ob[10], ob[11], ob[12], ob[13], ob[14], ob[15]]);
                 ld(self, 6);
                 self.op(I32_EQZ);
-                self.get(L_FB);
-                self.mem(I32_LOAD8_U, 0, 16);
+                self.tag_at(L_FB, VS);
+                self.w.byte(LOCAL_TEE);
+                self.w.u(L_T3 as u64);
                 self.i32c(l.t_undef as i64);
                 self.op(I32_EQ);
-                self.get(L_FB);
-                self.mem(I32_LOAD8_U, 0, 16);
+                self.get(L_T3);
                 self.i32c(l.t_null as i64);
                 self.op(I32_EQ);
                 self.op(I32_OR);
@@ -4561,15 +5190,11 @@ impl<'a> Cg<'a> {
                 self.get(L_FB);
                 self.w.byte(I64_CONST);
                 self.w.s(lo);
-                self.mem(I64_STORE, 3, 16);
-                self.get(L_FB);
-                self.w.byte(I64_CONST);
-                self.w.s(hi);
-                self.mem(I64_STORE, 3, 24);
+                self.mem(I64_STORE, 3, VS);
                 self.get(L_FB);
                 self.get(L_VM);
                 self.mem(I32_LOAD, 2, l.vm_global);
-                self.mem(I32_STORE, 2, 16 + l.off_int);
+                self.mem(I32_STORE, 2, VS + l.off_int);
                 self.op(END);
             }
             ld(self, 1);
@@ -4604,14 +5229,17 @@ impl<'a> Cg<'a> {
             self.op(I32_OR);
             ld(self, 6);
             self.op(I32_EQZ);
-            self.get(L_FB);
-            self.mem(I32_LOAD8_U, 0, 16);
+            self.rtag(L_FB, VS);
             self.i32c(l.t_obj as i64);
             self.op(I32_NE);
             self.op(I32_AND);
             self.op(I32_OR);
+            self.fail_if(0);
             // an arrow with a new.target (renter: cold elems2[0])
             ld(self, 7);
+            self.op(IF);
+            self.op(T_VOID);
+            self.extra += 1;
             self.get(L_VM);
             self.mem(I32_LOAD, 2, l.vm_colds_ptr);
             self.get(L_T2);
@@ -4620,9 +5248,9 @@ impl<'a> Cg<'a> {
             self.op(I32_MUL);
             self.op(I32_ADD);
             self.mem(I32_LOAD, 2, l.cold_e2_len);
-            self.op(I32_AND);
-            self.op(I32_OR);
             self.fail_if(0);
+            self.extra -= 1;
+            self.op(END);
             // a stack shorter than the callee's frame: undefined up to
             // its end (L_T3 from, L_T4 to), as grow_stack
             self.get(L_BP);
@@ -4640,22 +5268,21 @@ impl<'a> Cg<'a> {
             self.op(IF);
             self.op(T_VOID);
             {
-                let u = bytes_of(Val::Undef);
+                let u = bytes_of(Val::Undef());
                 let lo = i64::from_le_bytes([u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]]);
-                let hi = i64::from_le_bytes([u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]]);
                 // L_T5 = &stack[len], L_T6 = &stack[need]
                 self.get(L_VM);
                 self.mem(I32_LOAD, 2, l.vm_stack_ptr);
                 self.set(L_T6);
                 self.get(L_T6);
                 self.get(L_T3);
-                self.i32c(16);
+                self.i32c(VS as i64);
                 self.op(I32_MUL);
                 self.op(I32_ADD);
                 self.set(L_T5);
                 self.get(L_T6);
                 self.get(L_T4);
-                self.i32c(16);
+                self.i32c(VS as i64);
                 self.op(I32_MUL);
                 self.op(I32_ADD);
                 self.set(L_T6);
@@ -4673,11 +5300,7 @@ impl<'a> Cg<'a> {
                 self.w.s(lo);
                 self.mem(I64_STORE, 3, 0);
                 self.get(L_T5);
-                self.w.byte(I64_CONST);
-                self.w.s(hi);
-                self.mem(I64_STORE, 3, 8);
-                self.get(L_T5);
-                self.i32c(16);
+                self.i32c(VS as i64);
                 self.op(I32_ADD);
                 self.set(L_T5);
                 self.op(BR);
@@ -4689,7 +5312,7 @@ impl<'a> Cg<'a> {
                 self.mem(I32_STORE, 2, l.vm_stack_len);
             }
             self.op(END);
-            // the caller goes on after the call
+            // the caller goes on after the call (L_T5 its frame)
             self.get(L_VM);
             self.mem(I32_LOAD, 2, l.vm_frames_ptr);
             self.get(L_VM);
@@ -4699,12 +5322,14 @@ impl<'a> Cg<'a> {
             self.i32c(l.frame_size as i64);
             self.op(I32_MUL);
             self.op(I32_ADD);
+            self.w.byte(LOCAL_TEE);
+            self.w.u(L_T5 as u64);
             self.get(L_NEXT);
             self.op(I64_EXTEND_I32_S);
             self.mem(I64_STORE, 3, l.fr_pc);
             // locals past the arguments: undefined (L_C the callee's sp)
             self.get(L_FB);
-            self.i32c(32);
+            self.i32c(2 * VS as i64);
             self.op(I32_ADD);
             self.w.byte(LOCAL_TEE);
             self.w.u(L_C as u64);
@@ -4714,19 +5339,18 @@ impl<'a> Cg<'a> {
             self.get(L_ARGC);
             self.op(I32_LT_S);
             self.op(SELECT);
-            self.i32c(16);
+            self.i32c(VS as i64);
             self.op(I32_MUL);
             self.op(I32_ADD);
             self.set(L_T3);
             self.get(L_C);
             ld(self, 3);
-            self.i32c(16);
+            self.i32c(VS as i64);
             self.op(I32_MUL);
             self.op(I32_ADD);
             self.set(L_T4);
-            let u = bytes_of(Val::Undef);
+            let u = bytes_of(Val::Undef());
             let lo = i64::from_le_bytes([u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]]);
-            let hi = i64::from_le_bytes([u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]]);
             self.op(BLOCK);
             self.op(T_VOID);
             self.op(LOOP);
@@ -4741,24 +5365,16 @@ impl<'a> Cg<'a> {
             self.w.s(lo);
             self.mem(I64_STORE, 3, 0);
             self.get(L_T3);
-            self.w.byte(I64_CONST);
-            self.w.s(hi);
-            self.mem(I64_STORE, 3, 8);
-            self.get(L_T3);
-            self.i32c(16);
+            self.i32c(VS as i64);
             self.op(I32_ADD);
             self.set(L_T3);
             self.op(BR);
             self.w.u(0);
             self.op(END);
             self.op(END);
-            // the frame (L_T3)
-            self.get(L_VM);
-            self.mem(I32_LOAD, 2, l.vm_frames_ptr);
-            self.get(L_VM);
-            self.mem(I32_LOAD, 2, l.vm_frames_len);
+            // the frame (L_T3), after the caller's
+            self.get(L_T5);
             self.i32c(l.frame_size as i64);
-            self.op(I32_MUL);
             self.op(I32_ADD);
             self.set(L_T3);
             let st_i32 = |cg: &mut Cg<'a>, off: u32, v: &dyn Fn(&mut Cg<'a>)| {
@@ -4790,9 +5406,9 @@ impl<'a> Cg<'a> {
             });
             // this: the call's, an arrow's from its cold part (renter;
             // L_T4 where from)
-            self.get(L_FB);
-            self.i32c(16);
-            self.op(I32_ADD);
+            ld(self, 7);
+            self.op(IF);
+            self.w.byte(T_I32);
             self.get(L_VM);
             self.mem(I32_LOAD, 2, l.vm_colds_ptr);
             self.get(L_T2);
@@ -4802,20 +5418,17 @@ impl<'a> Cg<'a> {
             self.op(I32_ADD);
             self.i32c(l.cold_prim as i64);
             self.op(I32_ADD);
-            ld(self, 7);
-            self.op(I32_EQZ);
-            self.op(SELECT);
+            self.op(ELSE);
+            self.get(L_FB);
+            self.i32c(VS as i64);
+            self.op(I32_ADD);
+            self.op(END);
             self.set(L_T4);
             self.get(L_T3);
             self.get(L_T4);
             self.mem(I64_LOAD, 3, 0);
             self.mem(I64_STORE, 3, l.frame_this);
-            self.get(L_T3);
-            self.get(L_T4);
-            self.mem(I64_LOAD, 3, 8);
-            self.mem(I64_STORE, 3, l.frame_this + 8);
             st_k(self, l.fr_new_target, lo);
-            st_k(self, l.fr_new_target + 8, hi);
             st_k(self, l.fr_args_obj, -1);
             self.get(L_T3);
             self.i32c(0);
@@ -4938,11 +5551,14 @@ impl<'a> Cg<'a> {
         self.op(I32_AND);
         self.op(IF);
         self.op(T_VOID);
+        // frames.len -= 1 (L_T4 the new length)
         self.get(L_VM);
         self.get(L_VM);
         self.mem(I32_LOAD, 2, l.vm_frames_len);
         self.i32c(1);
         self.op(I32_SUB);
+        self.w.byte(LOCAL_TEE);
+        self.w.u(L_T4 as u64);
         self.mem(I32_STORE, 2, l.vm_frames_len);
         self.i32c(cell);
         self.i32c(cell);
@@ -4953,7 +5569,7 @@ impl<'a> Cg<'a> {
         self.get(L_VM);
         self.mem(I32_LOAD, 2, l.vm_stack_ptr);
         self.get(L_BP);
-        self.i32c(16);
+        self.i32c(VS as i64);
         self.op(I32_MUL);
         self.op(I32_ADD);
         self.set(L_SP);
@@ -4963,8 +5579,7 @@ impl<'a> Cg<'a> {
         self.i32c(cell);
         self.get(L_VM);
         self.mem(I32_LOAD, 2, l.vm_frames_ptr);
-        self.get(L_VM);
-        self.mem(I32_LOAD, 2, l.vm_frames_len);
+        self.get(L_T4);
         self.i32c(1);
         self.op(I32_SUB);
         self.i32c(l.frame_size as i64);
@@ -4983,7 +5598,7 @@ impl<'a> Cg<'a> {
         // the value into dst (db is from the sp before the call)
         self.get(L_SP);
         self.get(L_DST);
-        self.i32c(16);
+        self.i32c(VS as i64);
         self.op(I32_MUL);
         self.op(I32_ADD);
         self.set(L_DB);
@@ -4991,10 +5606,6 @@ impl<'a> Cg<'a> {
         self.i32c(cell);
         self.mem(I64_LOAD, 3, 48);
         self.mem(I64_STORE, 3, 0);
-        self.get(L_DB);
-        self.i32c(cell);
-        self.mem(I64_LOAD, 3, 56);
-        self.mem(I64_STORE, 3, 8);
         self.i32c(0);
         self.set(L_TAG);
         self.op(ELSE);
@@ -5117,10 +5728,11 @@ impl<'a> Cg<'a> {
         self.set(L_A);
         self.num(b);
         self.set(L_B);
-        // !(a >= 0 && b > 0 && a <= 2^31-1 && b <= 2^31-1 && whole)
+        // !(a >= 1 && b > 0 && a <= 2^31-1 && b <= 2^31-1 && whole): a
+        // zero keeps its sign the slow way (-0 % 5 is -0)
         self.get(L_A);
         self.op(F64_CONST);
-        self.w.b.extend_from_slice(&0.0f64.to_le_bytes());
+        self.w.b.extend_from_slice(&1.0f64.to_le_bytes());
         self.op(F64_GE);
         self.get(L_B);
         self.op(F64_CONST);
@@ -5168,7 +5780,7 @@ impl<'a> Cg<'a> {
                 R_ADD => OP_ADD,
                 R_SUB => OP_SUB,
                 R_MUL => OP_MUL,
-                R_ARITH if sub == OP_SUB || sub == OP_MUL || sub == OP_DIV => sub,
+                R_ARITH if sub == OP_SUB || sub == OP_MUL || sub == OP_DIV || (sub >= OP_BAND && sub <= OP_USHR) => sub,
                 _ => -1,
             };
             if code >= 0 {
@@ -5209,10 +5821,7 @@ impl<'a> Cg<'a> {
             self.extra += 1;
             for r in regs.iter() {
                 let o = Opnd::Reg(*r);
-                self.tag(o);
-                let t = self.lay.t_num as i64;
-                self.i32c(t);
-                self.op(I32_NE);
+                self.not_num_o(o);
                 self.exit_if(pc as i64);
                 self.num(o);
                 let f = self.kn_fix[*r as usize] as u32;
@@ -5288,10 +5897,7 @@ impl<'a> Cg<'a> {
                     self.get(l);
                     return;
                 }
-                self.tag(o);
-                let t = self.lay.t_num as i64;
-                self.i32c(t);
-                self.op(I32_NE);
+                self.not_num_o(o);
                 self.exit_if(pc);
                 self.num(o);
                 if (r as usize) < self.kn.len() {
@@ -5305,17 +5911,30 @@ impl<'a> Cg<'a> {
     /// A speculated + - * /: numbers or back to the interpreter at pc; the
     /// result is written to its register and kept known.
     fn spec_arith(&mut self, code: int, dst: i32, x: i32, y: i32, pc: i64) -> bool {
-        let fop = match code {
-            OP_ADD => F64_ADD,
-            OP_SUB => F64_SUB,
-            OP_MUL => F64_MUL,
-            _ => F64_DIV,
-        };
         let a = self.opnd(x);
         let b = self.opnd(y);
-        self.spec_num(a, pc);
-        self.spec_num(b, pc);
-        self.op(fop);
+        if code >= OP_BAND && code <= OP_USHR {
+            // int32s (int32_top), a number past 2^63 or NaN back at pc
+            for (o, l) in [(a, L_A), (b, L_B)] {
+                if let Opnd::Num(_) = o {
+                    self.int32(o, l, pc);
+                } else {
+                    self.spec_num(o, pc);
+                    self.int32_top(l, pc);
+                }
+            }
+            self.bit_op(code);
+        } else {
+            let fop = match code {
+                OP_ADD => F64_ADD,
+                OP_SUB => F64_SUB,
+                OP_MUL => F64_MUL,
+                _ => F64_DIV,
+            };
+            self.spec_num(a, pc);
+            self.spec_num(b, pc);
+            self.op(fop);
+        }
         // a register known to hold a number has its tag in memory already
         let was = (dst as usize) < self.kn.len() && self.kn[dst as usize] >= 0;
         let l = self.kn_take(dst as u32);
@@ -5324,7 +5943,7 @@ impl<'a> Cg<'a> {
             self.get(L_SP);
             self.get(l);
             let on = self.lay.off_num;
-            self.mem(F64_STORE, 3, dst as u32 * 16 + on);
+            self.mem(F64_STORE, 3, dst as u32 * VS + on);
         } else {
             self.store_num(dst as u32, l);
         }
@@ -5343,7 +5962,7 @@ impl<'a> Cg<'a> {
         match kind {
             R_ADD | R_SUB | R_MUL | R_ARITH | R_CMP | R_INC_LOCAL | R_POSTINC | R_INC | R_TONUM | R_ADD_LOCAL_POP => {
                 let can = match kind {
-                    R_ARITH => w1 >= 0 && matches!(sub, OP_SUB | OP_MUL | OP_DIV | OP_MOD | OP_BAND | OP_BOR | OP_BXOR | OP_SHL | OP_SHR),
+                    R_ARITH => w1 >= 0 && matches!(sub, OP_SUB | OP_MUL | OP_DIV | OP_MOD | OP_BAND | OP_BOR | OP_BXOR | OP_SHL | OP_SHR | OP_USHR),
                     R_CMP => w1 >= 0 && cmp_ok(sub),
                     R_POSTINC => w1 >= 0 && w2 >= 0,
                     _ => w1 >= 0,
@@ -5364,8 +5983,7 @@ impl<'a> Cg<'a> {
                     self.op(I32_ADD);
                     self.set(L_T2);
                     if !strict {
-                        self.get(L_T2);
-                        self.mem(I32_LOAD8_U, 0, 0);
+                        self.rtag(L_T2, 0);
                         self.i32c(self.lay.t_obj as i64);
                         self.op(I32_NE);
                         self.fail_if(p);
@@ -5380,9 +5998,6 @@ impl<'a> Cg<'a> {
                 self.get(L_T2);
                 self.mem(I64_LOAD, 3, 0);
                 self.set(L_Q0);
-                self.get(L_T2);
-                self.mem(I64_LOAD, 3, 8);
-                self.set(L_Q0 + 1);
                 self.store_val(w1 as u32, L_Q0);
                 true
             }
@@ -5428,8 +6043,7 @@ impl<'a> Cg<'a> {
                 let l = self.lay;
                 let o = self.raw(w2);
                 let (b, off) = self.place(o);
-                self.get(b);
-                self.mem(I32_LOAD8_U, 0, off);
+                self.tag_at(b, off);
                 self.set(L_T2);
                 self.get(L_T2);
                 self.i32c(l.t_obj as i64);
@@ -5464,6 +6078,25 @@ impl<'a> Cg<'a> {
                 self.set(L_T2);
                 self.extra -= 1;
                 self.op(END);
+                // number .. string (0xFFF8 ..= 0xFFFC): its index from
+                // TYPE_NIB's nibbles
+                self.get(L_T2);
+                self.i32c(0xFFF8);
+                self.op(I32_SUB);
+                self.set(L_T3);
+                self.i32c(TYPE_NIB);
+                self.get(L_T3);
+                self.i32c(4);
+                self.op(I32_MUL);
+                self.op(I32_SHR_U);
+                self.i32c(15);
+                self.op(I32_AND);
+                self.get(L_T2);
+                self.get(L_T3);
+                self.i32c(5);
+                self.op(I32_LT_U);
+                self.op(SELECT);
+                self.set(L_T2);
                 // a small BigInt: 7 (its tag is not its type_index)
                 self.i32c(7);
                 self.get(L_T2);
@@ -5475,28 +6108,24 @@ impl<'a> Cg<'a> {
                 self.get(L_VM);
                 self.mem(I32_LOAD, 2, l.vm_type_vals_ptr);
                 self.get(L_T2);
-                self.i32c(16);
+                self.i32c(VS as i64);
                 self.op(I32_MUL);
                 self.op(I32_ADD);
                 self.set(L_T2);
                 self.get(L_T2);
                 self.mem(I64_LOAD, 3, 0);
                 self.set(L_Q0);
-                self.get(L_T2);
-                self.mem(I64_LOAD, 3, 8);
-                self.set(L_Q0 + 1);
                 self.store_val(w1 as u32, L_Q0);
                 true
             }
-            R_CHECK if self.lay.obj_ok && w1 >= 0 => {
+            R_CHECK if self.lay.obj_ok && w1 >= 0 && sub <= 1 => {
                 // the TDZ marker (sub 0) or undefined / null: the
                 // interpreter throws
                 let l = self.lay;
                 let o = Opnd::Reg(w1 as u32);
                 let (b, off) = self.place(o);
                 if sub == 0 {
-                    self.get(b);
-                    self.mem(I32_LOAD8_U, 0, off);
+                    self.rtag(b, off);
                     self.i32c(l.t_obj as i64);
                     self.op(I32_EQ);
                     self.get(b);
@@ -5506,12 +6135,10 @@ impl<'a> Cg<'a> {
                     self.op(I32_EQ);
                     self.op(I32_AND);
                 } else {
-                    self.get(b);
-                    self.mem(I32_LOAD8_U, 0, off);
+                    self.rtag(b, off);
                     self.i32c(l.t_undef as i64);
                     self.op(I32_EQ);
-                    self.get(b);
-                    self.mem(I32_LOAD8_U, 0, off);
+                    self.rtag(b, off);
                     self.i32c(l.t_null as i64);
                     self.op(I32_EQ);
                     self.op(I32_OR);
@@ -5519,28 +6146,33 @@ impl<'a> Cg<'a> {
                 self.exit_if(p);
                 true
             }
-            R_GET_ENV if self.lay.obj_ok && w1 >= 0 && w2 >= 0 && w3 >= 0 && sub <= 1 => {
+            R_CHECK if self.lay.obj_ok && w1 >= 0 && sub >= 3 => {
+                // OP_TOSTR: only an object has work to do
+                let next = p + 1 + ((w0 >> 16) as i64);
+                self.with_helper(H_OP, p, next, false, &|cg| {
+                    let (b, off) = cg.place(Opnd::Reg(w1 as u32));
+                    cg.rtag(b, off);
+                    let t = cg.lay.t_obj as i64;
+                    cg.i32c(t);
+                    cg.op(I32_EQ);
+                    cg.fail_if(p);
+                    true
+                })
+            }
+            R_GET_ENV if self.lay.obj_ok && w1 >= 0 && w2 >= 0 && w3 >= 0 && sub <= 2 => {
                 self.env_slot_addr(w2, w3);
                 self.get(L_T2);
                 self.mem(I64_LOAD, 3, 0);
                 self.set(L_Q0);
-                self.get(L_T2);
-                self.mem(I64_LOAD, 3, 8);
-                self.set(L_Q0 + 1);
                 self.store_val(w1 as u32, L_Q0);
                 if sub == 1 {
-                    // undefined in dst + 1: the bytes of Val::Undef
-                    let u = bytes_of(Val::Undef);
+                    // undefined in dst + 1: the bytes of Val::Undef()
+                    let u = bytes_of(Val::Undef());
                     let lo = i64::from_le_bytes([u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]]);
-                    let hi = i64::from_le_bytes([u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]]);
                     self.get(L_SP);
                     self.w.byte(I64_CONST);
                     self.w.s(lo);
-                    self.mem(I64_STORE, 3, (w1 as u32 + 1) * 16);
-                    self.get(L_SP);
-                    self.w.byte(I64_CONST);
-                    self.w.s(hi);
-                    self.mem(I64_STORE, 3, (w1 as u32 + 1) * 16 + 8);
+                    self.mem(I64_STORE, 3, (w1 as u32 + 1) * VS);
                 }
                 true
             }
@@ -5569,8 +6201,7 @@ impl<'a> Cg<'a> {
                     cg.op(F64_ADD);
                     cg.set(L_A);
                     cg.env_slot_addr(sub as i32, w3);
-                    cg.get(L_T2);
-                    cg.mem(I32_LOAD8_U, 0, 0);
+                    cg.tag_at(L_T2, 0);
                     cg.set(L_TAG);
                     cg.get(L_TAG);
                     cg.i32c(l.t_num as i64);
@@ -5580,9 +6211,6 @@ impl<'a> Cg<'a> {
                     cg.op(I32_NE);
                     cg.op(I32_AND);
                     cg.fail_if(p);
-                    cg.get(L_T2);
-                    cg.i32c(l.t_num as i64);
-                    cg.mem(I32_STORE8, 0, 0);
                     cg.get(L_T2);
                     cg.get(L_A);
                     cg.mem(F64_STORE, 3, l.off_num);
@@ -5616,7 +6244,7 @@ impl<'a> Cg<'a> {
             }
             R_SET_PROP if self.lay.obj_ok && w1 >= 0 && sub == 0 && self.caches[pc] != 0 => {
                 let raw_ok = match self.raw(w2) {
-                    Opnd::K(k) => !matches!(self.kvals.get(k as usize), Some(Val::Str(_)) | Some(Val::Obj(_)) | None),
+                    Opnd::K(k) => !matches!((self.kvals.get(k as usize)).map(|v| v.kind()), Some(VK::Str(_)) | Some(VK::Obj(_)) | None),
                     _ => true,
                 };
                 if raw_ok {
@@ -5632,7 +6260,7 @@ impl<'a> Cg<'a> {
             }
             R_INIT_PROP if self.lay.obj_ok && w1 >= 0 && self.atoms[pc] > 0 && (self.atoms[pc] & 65535) != 0 => {
                 let raw_ok = match self.raw(w2) {
-                    Opnd::K(k) => !matches!(self.kvals.get(k as usize), Some(Val::Str(_)) | Some(Val::Obj(_)) | None),
+                    Opnd::K(k) => !matches!((self.kvals.get(k as usize)).map(|v| v.kind()), Some(VK::Str(_)) | Some(VK::Obj(_)) | None),
                     _ => true,
                 };
                 if raw_ok {
@@ -5645,7 +6273,7 @@ impl<'a> Cg<'a> {
             }
             R_GET_METHOD if self.lay.obj_ok && w1 >= 0 && w2 >= 0 && self.caches[pc] != 0 => {
                 let a = self.caches[pc];
-                self.with_helper(H_OP, p, next, false, &|cg: &mut Cg<'a>| cg.pget_pic(w1 as u32, L_SP, w2 as u32 * 16, a, if sub == 0 { 1 } else { 2 }, -1, p))
+                self.with_helper(H_OP, p, next, false, &|cg: &mut Cg<'a>| cg.pget_pic(w1 as u32, L_SP, w2 as u32 * VS, a, if sub == 0 { 1 } else { 2 }, -1, p))
             }
             R_GET_ELEM if self.lay.obj_ok && w1 >= 0 && w2 >= 0 => {
                 let key = self.opnd(w3);
@@ -5656,7 +6284,7 @@ impl<'a> Cg<'a> {
                 self.with_helper(H_GET_ELEM, p, next, false, &|cg: &mut Cg<'a>| cg.get_elem_fast(w1 as u32, w2 as u32, key, p))
             }
             R_SET_ELEM if self.lay.obj_ok && w1 >= 0 && MASK.with(|m| m.get()) & (1u64 << 61) == 0 => {
-                // a typed array's element (set_elem_typed), else the helper
+                // a plain or typed array's element (set_elem_typed), else the helper
                 let key = self.opnd(w2);
                 let val = self.opnd(w3);
                 if key.is_k() || val.is_k() {
@@ -5665,13 +6293,17 @@ impl<'a> Cg<'a> {
                 }
                 self.with_helper(H_SET_ELEM, p, next, false, &|cg: &mut Cg<'a>| cg.set_elem_typed(w1 as u32, key, val, sub == 1, p))
             }
+            R_GET_PROP if self.lay.obj_ok && w2 >= 0 && w1 >= 0 && w3 == -6 && MASK.with(|m| m.get()) & (1u64 << 41) == 0 => {
+                // a site that reads a string's length
+                self.with_helper(H_GET_PROP, p, next, false, &|cg: &mut Cg<'a>| cg.str_len(w1 as u32, w2 as u32, p))
+            }
             R_GET_PROP if self.lay.obj_ok && w2 >= 0 && w1 >= 0 && w3 == -4 => {
                 // a site that reads an array's length (rrun's c = -4)
                 self.with_helper(H_GET_PROP, p, next, false, &|cg: &mut Cg<'a>| cg.array_len(w1 as u32, w2 as u32, p))
             }
             R_GET_PROP if self.lay.obj_ok && w2 >= 0 && w1 >= 0 && self.caches[pc] != 0 => {
                 let a = self.caches[pc];
-                self.with_helper(H_GET_PROP, p, next, false, &|cg: &mut Cg<'a>| cg.pget_pic(w1 as u32, L_SP, w2 as u32 * 16, a, 0, w3, p))
+                self.with_helper(H_GET_PROP, p, next, false, &|cg: &mut Cg<'a>| cg.pget_pic(w1 as u32, L_SP, w2 as u32 * VS, a, 0, w3, p))
             }
             R_CMP_JF | R_CMP_JT | R_LOOP | R_CMP_JFK | R_CMP_JTK => {
                 let (x, y) = if kind == R_CMP_JFK || kind == R_CMP_JTK { (w2, w3) } else { (w1, w2) };
@@ -5724,6 +6356,26 @@ impl<'a> Cg<'a> {
                 }
                 true
             }
+            R_CASES => {
+                // the interpreter's R_CASES (H_SLOW), then a jump to the pc
+                // it answers (every target is a block: successors)
+                if self.inlining {
+                    return false;
+                }
+                let at = w2 as usize;
+                if at + CASES_HEAD as usize >= self.rtab.len() {
+                    return false;
+                }
+                self.helper(H_SLOW, p, next);
+                let cell = cell_addr() as i64;
+                self.i32c(cell);
+                self.mem(I32_LOAD, 2, 12);
+                self.set(L_KEY);
+                let d = self.exit_depth() + 1;
+                self.op(BR);
+                self.w.u(d as u64);
+                true
+            }
             R_CASE_JT => {
                 // x === y, the interpreter's rcmp when the fast path fails
                 self.with_slow(p, next, true, &|cg: &mut Cg<'a>| {
@@ -5763,6 +6415,25 @@ impl<'a> Cg<'a> {
                 self.store_val(w1 as u32, L_Q0);
                 true
             }
+            R_PERM => {
+                // the top of w1 .. w1 + m - 1 to w1, the others one up
+                if w1 < 0 {
+                    return false;
+                }
+                let m = (((w0 >> 8) & 255) as i32) + 1;
+                let base = w1 as i32;
+                let t = self.raw(base + m - 1);
+                self.load_val(t, L_Q0);
+                let mut k = m - 1;
+                while k > 0 {
+                    let o = self.raw(base + k - 1);
+                    self.load_val(o, L_Q2);
+                    self.store_val((base + k) as u32, L_Q2);
+                    k -= 1;
+                }
+                self.store_val(base as u32, L_Q0);
+                true
+            }
             R_LOAD2 => {
                 if w1 < 0 {
                     return false;
@@ -5785,8 +6456,30 @@ impl<'a> Cg<'a> {
                     self.arith(sub, w1, w2, w3, p)
                 }
             }
+            R_GET_PRIVATE if self.lay.obj_ok && w1 >= 0 && w2 >= 0 && w3 >= 65536 && MASK.with(|m| m.get()) & (1u64 << 39) == 0 => {
+                // this.#x: the field's (shape, slot) the interpreter cached
+                // when this was compiled, read in place; the op's helper
+                // for another shape
+                let next = p + 1 + ((w0 >> 16) as i64);
+                self.with_helper(H_OP, p, next, false, &|cg: &mut Cg<'a>| cg.get_prop_ic(w1 as u32, w2 as u32, w3 as i32, p))
+            }
+            R_SET_PRIVATE if self.lay.obj_ok && w1 >= 0 && w3 >= 65536 && MASK.with(|m| m.get()) & (1u64 << 39) == 0 => {
+                // this.#x = v: a store in place at the cached (shape, slot)
+                // (set_prop_ic: not for a string or object value), then the
+                // value into w1, as rrun's R_SET_PRIVATE
+                let next = p + 1 + ((w0 >> 16) as i64);
+                self.with_helper(H_OP, p, next, false, &|cg: &mut Cg<'a>| {
+                    if !cg.set_prop_ic(w1 as u32, w2, w3 as i32, p) {
+                        return false;
+                    }
+                    let o = cg.raw(w2);
+                    cg.load_val(o, L_Q0);
+                    cg.store_val(w1 as u32, L_Q0);
+                    true
+                })
+            }
             R_GET_GLOBAL | R_GET_ENV | R_SET_ENV | R_THIS | R_TYPEOF | R_CHECK | R_STEP_PUSH | R_STEP_K | R_STEP0 | R_GET_METHOD
-            | R_GET_METHOD_ELEM | R_ADD_ENV | R_NEW_OBJECT | R_NEW_ARRAY | R_SET_GLOBAL | R_CLOSURE | R_INIT_PROP | R_WIN => {
+            | R_GET_METHOD_ELEM | R_ADD_ENV | R_NEW_OBJECT | R_NEW_ARRAY | R_SET_GLOBAL | R_CLOSURE | R_INIT_PROP | R_WIN | R_GET_PRIVATE | R_SET_PRIVATE | R_ADD_PROP | R_DEFINE_FIELD => {
                 let next = p + 1 + ((w0 >> 16) as i64);
                 self.helper(H_OP, p, next);
                 true
@@ -5807,20 +6500,10 @@ impl<'a> Cg<'a> {
                     self.get(b);
                     self.mem(I64_LOAD, 3, off);
                     self.mem(I64_STORE, 3, 48);
-                    self.i32c(cell);
-                    self.get(b);
-                    self.mem(I64_LOAD, 3, off + 8);
-                    self.mem(I64_STORE, 3, 56);
                 } else {
-                    let t = self.lay.t_undef as i64;
                     self.i32c(cell);
-                    self.w.byte(I64_CONST);
-                    self.w.s(t);
+                    self.i64c(crate::value::V_UNDEF as i64);
                     self.mem(I64_STORE, 3, 48);
-                    self.i32c(cell);
-                    self.w.byte(I64_CONST);
-                    self.w.s(0);
-                    self.mem(I64_STORE, 3, 56);
                 }
                 self.i32c(cell);
                 self.i32c(p);
@@ -5877,7 +6560,7 @@ impl<'a> Cg<'a> {
                 // not null or undefined: jump
                 let o = self.raw(w1);
                 if let Opnd::K(k) = o {
-                    let nullish = matches!(self.kvals.get(k as usize), Some(Val::Undef) | Some(Val::Null));
+                    let nullish = matches!((self.kvals.get(k as usize)).map(|v| v.kind()), Some(VK::Undef) | Some(VK::Null));
                     if !nullish {
                         self.jump(w2 as i64, (w2 as i64) <= p);
                     }
@@ -6201,6 +6884,23 @@ fn targets(ins: Op, pc: usize, rtab: &[int], out: &mut Vec<usize>) {
         R_JF | R_JT | R_JF_KEEP | R_JT_KEEP | R_JNN_KEEP => out.push(ins.b as usize),
         R_CMP_JFK | R_CMP_JTK => out.push((ins.a >> 16) as usize),
         R_LOCAL_NULL_JF | R_CASE_INT_JT | R_CASE_JT => out.push(ins.c as usize),
+        R_CASES => {
+            let at = ins.b as usize;
+            if at + (CASES_HEAD as usize) < rtab.len() {
+                let n = rtab[at] as usize;
+                let first = at + CASES_HEAD as usize;
+                if first + n * (CASES_W as usize) < rtab.len() {
+                    for k in 0..n {
+                        let q = first + k * (CASES_W as usize);
+                        out.push(rtab[q + 3] as usize);
+                        if rtab[q + 4] >= 0 {
+                            out.push(rtab[q + 4] as usize);
+                        }
+                    }
+                    out.push(rtab[first + n * (CASES_W as usize)] as usize);
+                }
+            }
+        }
         R_SWITCH => {
             let at = ins.b as usize;
             if at < rtab.len() {
@@ -6603,6 +7303,8 @@ pub fn rt_module(lay: Layout) -> Vec<u8> {
     let lk = look_body(lay);
     let cd = codes_body();
     let eg = eget_body(lay);
+    let wg = cg.bytes_body(false);
+    let wp = cg.bytes_body(true);
     // gone: its pc back, no locals
     let mut gn = WBuf::new();
     gn.u(0);
@@ -6628,7 +7330,7 @@ pub fn rt_module(lay: Layout) -> Vec<u8> {
     m.section(7, &s);
     let mut s = WBuf::new();
     s.u(RT_FNS.len() as u64);
-    for b in [&lk, &cd, &hs, &cx, &pg, &me, &eg, &gn] {
+    for b in [&lk, &cd, &hs, &cx, &pg, &me, &eg, &gn, &wg, &wp] {
         s.u(b.len() as u64);
         s.b.extend_from_slice(b);
     }
@@ -6652,9 +7354,13 @@ const F_EGET: u32 = NHELPERS + 6;
 /// evicted function, so that a call still made to it goes back to the
 /// interpreter at once
 const F_GONE: u32 = NHELPERS + 7;
-const F_SELF: u32 = NHELPERS + 8;
+/// bget / bput(view, index, cold, .., vm, ..): a typed array's element
+/// over a buffer of bytes (Cg::bytes_body)
+const F_BGET: u32 = NHELPERS + 8;
+const F_BPUT: u32 = NHELPERS + 9;
+const F_SELF: u32 = NHELPERS + 10;
 /// rt_module's functions: (name, type)
-const RT_FNS: [(&str, u32); 8] = [("look", 2), ("codes", 2), ("hstore", 0), ("callx", 0), ("pget", 0), ("memeq", 2), ("eget", 2), ("gone", 0)];
+const RT_FNS: [(&str, u32); 10] = [("look", 2), ("codes", 2), ("hstore", 0), ("callx", 0), ("pget", 0), ("memeq", 2), ("eget", 2), ("gone", 0), ("wget", 0), ("wput", 0)];
 
 /// eget(o, atom, vm): the address of the value of property `atom` (a
 /// string's, known) of the plain object at o, from its shape or its plain
@@ -6761,21 +7467,21 @@ fn eget_body(l: Layout) -> Vec<u8> {
             k(&mut w, P_ACCESSOR as i64);
             w.byte(I32_AND);
             ret0(&mut w);
-            // slot i: i * 16 < 32 in the object, else in vals
+            // slot i: i * VS < 2 * VS in the object, else in vals
             get(&mut w, 0);
             k(&mut w, l.off_inl0 as i64);
             w.byte(I32_ADD);
             get(&mut w, 5);
-            k(&mut w, 16);
+            k(&mut w, VS as i64);
             w.byte(I32_MUL);
             w.byte(I32_ADD);
             get(&mut w, 0);
             ld(&mut w, l.off_vals);
             get(&mut w, 5);
-            k(&mut w, 16);
+            k(&mut w, VS as i64);
             w.byte(I32_MUL);
             w.byte(I32_ADD);
-            k(&mut w, 32);
+            k(&mut w, 2 * VS as i64);
             w.byte(I32_SUB);
             get(&mut w, 5);
             k(&mut w, 2);
@@ -7066,7 +7772,7 @@ fn look_body(l: Layout) -> Vec<u8> {
         k(&mut w, unsafe { std::ptr::addr_of!(UNDEF16) } as usize as i64);
         w.byte(RETURN);
         w.byte(END);
-        // the slot's address: slot * 16 < 32 in the object, else in vals
+        // the slot's address: slot * VS < 2 * VS in the object, else in vals
         get(&mut w, 6);
         k(&mut w, l.off_inl0 as i64);
         w.byte(I32_ADD);
@@ -7078,11 +7784,11 @@ fn look_body(l: Layout) -> Vec<u8> {
         get(&mut w, 5);
         ld(&mut w, 8);
         w.byte(I32_ADD);
-        k(&mut w, 32);
+        k(&mut w, 2 * VS as i64);
         w.byte(I32_SUB);
         get(&mut w, 5);
         ld(&mut w, 8);
-        k(&mut w, 32);
+        k(&mut w, 2 * VS as i64);
         w.byte(I32_LT_U);
         w.byte(SELECT);
         w.byte(RETURN);
@@ -7171,6 +7877,60 @@ pub fn available() -> bool {
 
 thread_local! {
     static LAYOUT: Layout = probe();
+    /// String.prototype.charCodeAt's and codePointAt's Val bits (0 none)
+    /// and, by pc, the calls of the function being compiled that got one
+    /// from a method get of its name (1, 2: cca_sites)
+    static CCA: std::cell::RefCell<(i64, i64, Vec<u8>)> = const { std::cell::RefCell::new((0, 0, Vec::new())) };
+}
+
+/// CCA for function pi: its R_CALLs of one argument whose function is an
+/// R_GET_METHOD's of "charCodeAt" (1) or "codePointAt" (2), only R_MOVEs
+/// between them; with the Val bits of String.prototype's natives of both
+fn cca_sites(vm: &mut crate::vm::Vm, pi: usize, rb: usize, n: usize) -> (i64, i64, Vec<u8>) {
+    let mut out = vec![0u8; n];
+    let names = ["charCodeAt", "codePointAt"];
+    let ids = [crate::builtins::NF_SP_CHARCODEAT, crate::builtins::NF_SP_CODEPOINTAT];
+    let mut atoms = [-1 as int, -1];
+    let mut bits = [0i64, 0];
+    let sp = vm.string_proto;
+    if sp < 0 {
+        return (0, 0, out);
+    }
+    for k in 0..2 {
+        let atom = vm.intern(names[k]);
+        let slot = vm.find(sp, atom);
+        if slot < 0 {
+            continue;
+        }
+        let fv = crate::rvm::slot_at(&vm.objs[sp as usize], slot as usize);
+        let fo = crate::vm::obj_of(&fv);
+        if fo >= 0 && vm.objs[fo as usize].class == C_NATIVE && (vm.objs[fo as usize].func as int) == ids[k] {
+            atoms[k] = atom;
+            bits[k] = fv.b as i64;
+        }
+    }
+    let mut gm: i32 = -1;
+    let mut gk: u8 = 0;
+    let mut any = [false, false];
+    let mut i = 0usize;
+    while i < n {
+        let op = vm.rcode[rb + i];
+        let k = (op.code & 255) as int;
+        let a = vm.protos[pi].code[i].a as int;
+        if k == R_GET_METHOD && a >= 0 && (a == atoms[0] || a == atoms[1]) {
+            gm = op.a;
+            gk = if a == atoms[0] { 1 } else { 2 };
+        } else if k == R_MOVE && gm >= 0 && op.a != gm && op.a != gm + 1 {
+        } else {
+            if k == R_CALL && gm >= 0 && op.a == gm && op.b == 1 {
+                out[i] = gk;
+                any[(gk - 1) as usize] = true;
+            }
+            gm = -1;
+        }
+        i += 1 + ((op.code >> 16) as usize);
+    }
+    (if any[0] { bits[0] } else { 0 }, if any[1] { bits[1] } else { 0 }, out)
 }
 
 /// Counters for a report.
@@ -7214,6 +7974,9 @@ pub fn stats() -> Stats {
 /// Compiles the function pi (when it has none yet) and runs it from pc;
 /// the pc to go on at, or -1 - pc when its budget ran out.
 pub fn enter(vm: &mut crate::vm::Vm, pi: usize, bp: i64, pc: i64, budget: i32, head: bool) -> i64 {
+    if !cfg!(all(target_arch = "wasm32", feature = "wjit")) {
+        return pc;
+    }
     let f = compiled_fn(vm, pi);
     if f < 0 {
         return pc;
@@ -7247,7 +8010,7 @@ pub fn compiled_fn(vm: &mut crate::vm::Vm, pi: usize) -> i64 {
         let atoms = site_atoms(vm, pi, rb, n);
         let pics = if rb + n <= vm.rcode.len() { site_pics(vm, rb, n) } else { Vec::new() };
         // R_TYPEOF's strings are there before the code reads them
-        vm.type_val(&Val::Undef);
+        vm.type_val(&Val::Undef());
         let p = &vm.protos[pi];
         let lay = LAYOUT.with(|l| *l);
         f = -2;
@@ -7266,6 +8029,9 @@ pub fn compiled_fn(vm: &mut crate::vm::Vm, pi: usize) -> i64 {
                 let on = fails < SPEC_FAILS_MAX && MASK.with(|m| m.get()) & (1u64 << 42) == 0;
                 (0..n).map(|i| on && !st.nonnum.get(rb + i).cloned().unwrap_or(false)).collect()
             });
+            let p = &vm.protos[pi];
+            let cs = cca_sites(vm, pi, rb, n);
+            CCA.with(|c| *c.borrow_mut() = cs);
             let p = &vm.protos[pi];
             if let Some(c) = compile(&name, &vm.rcode[rb..rb + n], &vm.kvals, &vm.rtab, lay, pi as u32, rb as u32, p.rentry as usize, &caches, &pics, &atoms, p.fsize as u32, inl, &spec) {
                 f = PENDING;
@@ -7296,7 +8062,7 @@ pub fn compiled_fn(vm: &mut crate::vm::Vm, pi: usize) -> i64 {
 }
 
 /// jit_fn's mark for a function compiled and waiting for its batch
-const PENDING: i64 = -3;
+pub const PENDING: i64 = -3;
 /// a batch goes to the host at this many functions or body bytes, when
 /// its functions have been asked for this many times since, or after this
 /// many ends of the machine's run
@@ -7593,10 +8359,17 @@ fn evict_as(vm: &mut crate::vm::Vm, m: &Module, counts: &mut Vec<u8>, count: boo
         }
     }
     // a call site's record of a callee that went: its proto no longer
-    // matches, so the next call fills it again
-    for ri in 0..vm.rcode.len().min(vm.jit_cache_at.len()) {
-        if (vm.rcode[ri].code & 255) as int == R_CALL && vm.jit_cache_at[ri] >= 0 {
-            let b = &mut vm.jit_caches[vm.jit_cache_at[ri] as usize];
+    // matches, so the next call fills it again (the sites with a cache,
+    // not every instruction of the program). Only call_push (debug: mask
+    // bit 56) calls a site's table index; callx reads Vm.jit_calls, which
+    // calls_fill cleared above, and inline_sites takes the proto as a
+    // guess it checks. A walk of every site per module cost typescript-lib
+    // 2 % of its time.
+    let n_sites = if MASK.with(|m| m.get()) & (1u64 << 56) != 0 { vm.jit_caches.len().min(vm.jit_cache_ri.len()) } else { 0 };
+    for k in 0..n_sites {
+        let ri = vm.jit_cache_ri[k] as usize;
+        if ri < vm.rcode.len() && (vm.rcode[ri].code & 255) as int == R_CALL {
+            let b = &mut vm.jit_caches[k];
             if b.len() > 1 && mine(b[1] as i64) {
                 b[0] = -1;
                 b[1] = -1;
@@ -7633,7 +8406,7 @@ fn run_at(vm: &mut crate::vm::Vm, f: i64, pi: usize, bp: i64, pc: i64, budget: i
     }
     ENTRIES.with(|e| e.set(e.get() + 1));
     fill_from(vm, bp as i32);
-    let sp = vm.stack.as_ptr() as usize + (bp as usize) * 16;
+    let sp = vm.stack.as_ptr() as usize + (bp as usize) * VSU;
     let kv = vm.kvals.as_ptr() as usize;
     let vp = vm as *mut crate::vm::Vm as usize;
     let r = host::call(f as i32, sp, kv, pc as i32, budget, vp, bp as i32);
@@ -7720,30 +8493,26 @@ unsafe fn vm_of<'a>(vm: i32) -> &'a mut crate::vm::Vm {
 /// None for the full call.
 fn pure_native(vm: &mut crate::vm::Vm, id: int, fpos: int, argc: int) -> Option<Val> {
     use crate::builtins::*;
-    let arg = |vm: &crate::vm::Vm, k: int| if k < argc { vm.stack[(fpos + 2 + k) as usize] } else { Val::Undef };
+    let arg = |vm: &crate::vm::Vm, k: int| if k < argc { vm.stack[(fpos + 2 + k) as usize] } else { Val::Undef() };
     let a0 = arg(vm, 0);
     if id >= NF_MATH && id < NF_MATH + 28 {
-        if let Val::Num(x) = a0 {
+        if let Some(x) = a0.as_num() {
             return Some(Val::Num(math1(id - NF_MATH, x)));
         }
         return None;
     }
     if id >= NF_MATH + 28 && id <= NF_MATH + 30 {
-        if let (Val::Num(_), Val::Num(_)) = (a0, arg(vm, 1)) {
+        if a0.is_num() && (arg(vm, 1)).is_num() { 
             let args = vec![a0, arg(vm, 1)];
             return Some(vm.math(id - NF_MATH, &args));
         }
         return None;
     }
     if id == NF_STRING && argc >= 1 {
-        return match a0 {
-            Val::Str(_) => Some(a0),
-            Val::Num(n) => Some(vm.string_val(crate::num::number_to_string(n))),
-            _ => None,
-        };
+        return if a0.is_str() { Some(a0) } else if let Some(n) = a0.as_num() { Some(vm.string_val(crate::num::number_to_string(n))) } else { None };
     }
     if id == NF_ISFINITE {
-        if let Val::Num(n) = a0 {
+        if let Some(n) = a0.as_num() {
             return Some(Val::Bool(crate::num::is_finite(n)));
         }
         return None;
@@ -7751,14 +8520,14 @@ fn pure_native(vm: &mut crate::vm::Vm, id: int, fpos: int, argc: int) -> Option<
     if id == NF_SP_CHARCODEAT && argc >= 1 {
         let t = vm.stack[(fpos + 1) as usize];
         let r = vm.char_code_fast(&t, &a0);
-        if !matches!(r, Val::Undef) {
+        if !r.is_undef() {
             return Some(r);
         }
         return None;
     }
     if id == NF_NP_TOSTRING && argc <= 1 {
         let rx = if argc == 0 { Val::Num(10.0) } else { a0 };
-        if let (Val::Num(n), Val::Num(r)) = (vm.stack[(fpos + 1) as usize], rx) {
+        if (vm.stack[(fpos + 1) as usize]).is_num() && rx.is_num() { let n = (vm.stack[(fpos + 1) as usize]).num(); let r = rx.num();
             if r == 2.0 || r == 8.0 || r == 10.0 || r == 16.0 || r == 36.0 {
                 return Some(vm.string_val(crate::num::radix_string(n, r as int)));
             }
@@ -7780,25 +8549,24 @@ fn h_get_elem(vm: i32, bp: i32, _pi: i32, _pc: i32, ri: i32) -> i32 {
     let vm = unsafe { vm_of(vm) };
     let ins = vm.rcode[ri as usize];
     let bp = bp as int;
-    let mut r = Val::Undef;
+    let mut r = Val::Undef();
     let mut done = false;
-    if let (Val::Obj(o), Val::Num(n)) = (vm.rget(bp, ins.b as int), vm.rget(bp, ins.c as int)) {
-        let ob = &vm.objs[*o as usize];
+    if (vm.rget(bp, ins.b as int)).is_obj() && (vm.rget(bp, ins.c as int)).is_num() { let o = (vm.rget(bp, ins.b as int)).obj(); let n = (vm.rget(bp, ins.c as int)).num();
+        let ob = &vm.objs[o as usize];
         if ob.class == C_ARRAY {
-            let i = *n as int;
+            let i = n as int;
             let ev = &vm.evecs[ob.elems as usize].v;
-            if i >= 0 && (i as usize) < ev.len() && (i as double) == *n {
+            if i >= 0 && i < (ev.len() as int) && (i as double) == n {
                 r = ev[i as usize];
                 done = true;
             }
         } else if ob.class == C_TYPED {
-            // a typed array's element (Vm::ta_slot)
-            let i = *n as int;
-            if (i as double) == *n {
-                let sl = vm.ta_slot(*o, i);
-                if sl >= 0 {
-                    let bc = vm.objs[ob.env as usize].cold as usize;
-                    r = Val::Num(vm.colds[bc].nums[sl as usize]);
+            // a typed array's element (Vm::ta_fast_get)
+            let i = n as int;
+            if (i as double) == n {
+                let (ok, x) = vm.ta_fast_get(o, i);
+                if ok {
+                    r = Val::Num(x);
                     done = true;
                 }
             }
@@ -7810,15 +8578,8 @@ fn h_get_elem(vm: i32, bp: i32, _pi: i32, _pc: i32, ri: i32) -> i32 {
         if MASK.with(|m| m.get()) & (1u64 << 54) != 0 {
             // debug: HCOUNT[1200 + object class (0..30, 31 not an object)
             // * 3 + key kind (0 number, 1 string with an atom, 2 other)]
-            let c = match &v {
-                Val::Obj(o) => (vm.objs[*o as usize].class as usize).min(30),
-                _ => 31,
-            };
-            let kk = match &k {
-                Val::Num(_) => 0,
-                Val::Str(h) => if vm.strs[*h as usize].atom >= 0 { 1 } else { 2 },
-                _ => 2,
-            };
+            let c = if let Some(o) = (&v).as_obj() { (vm.objs[o as usize].class as usize).min(30) } else { 31 };
+            let kk = if (&k).is_num() { 0 } else if let Some(h) = (&k).as_str() { if vm.strs[h as usize].atom >= 0 { 1 } else { 2 } } else { 2 };
             HCOUNT.with(|h| {
                 let mut t = h.get();
                 t[1200 + c * 3 + kk] += 1;
@@ -7827,7 +8588,7 @@ fn h_get_elem(vm: i32, bp: i32, _pi: i32, _pc: i32, ri: i32) -> i32 {
         }
         let fi = vm.frames.len() - 1;
         vm.frames[fi].pc = _pc as int + 1;
-        if let (Val::Obj(po), Val::Str(kh)) = (v, k) {
+        if v.is_obj() && k.is_str() { let po = v.obj(); let kh = k.strh();
             if vm.objs[po as usize].class == C_PROXY && vm.strs[kh as usize].atom >= 0 {
                 let a = vm.strs[kh as usize].atom as int;
                 let fpos = bp + vm.protos[_pi as usize].fsize;
@@ -7885,16 +8646,10 @@ fn h_set_elem(vm: i32, bp: i32, _pi: i32, pc: i32, ri: i32) -> i32 {
 
 fn set_elem_fast(vm: &mut crate::vm::Vm, bp: int, ins: Op, val: Val) -> bool {
     let o = crate::vm::obj_of(vm.rget(bp, ins.a as int));
-    let n = match vm.rget(bp, ins.b as int) {
-        Val::Num(x) => *x,
-        _ => return false,
-    };
+    let n = if let Some(x) = (vm.rget(bp, ins.b as int)).as_num() { x } else { return false };
     if o >= 0 && vm.objs[o as usize].class == C_TYPED {
         let i = n as int;
-        return match val {
-            Val::Num(x) => (i as double) == n && vm.ta_put_num(o, i, x),
-            _ => false,
-        };
+        return if let Some(x) = val.as_num() { (i as double) == n && vm.ta_put_num(o, i, x) } else { false };
     }
     if o < 0 || vm.objs[o as usize].class != C_ARRAY || vm.objs[o as usize].pos >= 2 {
         return false;
@@ -7905,20 +8660,20 @@ fn set_elem_fast(vm: &mut crate::vm::Vm, bp: int, ins: Op, val: Val) -> bool {
     }
     let e = vm.objs[o as usize].elems as usize;
     let len = vm.evecs[e].v.len();
-    if (i as usize) < len {
+    if i < (len as int) {
         vm.inc(&val);
         let old = crate::vm::obj_of(&vm.evecs[e].v[i as usize]);
         let old_s = crate::vm::str_of(&vm.evecs[e].v[i as usize]);
         elem_put(&mut vm.evecs[e], i as usize, val);
         let oc = vm.objs[o as usize].cold as usize;
-        if oc > 0 && (i as usize) < vm.colds[oc].elems2.len() {
+        if oc > 0 && i < (vm.colds[oc].elems2.len() as int) {
             vm.colds[oc].elems2[i as usize] = Val::Bool(false);
         }
         vm.dec_o(old);
         vm.sdec(old_s);
         return true;
     }
-    if (i as usize) == len && e != 0 && vm.objs[o as usize].extensible && vm.objs[o as usize].pos != 3 {
+    if i == (len as int) && e != 0 && vm.objs[o as usize].extensible && vm.objs[o as usize].pos != 3 {
         vm.inc(&val);
         vm.evecs[e].v.push(val);
         return true;
@@ -7993,8 +8748,29 @@ fn get_prop_slow(vm: &mut crate::vm::Vm, bp: int, pi: i32, pc: i32, ri: i32, o: 
     let ins = vm.rcode[ri as usize];
     let fi = vm.frames.len() - 1;
     let rb = vm.protos[pi as usize].rbase;
+    let nf = vm.frames.len();
     if vm.r_get_prop_slow(o, pi as usize, rb, bp, fi, pc as int, ins.code as int, ins.a as int, ins.b as int) {
-        return 5;
+        // a getter's frame: run here, nested, and the compiled code goes on
+        // after it (leaving the code for each getter call cost more than
+        // the call); the interpreter's when nesting is not allowed
+        if vm.frames.len() != nf + 1 || no_nesting(vm) || MASK.with(|m| m.get()) & (1u64 << 40) != 0 {
+            return 5;
+        }
+        NEST.with(|n| n.set(n.get() + 1));
+        vm.rrun(nf as int);
+        NEST.with(|n| n.set(n.get() - 1));
+        if vm.throwing {
+            return 4;
+        }
+        if vm.suspended || vm.frames.len() != nf {
+            return 5;
+        }
+        // the base frame's return leaves its value at the stack's end
+        let v = vm.stack.pop().unwrap_or(Val::Undef());
+        let want = (bp + vm.protos[pi as usize].fsize) as usize;
+        vm.grow_stack(want);
+        vm.rset((bp + ins.a as int) as usize, v);
+        return 0;
     }
     settle(vm, fi, pc as int)
 }
@@ -8031,6 +8807,13 @@ fn h_set_prop(vm: i32, bp: i32, _pi: i32, _pc: i32, ri: i32) -> i32 {
 // registers, cell[1] kvals, cell[2] a pc for code 3).
 
 static mut CELL: [i32; 16] = [0; 16];
+/// the number wget answers and wput writes
+static mut WVAL: f64 = 0.0;
+
+fn wval_addr() -> usize {
+    // SAFETY: only the address is taken
+    unsafe { std::ptr::addr_of!(WVAL) as usize }
+}
 thread_local! {
     /// debug (mask bit 54): native calls through H_CALL by native id
     pub static NATS: std::cell::Cell<Vec<u32>> = const { std::cell::Cell::new(Vec::new()) };
@@ -8055,7 +8838,7 @@ fn cell_addr() -> usize {
 /// (a comparison that jumps): it reloads the stack's and constants'
 /// addresses (helper_raw)
 fn goes_on(kind: int) -> bool {
-    matches!(kind, R_CMP_JF | R_CMP_JT | R_LOOP | R_CASE_JT | R_CMP_JFK | R_CMP_JTK)
+    matches!(kind, R_CMP_JF | R_CMP_JT | R_LOOP | R_CASE_JT | R_CMP_JFK | R_CMP_JTK | R_CASES)
 }
 
 thread_local! {
@@ -8079,7 +8862,7 @@ fn fill_from(v: &crate::vm::Vm, bp: i32) {
     // SAFETY: CELL is only touched on this (the VM's) thread
     unsafe {
         let c = &mut *std::ptr::addr_of_mut!(CELL);
-        c[0] = (v.stack.as_ptr() as usize + (bp as usize) * 16) as i32;
+        c[0] = (v.stack.as_ptr() as usize + (bp as usize) * VSU) as i32;
         c[1] = v.kvals.as_ptr() as usize as i32;
         c[4] = v.objs.as_ptr() as usize as i32;
         c[5] = top_this(v);
@@ -8118,7 +8901,7 @@ fn set_cell_pc(pc: int) {
 
 macro_rules! export_helper {
     ($name:ident, $inner:ident, $leave:expr, $hk:expr) => {
-        #[no_mangle]
+        #[cfg_attr(all(target_arch = "wasm32", feature = "wjit"), no_mangle)]
         pub extern "C" fn $name(vm: i32, bp: i32, pi: i32, pc: i32, ri: i32) -> i32 {
             if MASK.with(|m| m.get()) & (1u64 << 54) != 0 {
                 let k = unsafe { vm_of(vm) }.rcode[ri as usize].code as usize & 255;
@@ -8142,7 +8925,7 @@ macro_rules! export_helper {
 /// imports the helpers from the table rather than from the exports: a
 /// wasm32-wasip1 export is wrapped to run the constructors and destructors
 /// around each call.
-#[no_mangle]
+#[cfg_attr(all(target_arch = "wasm32", feature = "wjit"), no_mangle)]
 pub extern "C" fn cerxes_jit_helper(k: i32) -> i32 {
     let f: extern "C" fn(i32, i32, i32, i32, i32) -> i32 = match k {
         0 => cerxes_jit_get_elem,
@@ -8192,12 +8975,12 @@ fn h_slow(vm: i32, bp: i32, pi: i32, pc: i32, ri: i32) -> i32 {
     if MASK.with(|m| m.get()) & (1u64 << 54) != 0 {
         let (x, y) = if kind == R_CMP_JFK || kind == R_CMP_JTK || kind == R_CMP { (w2, w3) } else { (w1, w2) };
         if matches!(kind, R_CMP_JFK | R_CMP_JTK | R_CMP | R_CMP_JF | R_CMP_JT | R_CASE_JT) {
-            let t = |v: &Val| match v { Val::Undef => 0, Val::Null => 1, Val::Bool(_) => 2, Val::Num(_) => 3, Val::Str(_) => 4, _ => 5 };
+            let t = |v: &Val| match v.kind() { VK::Undef => 0, VK::Null => 1, VK::Bool(_) => 2, VK::Num(_) => 3, VK::Str(_) => 4, _ => 5 };
             let mut k = 512 + ((sub - 42).clamp(0, 13) as usize) * 36 + t(vm.rget(bp, x)) * 6 + t(vm.rget(bp, y));
-            if let (Val::Str(p), Val::Str(q)) = (vm.rget(bp, x), vm.rget(bp, y)) {
-                let (e, f) = (&vm.strs[*p as usize], &vm.strs[*q as usize]);
+            if (vm.rget(bp, x)).is_str() && (vm.rget(bp, y)).is_str() { let p = (vm.rget(bp, x)).strh(); let q = (vm.rget(bp, y)).strh();
+                let (e, f) = (&vm.strs[p as usize], &vm.strs[q as usize]);
                 // 1000 + same len * 8 + up both <0 *4 + eq content*2 + same handle
-                k = 1000 + (e.len == f.len) as usize * 8 + (e.up < 0 && f.up < 0) as usize * 4 + (vm.sref(*p) == vm.sref(*q)) as usize * 2 + (p == q) as usize;
+                k = 1000 + (e.len == f.len) as usize * 8 + (e.up < 0 && f.up < 0) as usize * 4 + (vm.sref(p) == vm.sref(q)) as usize * 2 + (p == q) as usize;
             }
             HCOUNT.with(|h| { let mut v = h.get(); v[k.min(2047)] += 1; h.set(v) });
         }
@@ -8214,12 +8997,12 @@ fn h_slow(vm: i32, bp: i32, pi: i32, pc: i32, ri: i32) -> i32 {
             };
             // the interpreter's whole arm: its own fast paths first
             let mut done = false;
-            if let (Val::Num(a), Val::Num(b)) = (*vm.rget(bp, w2), *vm.rget(bp, w3)) {
+            if (*vm.rget(bp, w2)).is_num() && (*vm.rget(bp, w3)).is_num() { let a = (*vm.rget(bp, w2)).num(); let b = (*vm.rget(bp, w3)).num();
                 let r = if code == OP_SUB {
                     a - b
                 } else if code == OP_MUL {
                     a * b
-                } else if code == OP_MOD && a >= 0.0 && b > 0.0 && a <= 2147483647.0 && b <= 2147483647.0 && a == ((a as int) as double) && b == ((b as int) as double) {
+                } else if code == OP_MOD && a >= 1.0 && b > 0.0 && a <= 2147483647.0 && b <= 2147483647.0 && a == ((a as int) as double) && b == ((b as int) as double) {
                     ((a as int) % (b as int)) as double
                 } else if code >= OP_BAND && code <= OP_SHR && a >= -2147483648.0 && a <= 2147483647.0 && b >= -2147483648.0 && b <= 2147483647.0 {
                     let (p, q) = (a as int, b as int);
@@ -8258,6 +9041,15 @@ fn h_slow(vm: i32, bp: i32, pi: i32, pc: i32, ri: i32) -> i32 {
             let r = vm.rcmp(OP_SEQ, pi, bp, w1, w2, fi, pc);
             set_cell_c(r);
         }
+        R_CASES => {
+            // the pc the tests send the value to, in cell[3]
+            gc_ok = false;
+            let t = vm.r_cases(fi, bp, w1, w2 as usize);
+            unsafe {
+                let c = &mut *std::ptr::addr_of_mut!(CELL);
+                c[3] = t as i32;
+            }
+        }
         R_CMP_JFK | R_CMP_JTK => {
             gc_ok = false;
             let r = vm.rcmp(sub, pi, bp, w2, w3, fi, pc);
@@ -8288,7 +9080,7 @@ fn h_slow(vm: i32, bp: i32, pi: i32, pc: i32, ri: i32) -> i32 {
         }
         R_INC => {
             let dec = sub == 1;
-            if let Val::Num(x) = *vm.rget(bp, w2) {
+            if let Some(x) = (*vm.rget(bp, w2)).as_num() {
                 vm.rset((bp + w1) as usize, Val::Num(if dec { x - 1.0 } else { x + 1.0 }));
             } else {
                 vm.r_unary_slow(bp, fi, pc, if dec { 3 } else { 2 }, w1, w2);
@@ -8296,7 +9088,7 @@ fn h_slow(vm: i32, bp: i32, pi: i32, pc: i32, ri: i32) -> i32 {
         }
         R_TONUM => {
             let neg = sub == 1;
-            if let Val::Num(x) = *vm.rget(bp, w2) {
+            if let Some(x) = (*vm.rget(bp, w2)).as_num() {
                 vm.rset((bp + w1) as usize, Val::Num(if neg { -x } else { x }));
             } else {
                 vm.r_unary_slow(bp, fi, pc, if neg { 1 } else if sub == 2 { 4 } else { 0 }, w1, w2);
@@ -8310,7 +9102,7 @@ fn h_slow(vm: i32, bp: i32, pi: i32, pc: i32, ri: i32) -> i32 {
                 vm.stack[i] = Val::Str(h);
             } else {
                 let a = vm.stack[i];
-                let r = if let (Val::Num(x), Val::Num(y)) = (a, b) {
+                let r = if a.is_num() && b.is_num() { let x = a.num(); let y = b.num();
                     Val::Num(x + y)
                 } else {
                     vm.frames[fi].pc = pc + 1;
@@ -8364,7 +9156,7 @@ fn h_op(vm: i32, bp: i32, pi: i32, pc: i32, ri: i32) -> i32 {
             eprintln!("hop {} {}", w0 & 255, (w0 >> 8) & 255);
             if (w0 & 255) == R_GET_METHOD || (w0 & 255) == R_SET_ENV {
                 let v = if (w0 & 255) == R_GET_METHOD { *vm.rget(bp, w2) } else { *vm.rget(bp, w1) };
-                let cl = if let Val::Obj(o) = v { vm.objs[o as usize].class } else { -1 };
+                let cl = if let Some(o) = v.as_obj() { vm.objs[o as usize].class } else { -1 };
                 let tg = vm.type_index(&v);
                 let atom = vm.protos[pi].code[pc as usize].a as int;
                 let nm = if (w0 & 255) == R_GET_METHOD && atom >= 0 && (atom as usize) < vm.atom_names.len() { vm.atom_str(atom) } else { String::new() };
@@ -8372,11 +9164,7 @@ fn h_op(vm: i32, bp: i32, pi: i32, pc: i32, ri: i32) -> i32 {
                 if (w0 & 255) == R_SET_ENV {
                     let e = vm.get_env(w2);
                     let ov = vm.env_slot(e, w3);
-                    extra = match ov {
-                        Val::Obj(o) => format!("old obj rc{} zct{}/{}", vm.objs[o as usize].rc, vm.zct.len(), vm.zct.capacity()),
-                        Val::Str(h) => format!("old str rc{}", if h > 0 { vm.strs[h as usize].rc } else { -9 }),
-                        _ => format!("old t{}", vm.type_index(&ov)),
-                    };
+                    extra = if let Some(o) = ov.as_obj() { format!("old obj rc{} zct{}/{}", vm.objs[o as usize].rc, vm.zct.len(), vm.zct.capacity()) } else if let Some(h) = ov.as_str() { format!("old str rc{}", if h > 0 { vm.strs[h as usize].rc } else { -9 }) } else { format!("old t{}", vm.type_index(&ov)) };
                 }
                 eprintln!("hopx {} t{} c{} {} {}", w0 & 255, tg, cl, nm, extra);
             }
@@ -8406,7 +9194,7 @@ fn h_op(vm: i32, bp: i32, pi: i32, pc: i32, ri: i32) -> i32 {
             let v = vm.env_slot(e, w3);
             vm.rset((bp + w1) as usize, v);
             if sub == 1 {
-                vm.rset((bp + w1 + 1) as usize, Val::Undef);
+                vm.rset((bp + w1 + 1) as usize, Val::Undef());
             }
         }
         R_SET_ENV => {
@@ -8426,20 +9214,38 @@ fn h_op(vm: i32, bp: i32, pi: i32, pc: i32, ri: i32) -> i32 {
         R_CHECK => {
             let v = *vm.rget(bp, w1);
             let bad = if sub == 0 {
-                if let Val::Obj(o) = v {
+                if let Some(o) = v.as_obj() {
                     o == vm.tdz_obj
                 } else {
                     false
                 }
+            } else if sub == 1 {
+                v.is_undef() || v.is_null()
+            } else if sub >= 3 {
+                v.is_obj()
+            } else if let Some(o) = v.as_obj() {
+                o != vm.tdz_obj
             } else {
-                matches!(v, Val::Undef) || matches!(v, Val::Null)
+                true
             };
             if bad {
                 vm.frames[fi].pc = pc + 1;
-                vm.r_check_fail(pi, sub, w2);
+                if sub >= 3 {
+                    vm.r_tostr(bp, w1, sub == 4);
+                } else {
+                    vm.r_check_fail(pi, sub, w2);
+                }
             }
         }
         R_STEP_PUSH => vm.r_step_push(pi, bp, fi, pc, w1),
+        R_GET_PRIVATE => vm.r_get_private_slow(pi, rb, bp, fi, pc, w1, w2),
+        R_SET_PRIVATE => vm.r_set_private_slow(pi, rb, bp, fi, pc, w1, w2),
+        R_ADD_PROP => vm.r_add_prop_slow(pi, rb, bp, fi, pc, w1, w2),
+        R_DEFINE_FIELD => {
+            if !vm.define_field_cached(pi, bp, pc, w0, w1, w2) {
+                vm.r_define_field(pi, bp, fi, pc, w0, w1, w2, w3);
+            }
+        }
         R_STEP_K => {
             if MASK.with(|m| m.get()) & (1u64 << 54) != 0 {
                 // debug: HCOUNT[1300 + the stack op]
@@ -8460,13 +9266,13 @@ fn h_op(vm: i32, bp: i32, pi: i32, pc: i32, ri: i32) -> i32 {
         }
         R_GET_METHOD => {
             // a string's or number's method: its prototype's (prop_cache)
-            let o = match *vm.rget(bp, w2) {
-                Val::Obj(o) => o,
-                Val::Str(_) => vm.string_proto,
-                Val::Num(_) => vm.number_proto,
+            let o = match (*vm.rget(bp, w2)).kind() {
+                VK::Obj(o) => o,
+                VK::Str(_) => vm.string_proto,
+                VK::Num(_) => vm.number_proto,
                 _ => -1,
             };
-            vm.r_get_method(bp, rb, fi, pc, w0, w1, w2, w3);
+            vm.r_get_method(bp, w1, w2, w3, rb, fi, pc, w0);
             if !vm.throwing && vm.frames.len() == nf {
                 let atom = vm.protos[pi].code[pc as usize].a as int;
                 cache_fill(vm, ri as usize, o, atom);
@@ -8478,7 +9284,13 @@ fn h_op(vm: i32, bp: i32, pi: i32, pc: i32, ri: i32) -> i32 {
             let o = vm.new_object();
             vm.rset((bp + w1) as usize, Val::Obj(o));
         }
-        R_NEW_ARRAY => vm.r_new_array(bp, w1, w2),
+        R_NEW_ARRAY => {
+            if sub == 1 {
+                vm.r_concat(bp, fi, pc, w1, w2);
+            } else {
+                vm.r_new_array(bp, w1, w2);
+            }
+        }
         R_SET_GLOBAL => {
             // as rrun's R_SET_GLOBAL
             let g = vm.global;
@@ -8517,10 +9329,7 @@ fn h_op(vm: i32, bp: i32, pi: i32, pc: i32, ri: i32) -> i32 {
         }
         R_GET_THIS_PROP => {
             let c = w3;
-            let o = match vm.frames[fi].this_val {
-                Val::Obj(x) => x,
-                _ => return 1,
-            };
+            let o = if let Some(x) = vm.frames[fi].this_val.as_obj() { x } else { return 1 };
             if c >= 65536 && ((c >> 16) as int) == vm.objs[o as usize].shape as int {
                 let r = vm.objs[o as usize].get_slot((c & 65535) as usize);
                 vm.rset((bp + w1) as usize, r);
@@ -8586,6 +9395,30 @@ fn h_call(vm: i32, bp: i32, _pi: i32, pc: i32, ri: i32) -> i32 {
     let want = (bp + vm.protos[pi].fsize) as usize;
     if (w0 & 255) as int == R_NEW {
         return h_new(vm, bp, fo, fpos, nf, pc, w0, w2, w3, want);
+    }
+    if fo >= 0 && vm.objs[fo as usize].class == C_NATIVE && crate::vm::native_fast_id(vm.objs[fo as usize].func as int) && MASK.with(|m| m.get()) & (1u64 << 54) == 0 {
+        // a hot native (Map get/set/has, Set add/has, Math, push...): its
+        // in-place answer first, as r_call_slow tries it, without the
+        // rest of the call's work
+        let id = vm.objs[fo as usize].func as int;
+        if ((w0 >> 8) & 255) == 1 {
+            vm.stack[(fpos + 1) as usize] = Val::Undef();
+        }
+        vm.frames[fi].pc = pc + 1 + (w0 >> 16);
+        if vm.native_fast(id, fpos, w2) {
+            if vm.throwing {
+                return 4;
+            }
+            let v = vm.stack[fpos as usize];
+            let mut i = fpos;
+            while i < fpos + w2 + 2 {
+                vm.stack[i as usize] = Val::Undef();
+                i += 1;
+            }
+            let dst = if w3 > 0 { bp + w3 - 1 } else { fpos };
+            vm.stack[dst as usize] = v;
+            return after(vm);
+        }
     }
     let tp = if fo >= 0 && vm.objs[fo as usize].class == C_FUNCTION { vm.objs[fo as usize].func as usize } else { usize::MAX };
     let plain = tp != usize::MAX && {
@@ -8659,11 +9492,11 @@ fn h_call(vm: i32, bp: i32, _pi: i32, pc: i32, ri: i32) -> i32 {
         // with slices on, or deep in nesting, the callee's frame is pushed
         // here and the interpreter runs it (5); the caller's code is
         // entered again at its return (rvm.rs, R_RET)
-        let deep = vm.slicing || NEST.with(|n| n.get()) >= NEST_MAX;
+        let deep = no_nesting(vm);
         let next = pc + 1 + (w0 >> 16);
         vm.frames[fi].pc = next;
         if ((w0 >> 8) & 255) == 1 {
-            vm.stack[(fpos + 1) as usize] = Val::Undef;
+            vm.stack[(fpos + 1) as usize] = Val::Undef();
         }
         let dst = if w3 > 0 { bp + w3 - 1 } else { fpos };
         // compiled: the caller's code calls it itself (6), and h_ret ends
@@ -8704,19 +9537,19 @@ fn h_call(vm: i32, bp: i32, _pi: i32, pc: i32, ri: i32) -> i32 {
             return 5;
         }
         // the callee's return left its value at fpos, the stack's end
-        let v = vm.stack.pop().unwrap_or(Val::Undef);
+        let v = vm.stack.pop().unwrap_or(Val::Undef());
         vm.grow_stack(want);
         vm.stack[dst as usize] = v;
         return after(vm);
     }
     vm.frames[fi].pc = pc + 1 + (w0 >> 16);
     if ((w0 >> 8) & 255) == 1 {
-        vm.stack[(fpos + 1) as usize] = Val::Undef;
+        vm.stack[(fpos + 1) as usize] = Val::Undef();
     }
     if vm.r_call_slow(fo, fpos, w2, bp, w3, want) {
         // one frame more, not a coroutine's (f.call(...), a function that
         // uses arguments...): it runs here, nested, as a plain call does
-        let deep = vm.slicing || NEST.with(|n| n.get()) >= NEST_MAX;
+        let deep = no_nesting(vm);
         if deep || vm.throwing || vm.frames.len() != nf + 1 || MASK.with(|m| m.get()) & (1u64 << 56) != 0 {
             return 5;
         }
@@ -8734,7 +9567,7 @@ fn h_call(vm: i32, bp: i32, _pi: i32, pc: i32, ri: i32) -> i32 {
         if vm.suspended || vm.frames.len() != nf {
             return 5;
         }
-        let v = vm.stack.pop().unwrap_or(Val::Undef);
+        let v = vm.stack.pop().unwrap_or(Val::Undef());
         vm.grow_stack(want);
         vm.stack[dst as usize] = v;
         return after(vm);
@@ -8757,8 +9590,11 @@ fn h_call(vm: i32, bp: i32, _pi: i32, pc: i32, ri: i32) -> i32 {
 // replace. In Vm.jit_caches, whose buffers do not move, by rcode index.
 
 const CACHE_WAYS: u32 = 4;
+/// typeof's index (vm.rs type_index) of tag 0xFFF8 + t in nibble t:
+/// number 3, undefined 0, null 1, bool 2, string 4
+const TYPE_NIB: i64 = 0x42103;
 /// a way's slot * 16 for a property absent from the whole chain
-const SLOT_ABSENT: i32 = -16;
+const SLOT_ABSENT: i32 = -(VS as i32);
 
 /// undefined as a value's 16 bytes, for an absent property (look);
 /// layout() writes it
@@ -8783,6 +9619,7 @@ fn site_cache(vm: &mut crate::vm::Vm, ri: usize) -> u32 {
         x[CACHE_N - 1] = 0;
         vm.jit_cache_at[ri] = vm.jit_caches.len() as int;
         vm.jit_caches.push(x);
+        vm.jit_cache_ri.push(ri as int);
     }
     vm.jit_caches[vm.jit_cache_at[ri] as usize].as_ptr() as usize as u32
 }
@@ -8817,7 +9654,7 @@ fn cache_fill(vm: &mut crate::vm::Vm, ri: usize, o: int, atom: int) {
         if (vm.attr_at(o, own) & P_ACCESSOR) != 0 {
             return;
         }
-        way[2] = (own * 16) as i32;
+        way[2] = (own * VS as i64) as i32;
     } else {
         // a dictionary receiver gains keys without an epoch (add_own)
         if (!plain(cls) && !sp) || vm.shapes[ob.shape as usize].owned {
@@ -8851,7 +9688,7 @@ fn cache_fill(vm: &mut crate::vm::Vm, ri: usize, o: int, atom: int) {
                     return;
                 }
                 way[1] = d as i32;
-                way[2] = (k * 16) as i32;
+                way[2] = (k * VS as i64) as i32;
                 break;
             }
             if !plain(pc) {
@@ -8914,7 +9751,7 @@ fn inline_sites(vm: &mut crate::vm::Vm, pi: usize, rb: usize, n: usize) -> Vec<O
             continue;
         }
         let q = &vm.protos[tp as usize];
-        if q.rstate != 1 || q.uses_args || q.rest >= 0 || q.class_ctor || q.generator || q.is_async || q.arrow || q.env_size > 0 {
+        if q.rstate == 0 || q.uses_args || q.rest >= 0 || q.class_ctor || q.generator || q.is_async || q.arrow || q.env_size > 0 {
             continue;
         }
         let qb = q.rbase as usize;
@@ -8931,7 +9768,7 @@ fn inline_sites(vm: &mut crate::vm::Vm, pi: usize, rb: usize, n: usize) -> Vec<O
         let atoms = site_atoms(vm, tp as usize, qb, qn);
         out[i] = Some(Inl {
             tp: tp as u32,
-            code: vm.rcode[qb..qb + qn].to_vec(),
+            code: jit_ops(&vm.rcode[qb..qb + qn]).into_owned(),
             entry,
             nparams,
             nslots,
@@ -8967,7 +9804,7 @@ fn site_atoms(vm: &mut crate::vm::Vm, pi: usize, rb: usize, n: usize) -> Vec<i32
 /// likely to call (guess_reg of its register f), -1 when none is known.
 /// Only a guess: inline_call checks the function object every time.
 fn guess_callee(vm: &crate::vm::Vm, pi: usize, rb: usize, pc: usize) -> i32 {
-    if let Val::Obj(o) = guess_reg(vm, pi, rb, pc, vm.rcode[rb + pc].a, 2) {
+    if let Some(o) = (guess_reg(vm, pi, rb, pc, vm.rcode[rb + pc].a, 2)).as_obj() {
         if o >= 0 && (o as usize) < vm.objs.len() && vm.objs[o as usize].class == C_FUNCTION {
             return vm.objs[o as usize].func;
         }
@@ -8981,16 +9818,16 @@ fn guess_callee(vm: &crate::vm::Vm, pi: usize, rb: usize, pc: usize) -> i32 {
 /// receiver's guess and the site's cache, or its first prototype way).
 fn guess_reg(vm: &crate::vm::Vm, pi: usize, rb: usize, pc: usize, r: i32, depth: u32) -> Val {
     if r < 0 {
-        return Val::Undef;
+        return Val::Undef();
     }
     let frame = (0..vm.frames.len()).rev().find(|&k| vm.frames[k].proto as usize == pi);
     let local = |reg: i32| -> Val {
         match frame {
             Some(fi) if reg >= 0 && (reg as int) < vm.protos[pi].nslots => {
                 let at = (vm.frames[fi].bp + reg as int) as usize;
-                if at < vm.stack.len() { vm.stack[at] } else { Val::Undef }
+                if at < vm.stack.len() { vm.stack[at] } else { Val::Undef() }
             }
-            _ => Val::Undef,
+            _ => Val::Undef(),
         }
     };
     if (r as int) < vm.protos[pi].nslots {
@@ -9011,7 +9848,7 @@ fn guess_reg(vm: &crate::vm::Vm, pi: usize, rb: usize, pc: usize, r: i32, depth:
             R_GET_GLOBAL => {
                 let g = vm.global;
                 let slot = vm.find(g, op.c as int);
-                if slot >= 0 { vm.objs[g as usize].get_slot(slot as usize) } else { Val::Undef }
+                if slot >= 0 { vm.objs[g as usize].get_slot(slot as usize) } else { Val::Undef() }
             }
             R_GET_ENV => match frame {
                 Some(fi) => {
@@ -9022,15 +9859,15 @@ fn guess_reg(vm: &crate::vm::Vm, pi: usize, rb: usize, pc: usize, r: i32, depth:
                         d -= 1;
                     }
                     let ev = if e >= 0 { vm.objs[e as usize].elems as usize } else { 0 };
-                    if e >= 0 && ev < vm.evecs.len() && (op.c as usize) < vm.evecs[ev].v.len() { vm.evecs[ev].v[op.c as usize] } else { Val::Undef }
+                    if e >= 0 && ev < vm.evecs.len() && (op.c as usize) < vm.evecs[ev].v.len() { vm.evecs[ev].v[op.c as usize] } else { Val::Undef() }
                 }
-                None => Val::Undef,
+                None => Val::Undef(),
             },
             R_MOVE if op.b >= 0 => local(op.b),
             R_GET_METHOD if depth > 0 => {
                 // an own method: the receiver's guess and the site's cache
                 if op.c >= 65536 {
-                    if let Val::Obj(o) = guess_reg(vm, pi, rb, k, op.b, depth - 1) {
+                    if let Some(o) = (guess_reg(vm, pi, rb, k, op.b, depth - 1)).as_obj() {
                         if o >= 0 && (o as usize) < vm.objs.len() && vm.objs[o as usize].shape == (op.c >> 16) {
                             return vm.objs[o as usize].get_slot((op.c & 65535) as usize);
                         }
@@ -9050,12 +9887,12 @@ fn guess_reg(vm: &crate::vm::Vm, pi: usize, rb: usize, pc: usize, r: i32, depth:
                         }
                     }
                 }
-                Val::Undef
+                Val::Undef()
             }
-            _ => Val::Undef,
+            _ => Val::Undef(),
         };
     }
-    Val::Undef
+    Val::Undef()
 }
 
 /// Cg.pics: by pc * 4, the first way of an R_GET_METHOD's or R_GET_PROP's
@@ -9078,7 +9915,7 @@ fn site_pics(vm: &crate::vm::Vm, rb: usize, n: usize) -> Vec<i32> {
         while way < crate::rvm::PIC_WAYS as usize {
             let b = (vm.rpic[site] as usize + way) * w;
             way += 1;
-            if b + 7 > vm.pic.len() || vm.pic[b + 1] != vm.shape_epoch as i32 || vm.pic[b + 2] != 1 || vm.pic[b + 3] < 0 || vm.pic[b + 4] != 0 {
+            if b + 7 > vm.pic.len() || vm.pic[b + 1] != vm.chain_epoch as i32 || vm.pic[b + 2] != 1 || vm.pic[b + 3] < 0 || vm.pic[b + 4] != 0 {
                 continue;
             }
             let (sh, p, ps) = (vm.pic[b], vm.pic[b + 5], vm.pic[b + 6]);
@@ -9137,9 +9974,13 @@ fn site_caches(vm: &mut crate::vm::Vm, pi: usize, rb: usize, n: usize) -> Vec<u3
 /// the interpreter's.
 fn h_new(vm: &mut crate::vm::Vm, bp: int, fo: int, fpos: int, nf: usize, pc: int, w0: int, argc: int, w3: int, want: usize) -> i32 {
     let fi = nf - 1;
-    if fo < 0 || vm.objs[fo as usize].class != C_FUNCTION || vm.slicing || NEST.with(|n| n.get()) >= NEST_MAX {
+    if fo < 0 || vm.objs[fo as usize].class != C_FUNCTION || no_nesting(vm) {
         return new_win(vm, bp, fi, pc, w0, w3, want);
     }
+    // the constructor to enter: a class with the default derived
+    // constructor gives its parent (Vm::ctor_target)
+    let f0 = fo;
+    let fo = vm.ctor_target(fo);
     let tp = vm.objs[fo as usize].func as usize;
     // a base class's constructor too: its fields are set as enter_function
     // sets them
@@ -9170,13 +10011,16 @@ fn h_new(vm: &mut crate::vm::Vm, bp: int, fo: int, fpos: int, nf: usize, pc: int
         vm.stack[fpos as usize] = Val::Obj(m);
         vm.objs[m as usize].func as usize
     } else {
+        if fo != f0 {
+            vm.stack[fpos as usize] = Val::Obj(fo);
+        }
         tp
     };
     if !vm.renter(if m >= 0 { m } else { fo }, fpos, argc, fpos) {
         return settle(vm, fi, pc);
     }
     vm.frames[nf].construct = true;
-    vm.frames[nf].new_target = if m >= 0 { Val::Undef } else { f };
+    vm.frames[nf].new_target = if m >= 0 { Val::Undef() } else { f };
     if cls {
         vm.run_fields(fo, &this);
         if vm.throwing {
@@ -9200,7 +10044,7 @@ fn h_new(vm: &mut crate::vm::Vm, bp: int, fo: int, fpos: int, nf: usize, pc: int
         return 5;
     }
     // the constructor's return left the object at fpos, the stack's end
-    let v = vm.stack.pop().unwrap_or(Val::Undef);
+    let v = vm.stack.pop().unwrap_or(Val::Undef());
     vm.grow_stack(want);
     vm.stack[fpos as usize] = v;
     after(vm)
@@ -9292,7 +10136,7 @@ fn direct(vm: &mut crate::vm::Vm, nf: usize, f: i64) -> i32 {
         c[2] = entry as i32;
         c[7] = f as i32;
         c[8] = cbp as i32;
-        c[10] = (vm.stack.as_ptr() as usize + (cbp as usize) * 16) as i32;
+        c[10] = (vm.stack.as_ptr() as usize + (cbp as usize) * VSU) as i32;
     }
     6
 }
@@ -9351,11 +10195,11 @@ fn h_ret(vm: i32, bp: i32, r: i32, _pc: i32, _ri: i32) -> i32 {
     let ins = vm.rcode[(rb + at) as usize];
     let k = (ins.code & 255) as int;
     let cbp = vm.frames[top].bp;
-    let mut v = if k == R_RET { *vm.rget(cbp, ins.a as int) } else { Val::Undef };
+    let mut v = if k == R_RET { *vm.rget(cbp, ins.a as int) } else { Val::Undef() };
     let mut ok = r >= 0 && (k == R_RET || k == R_RET_UNDEF);
     if ok && vm.frames[top].construct && !crate::vm::is_obj(&v) {
         // a constructor's this, unless a derived one returned a value
-        if !matches!(v, Val::Undef) && vm.protos[tp].derived {
+        if !v.is_undef() && vm.protos[tp].derived {
             ok = false;
         } else {
             v = vm.frames[top].this_val;
@@ -9420,7 +10264,7 @@ fn call_compiled(vm: &mut crate::vm::Vm, tp: usize, nf: usize, dst: int) -> bool
     }
     let bp = vm.frames[nf].bp;
     let pc = vm.frames[nf].pc;
-    let r = enter(vm, tp, bp, pc, 1 << 30, false);
+    let r = enter(vm, tp, bp, pc, if vm.checking { crate::vm::SLICE_TICKS as i32 } else { 1 << 30 }, false);
     if r == -2 {
         // threw: a handler in the callee goes on there
         if vm.unwind(nf as int) {
@@ -9436,7 +10280,7 @@ fn call_compiled(vm: &mut crate::vm::Vm, tp: usize, nf: usize, dst: int) -> bool
     let ins = vm.rcode[(rb + at) as usize];
     let k = (ins.code & 255) as int;
     if (k == R_RET || k == R_RET_UNDEF) && !vm.frames[nf].construct {
-        let v = if k == R_RET { *vm.rget(bp, ins.a as int) } else { Val::Undef };
+        let v = if k == R_RET { *vm.rget(bp, ins.a as int) } else { Val::Undef() };
         vm.frames.pop();
         while !vm.handlers.is_empty() && vm.handlers[vm.handlers.len() - 1].frame >= nf as int {
             vm.handlers.pop();
@@ -9458,6 +10302,19 @@ thread_local! {
 /// compiled code calling compiled code nests wasm frames too (call_op)
 const DEPTH_MAX: i32 = 400;
 
+/// Whether a call from compiled code must not run nested (a native rrun
+/// on the stack): slices on, NEST_MAX nested runs, or half of the native
+/// stack's budget used. Each nested run takes several KB of the shadow
+/// stack (rrun's frame, h_call, call_compiled, jit_enter), and in
+/// WebAssembly the budget is 128 KB: 16 levels with compiled code between
+/// them used it up in Octane's EarleyBoyer, and the next rrun threw
+/// RangeError at 185 script frames. Past it the interpreter makes the
+/// call, which grows no native stack.
+#[inline(always)]
+fn no_nesting(vm: &crate::vm::Vm) -> bool {
+    vm.slicing || NEST.with(|n| n.get()) >= NEST_MAX || (vm.stack_base != 0 && vm.stack_base - crate::vm::native_sp() > vm.stack_budget / 2)
+}
+
 thread_local! {
     static NEST: std::cell::Cell<u32> = std::cell::Cell::new(0);
     /// op kinds written as exits whatever they are (cerxes_jit_mask), to
@@ -9465,7 +10322,7 @@ thread_local! {
     static MASK: std::cell::Cell<u64> = std::cell::Cell::new(0);
 }
 
-#[no_mangle]
+#[cfg_attr(all(target_arch = "wasm32", feature = "wjit"), no_mangle)]
 pub extern "C" fn cerxes_jit_mask(lo: i32, hi: i32) {
     MASK.with(|m| m.set((lo as u32 as u64) | ((hi as u32 as u64) << 32)));
 }

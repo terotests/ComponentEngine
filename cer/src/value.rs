@@ -17,8 +17,9 @@ use std::collections::HashMap;
 use crate::fxmap::HashMap;
 use std::rc::Rc;
 
+/// What a value is: `Val::kind` gives it to match on.
 #[derive(Clone, Copy)]
-pub enum Val {
+pub enum VK {
     Undef,
     Null,
     Bool(bool),
@@ -30,6 +31,458 @@ pub enum Val {
     /// a BigInt whose value is an integer below small_big_limit in
     /// magnitude (bigint.rs); larger ones are C_BIGINT objects
     Big(double),
+}
+
+/// A value. Made with Val::Num(x), Val::Undef() and the like, taken apart
+/// with `match v.kind()`. Rust: 8 bytes, NaN-boxed. A number is its own
+/// bits; the other kinds are tagged in the negative quiet-NaN range above
+/// the hardware's default NaN (0xFFF8...), which no number then uses: a
+/// NaN made from arbitrary bits is kept as the canonical one (Val::Num).
+/// The other targets keep the VK in a struct.
+#[ranger::target(rust)]
+#[derive(Clone, Copy)]
+pub struct Val {
+    pub b: u64,
+}
+
+/// The first tagged pattern: below it a Val is a number.
+#[ranger::target(rust)]
+pub const V_TAG: u64 = 0xFFF9_0000_0000_0000;
+#[ranger::target(rust)]
+pub const V_UNDEF: u64 = 0xFFF9_0000_0000_0000;
+#[ranger::target(rust)]
+pub const V_NULL: u64 = 0xFFFA_0000_0000_0000;
+#[ranger::target(rust)]
+pub const V_BOOL: u64 = 0xFFFB_0000_0000_0000;
+#[ranger::target(rust)]
+pub const V_STR: u64 = 0xFFFC_0000_0000_0000;
+#[ranger::target(rust)]
+pub const V_OBJ: u64 = 0xFFFD_0000_0000_0000;
+#[ranger::target(rust)]
+pub const V_BIG: u64 = 0xFFFE_0000_0000_0000;
+/// the payload bits of a tagged Val (a handle, or a small BigInt's value)
+#[ranger::target(rust)]
+pub const V_LOW: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+#[ranger::target(rust)]
+#[allow(non_snake_case)]
+impl Val {
+    #[inline(always)]
+    pub fn Undef() -> Val {
+        Val { b: V_UNDEF }
+    }
+    #[inline(always)]
+    pub fn Null() -> Val {
+        Val { b: V_NULL }
+    }
+    #[inline(always)]
+    pub fn Bool(x: bool) -> Val {
+        Val { b: V_BOOL | (x as u64) }
+    }
+    #[inline(always)]
+    pub fn Num(x: double) -> Val {
+        let b = x.to_bits();
+        Val { b: if b >= V_TAG { 0x7FF8_0000_0000_0000 } else { b } }
+    }
+    /// Val::Num of a number that cannot be a NaN with other bits than the
+    /// hardware's (an arithmetic result of numbers, an integer)
+    #[inline(always)]
+    pub fn NumC(x: double) -> Val {
+        debug_assert!(x.to_bits() < V_TAG);
+        Val { b: x.to_bits() }
+    }
+    #[inline(always)]
+    pub fn Str(h: int) -> Val {
+        debug_assert!(h >= 0 && h <= 0xFFFF_FFFF, "string handle out of range");
+        Val { b: V_STR | ((h as u64) & 0xFFFF_FFFF) }
+    }
+    #[inline(always)]
+    pub fn Obj(o: int) -> Val {
+        debug_assert!(o >= 0 && o <= 0xFFFF_FFFF, "object index out of range");
+        Val { b: V_OBJ | ((o as u64) & 0xFFFF_FFFF) }
+    }
+    #[inline(always)]
+    pub fn Big(n: double) -> Val {
+        debug_assert!(n.abs() < crate::bigint::small_big_limit());
+        Val { b: V_BIG | ((n as i64 as u64) & V_LOW) }
+    }
+    #[inline(always)]
+    pub fn as_num(&self) -> Option<double> {
+        if self.b < V_TAG { Some(f64::from_bits(self.b)) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_obj(&self) -> Option<int> {
+        // an object's index and a string's handle are below 2^32: one
+        // subtraction both tests the tag and gives the payload
+        let d = self.b.wrapping_sub(V_OBJ);
+        if d <= 0xFFFF_FFFF { Some(d as int) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_str(&self) -> Option<int> {
+        let d = self.b.wrapping_sub(V_STR);
+        if d <= 0xFFFF_FFFF { Some(d as int) } else { None }
+    }
+    /// the number of a Val that is_num (the other getters likewise)
+    #[inline(always)]
+    pub fn num(&self) -> double {
+        f64::from_bits(self.b)
+    }
+    #[inline(always)]
+    pub fn obj(&self) -> int {
+        self.b.wrapping_sub(V_OBJ) as int
+    }
+    #[inline(always)]
+    pub fn strh(&self) -> int {
+        self.b.wrapping_sub(V_STR) as int
+    }
+    // no as_bool() -> Option<bool>: rgrc's C++ keeps an Option<bool> as a plain
+    // bool (None and Some(false) alike); is_bool() and boolv() instead
+    #[inline(always)]
+    pub fn boolv(&self) -> bool {
+        (self.b & 1) != 0
+    }
+    #[inline(always)]
+    pub fn is_num(&self) -> bool {
+        self.b < V_TAG
+    }
+    #[inline(always)]
+    pub fn is_obj(&self) -> bool {
+        self.b.wrapping_sub(V_OBJ) <= 0xFFFF_FFFF
+    }
+    #[inline(always)]
+    pub fn is_str(&self) -> bool {
+        self.b.wrapping_sub(V_STR) <= 0xFFFF_FFFF
+    }
+    #[inline(always)]
+    pub fn is_bool(&self) -> bool {
+        (self.b >> 48) == 0xFFFB
+    }
+    #[inline(always)]
+    pub fn is_big(&self) -> bool {
+        (self.b >> 48) == 0xFFFE
+    }
+    /// an object or a string (what reference counts track)
+    #[inline(always)]
+    pub fn is_heap(&self) -> bool {
+        (self.b >> 49) == 0x7FFE
+    }
+    #[inline(always)]
+    pub fn is_undef(&self) -> bool {
+        self.b == V_UNDEF
+    }
+    #[inline(always)]
+    pub fn is_null(&self) -> bool {
+        self.b == V_NULL
+    }
+    #[inline(always)]
+    pub fn is_nullish(&self) -> bool {
+        self.b == V_UNDEF || self.b == V_NULL
+    }
+    #[inline(always)]
+    pub fn kind(&self) -> VK {
+        let b = self.b;
+        if b < V_TAG {
+            return VK::Num(f64::from_bits(b));
+        }
+        // the payload sign-extended from 48 bits
+        let x = ((b << 16) as i64) >> 16;
+        match b >> 48 {
+            0xFFF9 => VK::Undef,
+            0xFFFA => VK::Null,
+            0xFFFB => VK::Bool(x != 0),
+            0xFFFC => VK::Str((b as u32) as int),
+            0xFFFD => VK::Obj((b as u32) as int),
+            _ => VK::Big(x as double),
+        }
+    }
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[derive(Clone, Copy)]
+pub struct Val {
+    pub k: VK,
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[allow(non_snake_case)]
+impl Val {
+    #[inline(always)]
+    pub fn Undef() -> Val {
+        Val { k: VK::Undef }
+    }
+    #[inline(always)]
+    pub fn Null() -> Val {
+        Val { k: VK::Null }
+    }
+    #[inline(always)]
+    pub fn Bool(b: bool) -> Val {
+        Val { k: VK::Bool(b) }
+    }
+    #[inline(always)]
+    pub fn Num(x: double) -> Val {
+        Val { k: VK::Num(x) }
+    }
+    pub fn NumC(x: double) -> Val {
+        Val { k: VK::Num(x) }
+    }
+    #[inline(always)]
+    pub fn Str(h: int) -> Val {
+        Val { k: VK::Str(h) }
+    }
+    #[inline(always)]
+    pub fn Obj(o: int) -> Val {
+        Val { k: VK::Obj(o) }
+    }
+    #[inline(always)]
+    pub fn Big(n: double) -> Val {
+        Val { k: VK::Big(n) }
+    }
+    pub fn kind(&self) -> VK {
+        self.k
+    }
+    pub fn as_num(&self) -> Option<double> {
+        if let VK::Num(x) = self.k { Some(x) } else { None }
+    }
+    pub fn as_obj(&self) -> Option<int> {
+        if let VK::Obj(x) = self.k { Some(x) } else { None }
+    }
+    pub fn as_str(&self) -> Option<int> {
+        if let VK::Str(x) = self.k { Some(x) } else { None }
+    }
+    pub fn num(&self) -> double {
+        if let VK::Num(x) = self.k { x } else { 0.0 }
+    }
+    pub fn obj(&self) -> int {
+        if let VK::Obj(x) = self.k { x } else { -1 }
+    }
+    pub fn strh(&self) -> int {
+        if let VK::Str(x) = self.k { x } else { 0 }
+    }
+    pub fn boolv(&self) -> bool {
+        if let VK::Bool(x) = self.k { x } else { false }
+    }
+    pub fn is_num(&self) -> bool {
+        matches!(self.k, VK::Num(_))
+    }
+    pub fn is_obj(&self) -> bool {
+        matches!(self.k, VK::Obj(_))
+    }
+    pub fn is_str(&self) -> bool {
+        matches!(self.k, VK::Str(_))
+    }
+    pub fn is_bool(&self) -> bool {
+        matches!(self.k, VK::Bool(_))
+    }
+    pub fn is_big(&self) -> bool {
+        matches!(self.k, VK::Big(_))
+    }
+    pub fn is_heap(&self) -> bool {
+        matches!(self.k, VK::Obj(_) | VK::Str(_))
+    }
+    pub fn is_undef(&self) -> bool {
+        matches!(self.k, VK::Undef)
+    }
+    pub fn is_null(&self) -> bool {
+        matches!(self.k, VK::Null)
+    }
+    pub fn is_nullish(&self) -> bool {
+        matches!(self.k, VK::Undef | VK::Null)
+    }
+}
+
+/// C++: the Rust build's NaN-boxed 8 bytes (V_TAG and on above), kept in a
+/// double (rgrc's C++ has no 64-bit integer type); the bits are read and
+/// written by the inline functions of nb_rt()'s polyfill. Below
+/// 0xFFF9 << 48 the bits are a number; above: undefined FFF9, null FFFA,
+/// boolean FFFB (bit 0), string FFFC and object FFFD (a 32-bit handle or
+/// index), small BigInt FFFE (48-bit payload). Native code (the JIT) reads
+/// the same bits.
+#[ranger::target(cpp)]
+#[derive(Clone, Copy)]
+pub struct Val {
+    pub b: double,
+}
+
+/// The C++ runtime of Val: written once at the top of the generated file.
+#[ranger::target(cpp)]
+pub fn nb_rt() -> int {
+    let r: int = ranger::native!(
+        rust: 0,
+        cpp: "0",
+        cpp_polyfill: r#"#include <cstdint>
+#include <cstring>
+static inline uint64_t nb_bits(double d) { uint64_t b; std::memcpy(&b, &d, 8); return b; }
+static inline double nb_dbl(uint64_t b) { double d; std::memcpy(&d, &b, 8); return d; }
+static inline double nb_num(double x) { return nb_bits(x) >= 0xFFF9000000000000ull ? nb_dbl(0x7FF8000000000000ull) : x; }
+static inline double nb_tag(uint64_t tag, int v) { return nb_dbl(tag | (uint64_t)(uint32_t)v); }
+static inline bool nb_isnum(double d) { return nb_bits(d) < 0xFFF9000000000000ull; }
+static inline bool nb_is(double d, uint64_t tag) { return (nb_bits(d) - tag) <= 0xFFFFFFFFull; }
+static inline bool nb_top(double d, unsigned top) { return (nb_bits(d) >> 48) == top; }
+static inline int nb_low(double d) { return (int)(uint32_t)nb_bits(d); }
+static inline int nb_kind(double d) { uint64_t b = nb_bits(d); return b < 0xFFF9000000000000ull ? 3 : (int)(b >> 48) == 0xFFF9 ? 0 : (int)(b >> 48) == 0xFFFA ? 1 : (int)(b >> 48) == 0xFFFB ? 2 : (int)(b >> 48) == 0xFFFC ? 4 : (int)(b >> 48) == 0xFFFD ? 5 : 6; }
+static inline double nb_big(double n) { return nb_dbl(0xFFFE000000000000ull | ((uint64_t)(int64_t)n & 0x0000FFFFFFFFFFFFull)); }
+static inline double nb_bigv(double d) { return (double)(((int64_t)(nb_bits(d) << 16)) >> 16); }
+"#
+    );
+    r
+}
+
+#[ranger::target(cpp)]
+#[allow(non_snake_case)]
+impl Val {
+    pub fn Undef() -> Val {
+        Val { b: ranger::native!(rust: 0.0, cpp: "nb_dbl(0xFFF9000000000000ull)") }
+    }
+    pub fn Null() -> Val {
+        Val { b: ranger::native!(rust: 0.0, cpp: "nb_dbl(0xFFFA000000000000ull)") }
+    }
+    pub fn Bool(x: bool) -> Val {
+        Val { b: ranger::native!(rust: 0.0, cpp: "nb_dbl(0xFFFB000000000000ull | ({x} ? 1ull : 0ull))") }
+    }
+    pub fn Num(x: double) -> Val {
+        Val { b: ranger::native!(rust: 0.0, cpp: "nb_num({x})") }
+    }
+    /// Val::Num of a number that is no NaN with other bits than the
+    /// hardware's (an arithmetic result of numbers, an integer)
+    pub fn NumC(x: double) -> Val {
+        Val { b: x }
+    }
+    pub fn Str(h: int) -> Val {
+        Val { b: ranger::native!(rust: 0.0, cpp: "nb_tag(0xFFFC000000000000ull, {h})") }
+    }
+    pub fn Obj(o: int) -> Val {
+        Val { b: ranger::native!(rust: 0.0, cpp: "nb_tag(0xFFFD000000000000ull, {o})") }
+    }
+    pub fn Big(n: double) -> Val {
+        Val { b: ranger::native!(rust: 0.0, cpp: "nb_big({n})") }
+    }
+    pub fn kind(&self) -> VK {
+        let b = self.b;
+        let t: int = ranger::native!(rust: 0, cpp: "nb_kind({b})");
+        match t {
+            0 => VK::Undef,
+            1 => VK::Null,
+            2 => VK::Bool(self.boolv()),
+            3 => VK::Num(b),
+            4 => VK::Str(self.low()),
+            5 => VK::Obj(self.low()),
+            _ => {
+                let v: double = ranger::native!(rust: 0.0, cpp: "nb_bigv({b})");
+                VK::Big(v)
+            }
+        }
+    }
+    /// the low 32 bits (a string's handle, an object's index)
+    pub fn low(&self) -> int {
+        let b = self.b;
+        let r: int = ranger::native!(rust: 0, cpp: "nb_low({b})");
+        r
+    }
+    pub fn as_num(&self) -> Option<double> {
+        if self.is_num() { Some(self.b) } else { None }
+    }
+    pub fn as_obj(&self) -> Option<int> {
+        if self.is_obj() { Some(self.low()) } else { None }
+    }
+    pub fn as_str(&self) -> Option<int> {
+        if self.is_str() { Some(self.low()) } else { None }
+    }
+    pub fn num(&self) -> double {
+        self.b
+    }
+    pub fn obj(&self) -> int {
+        self.low()
+    }
+    pub fn strh(&self) -> int {
+        self.low()
+    }
+    pub fn boolv(&self) -> bool {
+        let b = self.b;
+        let r: bool = ranger::native!(rust: false, cpp: "((nb_bits({b}) & 1ull) != 0)");
+        r
+    }
+    pub fn is_num(&self) -> bool {
+        let b = self.b;
+        let r: bool = ranger::native!(rust: false, cpp: "nb_isnum({b})");
+        r
+    }
+    pub fn is_obj(&self) -> bool {
+        let b = self.b;
+        let r: bool = ranger::native!(rust: false, cpp: "nb_is({b}, 0xFFFD000000000000ull)");
+        r
+    }
+    pub fn is_str(&self) -> bool {
+        let b = self.b;
+        let r: bool = ranger::native!(rust: false, cpp: "nb_is({b}, 0xFFFC000000000000ull)");
+        r
+    }
+    pub fn is_bool(&self) -> bool {
+        let b = self.b;
+        let r: bool = ranger::native!(rust: false, cpp: "nb_top({b}, 0xFFFBu)");
+        r
+    }
+    pub fn is_big(&self) -> bool {
+        let b = self.b;
+        let r: bool = ranger::native!(rust: false, cpp: "nb_top({b}, 0xFFFEu)");
+        r
+    }
+    /// an object or a string (what reference counts track)
+    pub fn is_heap(&self) -> bool {
+        let b = self.b;
+        let r: bool = ranger::native!(rust: false, cpp: "((nb_bits({b}) >> 49) == 0x7FFEull)");
+        r
+    }
+    pub fn is_undef(&self) -> bool {
+        let b = self.b;
+        let r: bool = ranger::native!(rust: false, cpp: "(nb_bits({b}) == 0xFFF9000000000000ull)");
+        r
+    }
+    pub fn is_null(&self) -> bool {
+        let b = self.b;
+        let r: bool = ranger::native!(rust: false, cpp: "(nb_bits({b}) == 0xFFFA000000000000ull)");
+        r
+    }
+    pub fn is_nullish(&self) -> bool {
+        let b = self.b;
+        let r: bool = ranger::native!(rust: false, cpp: "(nb_bits({b}) == 0xFFF9000000000000ull || nb_bits({b}) == 0xFFFA000000000000ull)");
+        r
+    }
+}
+
+/// `===` of two values as far as their bits tell: 1 or 0, 2 when both
+/// are strings with different handles (their text decides).
+#[ranger::target(rust)]
+#[inline(always)]
+pub fn seq_quick(a: &Val, b: &Val) -> int {
+    if a.b == b.b {
+        // the same bits: equal, unless NaN
+        if a.b < V_TAG {
+            let x = f64::from_bits(a.b);
+            return if x == x { 1 } else { 0 };
+        }
+        return 1;
+    }
+    if a.b < V_TAG && b.b < V_TAG {
+        // 0 and -0
+        return if f64::from_bits(a.b) == f64::from_bits(b.b) { 1 } else { 0 };
+    }
+    if a.is_str() && b.is_str() {
+        return 2;
+    }
+    0
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn seq_quick(a: &Val, b: &Val) -> int {
+    match (a.kind(), b.kind()) {
+        (VK::Num(x), VK::Num(y)) => if x == y { 1 } else { 0 },
+        (VK::Obj(x), VK::Obj(y)) => if x == y { 1 } else { 0 },
+        (VK::Big(x), VK::Big(y)) => if x == y { 1 } else { 0 },
+        (VK::Undef, VK::Undef) | (VK::Null, VK::Null) => 1,
+        (VK::Bool(x), VK::Bool(y)) => if x == y { 1 } else { 0 },
+        (VK::Str(x), VK::Str(y)) => if x == y { 1 } else { 2 },
+        _ => 0,
+    }
 }
 
 // object classes
@@ -94,9 +547,11 @@ pub struct Cold {
     pub stab: Vec<int>,
     pub sused: int,
     pub marks: Vec<int>,
-    /// an ArrayBuffer's contents: its bytes, or the elements of the one
-    /// typed array kind that has used it (typed.rs)
+    /// an ArrayBuffer's contents as the elements of the one typed array
+    /// kind that has used it, a number each (typed.rs elem_kind)
     pub nums: Vec<double>,
+    /// an ArrayBuffer's contents as its bytes, one byte each (typed.rs)
+    pub bytes: Vec<u8>,
     /// a map's values, an array's hole markers, a generator's state, a
     /// function's fields (an arrow's new.target, a class's initializer)
     pub elems2: Vec<Val>,
@@ -128,8 +583,9 @@ impl Cold {
             sused: 0,
             marks: Vec::new(),
             nums: Vec::new(),
+            bytes: Vec::new(),
             elems2: Vec::new(),
-            prim: Val::Undef,
+            prim: Val::Undef(),
             home: -1,
         }
     }
@@ -240,6 +696,65 @@ pub fn elems_set(e: &mut Elems, v: Vec<Val>) {
     e.v = v;
 }
 
+/// An object's property values from slot 2 on (JsObj.vals): a struct, so
+/// each target writes them where they are. Rust: a thin vector, one
+/// pointer in the object (svec.rs).
+#[ranger::target(rust)]
+pub struct Slots {
+    pub v: crate::svec::SVec,
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub struct Slots {
+    pub v: Vec<Val>,
+}
+
+#[ranger::target(rust)]
+#[inline(always)]
+pub fn slots_new() -> Slots {
+    Slots { v: crate::svec::SVec::new() }
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn slots_new() -> Slots {
+    Slots { v: Vec::new() }
+}
+
+/// The values and their buffer go.
+#[ranger::target(rust)]
+pub fn slots_free(s: &mut Slots) {
+    s.v.free();
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn slots_free(s: &mut Slots) {
+    s.v = Vec::new();
+}
+
+/// Value `i` for an `i` the caller has checked (Rust: unchecked).
+#[ranger::target(rust)]
+#[inline(always)]
+pub fn slots_at(s: &Slots, i: usize) -> Val {
+    *s.v.get_unchecked(i)
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn slots_at(s: &Slots, i: usize) -> Val {
+    s.v[i]
+}
+
+/// `s.v[i] = x` for an `i` the caller has checked (Rust: unchecked).
+#[ranger::target(rust)]
+#[inline(always)]
+pub fn slots_put(s: &mut Slots, i: usize, x: Val) {
+    *s.v.get_unchecked_mut(i) = x;
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn slots_put(s: &mut Slots, i: usize, x: Val) {
+    s.v[i] = x;
+}
+
 pub struct JsObj {
     pub class: i32,
     /// the prototype, -1 for none; for a scope, the enclosing scope
@@ -253,7 +768,7 @@ pub struct JsObj {
     pub inl0: Val,
     pub inl1: Val,
     /// the values of slots 2 on
-    pub vals: Vec<Val>,
+    pub vals: Slots,
     /// the property count
     pub nv: i32,
     /// the object's Cold (`Vm.colds`), 0 for none
@@ -288,9 +803,9 @@ impl JsObj {
             class: class,
             proto: proto,
             shape: 0,
-            inl0: Val::Undef,
-            inl1: Val::Undef,
-            vals: Vec::new(),
+            inl0: Val::Undef(),
+            inl1: Val::Undef(),
+            vals: slots_new(),
             nv: 0,
             cold: 0,
             elems: 0,
@@ -311,13 +826,13 @@ impl JsObj {
         // the shape and the Cold are the caller's (Vm::free_shape,
         // Vm::free_cold)
         self.shape = 0;
-        self.inl0 = Val::Undef;
-        self.inl1 = Val::Undef;
+        self.inl0 = Val::Undef();
+        self.inl1 = Val::Undef();
         self.nv = 0;
-        if self.vals.len() as int <= INDEX_AT {
-            self.vals.truncate(0);
+        if self.vals.v.len() as int <= INDEX_AT {
+            self.vals.v.truncate(0);
         } else {
-            self.vals = Vec::new();
+            slots_free(&mut self.vals);
         }
         self.env = -1;
         self.func = -1;
@@ -336,7 +851,9 @@ impl JsObj {
         } else if i == 1 {
             self.inl1
         } else {
-            self.vals[i - 2]
+            // nv is in the object: no read of the values' header
+            assert!(i < self.nv as usize, "slot past the object's values");
+            slots_at(&self.vals, i - 2)
         }
     }
 
@@ -348,7 +865,8 @@ impl JsObj {
         } else if i == 1 {
             self.inl1 = v;
         } else {
-            self.vals[i - 2] = v;
+            assert!(i < self.nv as usize, "slot past the object's values");
+            slots_put(&mut self.vals, i - 2, v);
         }
     }
 
@@ -360,7 +878,7 @@ impl JsObj {
         } else if n == 1 {
             self.inl1 = v;
         } else {
-            self.vals.push(v);
+            self.vals.v.push(v);
         }
         self.nv = n + 1;
     }
@@ -369,9 +887,9 @@ impl JsObj {
     /// others hold nothing counted).
     pub fn retain_slots(&mut self, keep: &Vec<bool>) {
         let all = self.slots();
-        self.inl0 = Val::Undef;
-        self.inl1 = Val::Undef;
-        self.vals.truncate(0);
+        self.inl0 = Val::Undef();
+        self.inl1 = Val::Undef();
+        self.vals.v.truncate(0);
         self.nv = 0;
         let mut i: usize = 0;
         while i < all.len() {
@@ -388,17 +906,17 @@ impl JsObj {
         let n = self.nv as usize;
         // vals holds slots 2.. (one move of the rest, not a slot at a time)
         if i >= 2 {
-            self.vals.remove(i - 2);
+            self.vals.v.remove(i - 2);
         } else {
             if i == 0 {
                 self.inl0 = self.inl1;
             }
             if n > 2 {
-                self.inl1 = self.vals.remove(0);
+                self.inl1 = self.vals.v.remove(0);
             } else {
-                self.inl1 = Val::Undef;
+                self.inl1 = Val::Undef();
                 if n == 1 {
-                    self.inl0 = Val::Undef;
+                    self.inl0 = Val::Undef();
                 }
             }
         }
@@ -426,6 +944,66 @@ pub const SHAPE_MAX: int = 64;
 /// Past this many transitions from a shape, the rest are hashed.
 pub const T_LINEAR: int = 8;
 
+/// The transitions of shapes past their T_LINEAR first (Shape.trans):
+/// a map by atom * 32 + attr for each such shape (Shape.tfar), as few
+/// have that many (Rust: hashed with FxHasher, as a Map's index).
+pub struct TFar {
+    pub maps: Vec<HashMap<int, int>>,
+}
+
+impl TFar {
+    pub fn new() -> TFar {
+        TFar { maps: Vec::new() }
+    }
+
+    #[inline]
+    pub fn get(&self, m: int, k: int) -> int {
+        match self.maps[m as usize].get(&k) {
+            Some(t) => *t,
+            None => -1,
+        }
+    }
+
+    /// Puts k -> to in map m, or in a new map for m < 0: the map's index.
+    pub fn put(&mut self, m: int, k: int, to: int) -> int {
+        let mut i = m;
+        if i < 0 {
+            i = self.maps.len() as int;
+            self.maps.push(HashMap::new());
+        }
+        self.maps[i as usize].insert(k, to);
+        i
+    }
+}
+
+/// Vm::link_strs' handles by text while one program is linked (Rust:
+/// hashed with FxHasher).
+pub struct StrPool {
+    pub m: HashMap<String, int>,
+}
+
+impl StrPool {
+    pub fn new() -> StrPool {
+        StrPool { m: HashMap::new() }
+    }
+
+    #[inline]
+    pub fn get(&self, s: &str) -> int {
+        match self.m.get(s) {
+            Some(h) => *h,
+            None => -1,
+        }
+    }
+
+    pub fn put(&mut self, s: &str, h: int) {
+        self.m.insert(String::from(s), h);
+    }
+}
+
+/// The longest constant link_strs shares by its text (Vm.lpool).
+pub const LPOOL_MAX: usize = 64;
+
+
 /// The keys and attributes objects share: objects that got the same
 /// properties in the same order with the same attributes have one shape.
 /// A shared shape never changes; adding a property moves an object to the
@@ -447,19 +1025,21 @@ pub struct Shape {
     /// past SHAPE_HASH_AT keys, slot + 1 by key: an open-addressing table
     /// of a power-of-two size at least twice the keys, 0 for empty
     pub itab: Vec<i32>,
-    /// transitions: adding t_atom[i] with t_attr[i] leads to t_to[i];
-    /// past T_LINEAR of them, t_map by atom * 32 + attr
-    pub t_atom: Vec<int>,
-    pub t_attr: Vec<int>,
-    pub t_to: Vec<int>,
-    pub t_map: HashMap<int, int>,
+    /// transitions, (atom, attr, shape) triples: adding atom with attr
+    /// leads to that shape; past T_LINEAR of them the rest are in
+    /// Vm.t_far (one map for all shapes, as few have that many)
+    pub trans: Vec<i32>,
+    /// the map of the rest in Vm.t_far, -1 none (Rust: tfar, for_in and
+    /// ndead are i32 so that a Shape is 128 bytes: shapes[i] is a shift,
+    /// not a multiply, on the property paths)
+    pub tfar: i32,
     pub owned: bool,
     /// for-in (Vm::for_in_fast): 0 not asked yet, 1 the keys can be
     /// walked in place, 2 an index-like key comes first
     pub for_in: i32,
     /// an owned dictionary's deleted keys still in place (Vm::remove_own):
     /// the tombstone atom (TOMB_NAME, a private name), hidden
-    pub ndead: int,
+    pub ndead: i32,
 }
 
 /// A deleted key's place in a big dictionary (Vm::remove_own): a private
@@ -478,10 +1058,8 @@ impl Shape {
             keys: Vec::new(),
             attrs: Vec::new(),
             itab: Vec::new(),
-            t_atom: Vec::new(),
-            t_attr: Vec::new(),
-            t_to: Vec::new(),
-            t_map: HashMap::new(),
+            trans: Vec::new(),
+            tfar: -1,
             owned: false,
             for_in: 0,
             ndead: 0,
@@ -837,6 +1415,20 @@ pub fn reserve_ints(v: &mut Vec<int>, n: usize) {
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn reserve_ints(_v: &mut Vec<int>, _n: usize) {}
 
+/// Room for one more shape: the table grows by a quarter, not by doubling
+/// (a program makes its shapes early, and half a doubled table of
+/// 128-byte shapes would stay empty).
+#[ranger::target(rust)]
+pub fn shape_room(v: &mut Vec<Shape>) {
+    if v.len() == v.capacity() {
+        let q = v.capacity() / 4;
+        v.reserve_exact(if q < 64 { 64 } else { q });
+    }
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn shape_room(_v: &mut Vec<Shape>) {}
+
 #[derive(Clone, Copy)]
 pub struct Op {
     pub code: i32,
@@ -844,6 +1436,42 @@ pub struct Op {
     pub b: i32,
     /// an inline cache: the slot the property was found at last time
     pub c: i32,
+}
+
+/// The compilers' table of atoms: the id of a name, and the names by id.
+pub struct AtomTab {
+    pub ids: HashMap<String, int>,
+    pub names: Vec<String>,
+}
+
+impl AtomTab {
+    pub fn new() -> AtomTab {
+        AtomTab { ids: HashMap::new(), names: Vec::new() }
+    }
+
+    /// A table of `names`, each its index.
+    pub fn of(names: Vec<String>) -> AtomTab {
+        let mut ids: HashMap<String, int> = HashMap::new();
+        let mut i: int = 0;
+        for n in names.iter() {
+            ids.insert(n.clone(), i);
+            i += 1;
+        }
+        AtomTab { ids: ids, names: names }
+    }
+
+    /// The atom of `s`, made when there is none.
+    pub fn atom(&mut self, s: &str) -> int {
+        match self.ids.get(s) {
+            Some(a) => *a,
+            None => {
+                let a = self.names.len() as int;
+                self.names.push(String::from(s));
+                self.ids.insert(String::from(s), a);
+                a
+            }
+        }
+    }
 }
 
 pub struct Proto {
@@ -869,6 +1497,8 @@ pub struct Proto {
     pub rest: int,
     /// `function() { this.m.apply(this, arguments) }` (pcomp): m's atom,
     /// -1 for any other function; `new` of it enters m itself
+    /// -2: a class's default derived constructor,
+    /// `constructor(...args) { super(...args); }` (Vm::ctor_target)
     pub fwd_atom: int,
     /// no `return` with a value (pcomp; false when not known)
     pub void_ret: bool,
@@ -891,13 +1521,22 @@ pub struct Proto {
     pub src_end: int,
     /// the register code (regs.rs), made when the function first runs on
     /// the register machine, lies in Vm.rcode from rbase; rstate 0 before,
-    /// 1 made
+    /// 1 made, 2 made and plain to enter (translate; R_CALL's own entry)
     pub rbase: int,
     /// the frame's slots: locals, then the stack's depths
     pub fsize: int,
     /// where a call starts in rcode
     pub rentry: int,
     pub rstate: int,
+    /// a function not compiled yet (pcomp lazy_stub; Vm::lazy_compile at
+    /// its first call): 0 for none, else 1 + 2 (its text names it, a
+    /// function expression's own name) + 4 (the code around is strict) + 8
+    /// (the function around has a strict proto: a method)
+    pub lazy: int,
+    /// where its text from the name or the `(` on lies in `src` (chars)
+    pub lazy_at: int,
+    /// the environments around it, as pcomp's x_eval_desc writes them
+    pub lazy_desc: String,
 }
 
 impl Proto {
@@ -930,13 +1569,16 @@ impl Proto {
             generator: false,
             is_async: false,
             lexical_ctor: false,
-            src: Val::Undef,
+            src: Val::Undef(),
             src_start: 0,
             src_end: 0,
             rbase: 0,
             fsize: 0,
             rentry: 0,
             rstate: 0,
+            lazy: 0,
+            lazy_at: 0,
+            lazy_desc: String::new(),
         }
     }
 }
