@@ -130,6 +130,8 @@ const E_UPDATE_IDENT: int = 12;
 const E_CHAIN: int = 13;
 const E_PRIVATE: int = 14;
 const E_LITERAL: int = 15;
+/// the most values one OP_CONCAT joins
+const MAX_CONCAT: int = 32;
 /// `#x` before `in`: a its key's atom, b its brand's (-1: none)
 const E_PRIVNAME: int = 16;
 
@@ -5907,7 +5909,12 @@ impl PComp {
     }
 
     fn binary(&mut self, min: int) -> Ex {
+        let pc0 = self.pc();
         let mut left = self.unary();
+        // `"a" + x + "b"`: how many values the string the last op (at
+        // cat_at) makes is joined from; 0 when left is not known to be one
+        let mut cat: int = if self.is_str_const(pc0, self.pc()) { 1 } else { 0 };
+        let mut cat_at: int = -1;
         // `??` mixed with `&&` / `||` without parentheses: an early error
         let mut had_logic = false;
         let mut had_coal = false;
@@ -5963,9 +5970,21 @@ impl PComp {
                 }
                 self.patch(j);
                 left = ex(E_OTHER);
+                cat = 0;
                 continue;
             }
             let cnt = self.assigns;
+            let adds = o == "+" && cat > 0;
+            if adds && cat > 1 {
+                // the string made so far is not needed: its last value
+                // joins with the next one's
+                if cat_at == self.pc() - 1 && cat < MAX_CONCAT {
+                    self.set_op(cat_at, OP_TOSTR, 0, 1);
+                } else {
+                    cat = 1;
+                }
+            }
+            let rhs = self.pc();
             if o == "**" {
                 self.binary(prec);
             } else {
@@ -5974,8 +5993,18 @@ impl PComp {
             let code = binary_code(o);
             if code == OP_IN && left.k == E_PRIVNAME {
                 self.emit(OP_HAS_PRIVATE, left.a, left.b);
+            } else if adds && cat > 1 {
+                self.emit(OP_CONCAT, cat + 1, 0);
             } else {
                 self.op(code);
+            }
+            if adds {
+                cat += 1;
+                cat_at = self.pc() - 1;
+            } else if o == "+" && self.is_str_const(rhs, self.pc() - 1) {
+                cat = 1;
+            } else {
+                cat = 0;
             }
             if is_compare(code) {
                 left = ex(E_CMP);
@@ -6511,20 +6540,45 @@ impl PComp {
                 return ex(E_OTHER);
             }
         }
-        self.push_str(parts[0].as_str());
+        // the texts and values one after the other, joined at the end
+        // (every MAX_CONCAT of them, for the frame's size)
+        let mut n: int = 0;
+        if !parts[0].is_empty() || exprs.is_empty() || (exprs.len() == 1 && parts[1].is_empty()) {
+            self.push_str(parts[0].as_str());
+            n = 1;
+        }
         let mut i: usize = 0;
         for src in exprs.iter() {
             self.sub_expression(src.as_str());
             self.op(OP_TOSTR);
-            self.op(OP_ADD);
+            n += 1;
             if i + 1 < parts.len() && !parts[i + 1].is_empty() {
                 let s = parts[i + 1].clone();
                 self.push_str(s.as_str());
-                self.op(OP_ADD);
+                n += 1;
+            }
+            if n >= MAX_CONCAT {
+                self.emit(OP_CONCAT, n, 0);
+                n = 1;
             }
             i += 1;
         }
+        if n == 2 && exprs.len() == 1 {
+            self.op(OP_ADD);
+        } else if n > 1 {
+            self.emit(OP_CONCAT, n, 0);
+        }
         ex(E_OTHER)
+    }
+
+    /// Whether the code from `from` up to `to` is one string constant.
+    fn is_str_const(&self, from: int, to: int) -> bool {
+        if to != from + 1 {
+            return false;
+        }
+        let p = &self.fs[self.fs.len() - 1].proto;
+        let o = p.code[from as usize];
+        (o.code as int) == OP_CONST && p.consts[o.a as usize].is_str()
     }
 
     fn tagged(&mut self, e: Ex) {

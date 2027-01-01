@@ -2857,15 +2857,7 @@ impl Vm {
 
     pub fn json_quote(&self, s: &str, out: &mut String) {
         out.push('"');
-        let mut plain = true;
-        for c in s.chars() {
-            // a stand-in (Rust) or a lone surrogate (C#): lone_unit
-            if c == '"' || c == '\\' || (c as int) < 32 || jsstr::lone_unit(c as int) >= 0 {
-                plain = false;
-                break;
-            }
-        }
-        if plain {
+        if json_plain(s) {
             out.push_str(s);
             out.push('"');
             return;
@@ -2976,6 +2968,7 @@ impl Vm {
             self.js_atoms.push(*a as i32);
             let mut q = String::new();
             self.json_quote(self.atom_names[*a as usize].as_str(), &mut q);
+            q.push(':');
             self.js_kq.push(q);
         }
         self.js_plan[at + 1] = start as i32;
@@ -3225,6 +3218,98 @@ impl Vm {
         self.json_write(v, replacer, allow, gap, indent, stack, out)
     }
 
+    /// A number, string, boolean or null written to `out`: 1, or 0 and
+    /// nothing written for any other value; -1 when it threw (the text is
+    /// past the string limit).
+    #[inline(always)]
+    fn json_prim(&mut self, v: &Val, out: &mut String) -> int {
+        if let Some(n) = v.as_num() {
+            if push_small_int(out, n) < 0 {
+                if is_finite(n) {
+                    push_number(out, n);
+                } else {
+                    out.push_str("null");
+                }
+            }
+            return 1;
+        }
+        if let Some(h) = v.as_str() {
+            if self.str_too_long((jsstr::size(out.as_str()) + self.hsize(h)) as double) {
+                return -1;
+            }
+            self.json_quote(self.sref(h), out);
+            return 1;
+        }
+        if v.is_bool() {
+            out.push_str(if v.boolv() { "true" } else { "false" });
+            return 1;
+        }
+        if v.is_null() {
+            out.push_str("null");
+            return 1;
+        }
+        0
+    }
+
+    /// json_write's object `o` (v) with a plan, already on `stack`: the
+    /// plan's keys, values from their slots while o keeps its shape (a
+    /// toJSON below may change it).
+    fn json_planned(&mut self, v: &Val, o: int, plan: int, replacer: &Val, allow: &Vec<String>, gap: &str, indent: &str, inner: &str, stack: &mut Vec<int>, out: &mut String) -> bool {
+        let sh = self.js_plan[plan as usize] as int;
+        let start = self.js_plan[plan as usize + 1] as usize;
+        let len = self.js_plan[plan as usize + 2] as usize;
+        let flat = gap.is_empty();
+        out.push('{');
+        let mut first = true;
+        let mut j: usize = start;
+        while j < start + len {
+            let a = self.js_atoms[j] as int;
+            let item = if (self.objs[o as usize].shape as int) == sh {
+                self.objs[o as usize].get_slot(self.js_slots[j] as usize)
+            } else {
+                self.get(v, a)
+            };
+            if self.throwing {
+                return false;
+            }
+            let iv = if is_obj(&item) || item.is_big() {
+                let kv = self.atom_val(a);
+                self.json_val(v, &kv, -1, item, replacer)
+            } else {
+                item
+            };
+            if self.throwing {
+                return false;
+            }
+            j += 1;
+            if self.json_skip(&iv) {
+                continue;
+            }
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            if !flat {
+                out.push('\n');
+                out.push_str(inner);
+            }
+            out.push_str(self.js_kq[j - 1].as_str());
+            if !flat {
+                out.push(' ');
+            }
+            let done = self.json_prim(&iv, out);
+            if done < 0 || (done == 0 && !self.json_write(iv, replacer, allow, gap, inner, stack, out)) {
+                return false;
+            }
+        }
+        if !first && !flat {
+            out.push('\n');
+            out.push_str(indent);
+        }
+        out.push('}');
+        true
+    }
+
     /// writes a value json_skip does not leave out; false only when throwing
     pub fn json_write(&mut self, v: Val, replacer: &Val, allow: &Vec<String>, gap: &str, indent: &str, stack: &mut Vec<int>, out: &mut String) -> bool {
         if self.poll(16) {
@@ -3245,8 +3330,7 @@ impl Vm {
                 return true;
             }
             VK::Str(s) => {
-                let s = self.sget(s.clone());
-                self.json_quote(s.as_str(), out);
+                self.json_quote(self.sref(s), out);
                 return true;
             }
             VK::Num(n) => {
@@ -3271,8 +3355,9 @@ impl Vm {
                     return false;
                 }
                 // objects and arrays nest (stack holds them): the native
-                // stack is looked at every 32 levels
-                if (stack.len() & 31) == 31 && self.stack_exhausted() {
+                // stack is looked at every 32 levels (two in a row: a row of an
+                // array adds one without coming here)
+                if (stack.len() & 31) >= 30 && self.stack_exhausted() {
                     self.throw_range("Maximum call stack size exceeded");
                     return false;
                 }
@@ -3291,64 +3376,22 @@ impl Vm {
                 let class = self.objs[o as usize].class;
                 let plan = if class == C_OBJECT && allow.is_empty() && !self.is_callable(replacer) { self.json_plan(o) } else { -1 };
                 if plan >= 0 {
-                    // the plan's keys, values from their slots while o keeps
-                    // its shape (a toJSON below may change it)
-                    let sh = self.js_plan[plan as usize] as int;
-                    let start = self.js_plan[plan as usize + 1] as usize;
-                    let len = self.js_plan[plan as usize + 2] as usize;
-                    out.push('{');
-                    let mut first = true;
-                    let mut j: usize = start;
-                    while j < start + len {
-                        let a = self.js_atoms[j] as int;
-                        let item = if (self.objs[o as usize].shape as int) == sh {
-                            self.objs[o as usize].get_slot(self.js_slots[j] as usize).clone()
-                        } else {
-                            self.get(&v, a)
-                        };
-                        if self.throwing {
-                            return false;
-                        }
-                        let iv = if is_obj(&item) || item.is_big() {
-                            let kv = self.atom_val(a);
-                            self.json_val(&v, &kv, -1, item, replacer)
-                        } else {
-                            item
-                        };
-                        if self.throwing {
-                            return false;
-                        }
-                        j += 1;
-                        if self.json_skip(&iv) {
-                            continue;
-                        }
-                        if !first {
-                            out.push(',');
-                        }
-                        first = false;
-                        if !gap.is_empty() {
-                            out.push('\n');
-                            out.push_str(inner.as_str());
-                        }
-                        out.push_str(self.js_kq[j - 1].as_str());
-                        out.push(':');
-                        if !gap.is_empty() {
-                            out.push(' ');
-                        }
-                        if !self.json_write(iv, replacer, allow, gap, inner.as_str(), stack, out) {
-                            return false;
-                        }
+                    if !self.json_planned(&v, o, plan, replacer, allow, gap, indent, inner.as_str(), stack, out) {
+                        return false;
                     }
-                    if !first && !gap.is_empty() {
-                        out.push('\n');
-                        out.push_str(indent);
-                    }
-                    out.push('}');
                 } else if class == C_ARRAY || (class == C_PROXY && self.is_array_val(&v)) {
                     let n = self.len_of(&v);
+                    // without a replacer a number, string, boolean or null
+                    // is written as it is, and an object with a plan (a row
+                    // of records) without asking it for a toJSON again
+                    let plain = !self.is_callable(replacer);
+                    let rows = plain && allow.is_empty() && gap.is_empty();
                     out.push('[');
                     let mut i: int = 0;
                     while i < n {
+                        if self.poll(16) {
+                            return false;
+                        }
                         if i > 0 {
                             out.push(',');
                         }
@@ -3357,6 +3400,32 @@ impl Vm {
                             out.push_str(inner.as_str());
                         }
                         let item = self.get_index(&v, i);
+                        if plain && !self.throwing {
+                            let done = self.json_prim(&item, out);
+                            if done < 0 {
+                                return false;
+                            }
+                            if done > 0 {
+                                i += 1;
+                                continue;
+                            }
+                            if let Some(io) = item.as_obj() {
+                                let p = if rows { self.json_plan(io) } else { -1 };
+                                // (only o's own ancestors can be a cycle: json_write finds it)
+                                if p >= 0 && !stack.contains(&io) {
+                                    if self.str_too_long(jsstr::size(out.as_str()) as double) {
+                                        return false;
+                                    }
+                                    stack.push(io);
+                                    if !self.json_planned(&item, io, p, replacer, allow, gap, indent, inner.as_str(), stack, out) {
+                                        return false;
+                                    }
+                                    stack.pop();
+                                    i += 1;
+                                    continue;
+                                }
+                            }
+                        }
                         let iv = self.json_val(&v, &Val::Undef(), i, item, replacer);
                         if self.throwing {
                             return false;
@@ -6728,6 +6797,50 @@ pub fn no_f4(t: &str) -> bool {
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn no_f4(_t: &str) -> bool {
     false
+}
+
+/// Whether JSON.stringify writes `t` between quotes as it is: no quote,
+/// backslash, control character or lone surrogate. Rust: by its bytes,
+/// eight at a time (a surrogate's stand-in starts with 0xF4, as do the
+/// last of the real characters, which then go the long way).
+#[ranger::target(rust)]
+pub fn json_plain(t: &str) -> bool {
+    const ONES: u64 = 0x0101010101010101;
+    const HIGH: u64 = 0x8080808080808080;
+    let b = t.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+    while i + 8 <= n {
+        let w = u64::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4], b[i + 5], b[i + 6], b[i + 7]]);
+        let q = w ^ (ONES * 0x22);
+        let s = w ^ (ONES * 0x5c);
+        let f = w ^ (ONES * 0xf4);
+        // a byte below 0x20, or one equal to the three: its high bit set
+        let bad = (w.wrapping_sub(ONES * 0x20) & !w) | (q.wrapping_sub(ONES) & !q) | (s.wrapping_sub(ONES) & !s) | (f.wrapping_sub(ONES) & !f);
+        if bad & HIGH != 0 {
+            return false;
+        }
+        i += 8;
+    }
+    while i < n {
+        let c = b[i];
+        if c < 0x20 || c == b'"' || c == b'\\' || c == 0xf4 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn json_plain(t: &str) -> bool {
+    for c in t.chars() {
+        // a lone surrogate (C#): lone_unit
+        if c == '"' || c == '\\' || (c as int) < 32 || jsstr::lone_unit(c as int) >= 0 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Vm::json_tokens's kinds of token

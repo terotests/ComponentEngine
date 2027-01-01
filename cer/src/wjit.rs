@@ -6146,6 +6146,19 @@ impl<'a> Cg<'a> {
                 self.exit_if(p);
                 true
             }
+            R_CHECK if self.lay.obj_ok && w1 >= 0 && sub >= 3 => {
+                // OP_TOSTR: only an object has work to do
+                let next = p + 1 + ((w0 >> 16) as i64);
+                self.with_helper(H_OP, p, next, false, &|cg| {
+                    let (b, off) = cg.place(Opnd::Reg(w1 as u32));
+                    cg.rtag(b, off);
+                    let t = cg.lay.t_obj as i64;
+                    cg.i32c(t);
+                    cg.op(I32_EQ);
+                    cg.fail_if(p);
+                    true
+                })
+            }
             R_GET_ENV if self.lay.obj_ok && w1 >= 0 && w2 >= 0 && w3 >= 0 && sub <= 2 => {
                 self.env_slot_addr(w2, w3);
                 self.get(L_T2);
@@ -9208,6 +9221,8 @@ fn h_op(vm: i32, bp: i32, pi: i32, pc: i32, ri: i32) -> i32 {
                 }
             } else if sub == 1 {
                 v.is_undef() || v.is_null()
+            } else if sub >= 3 {
+                v.is_obj()
             } else if let Some(o) = v.as_obj() {
                 o != vm.tdz_obj
             } else {
@@ -9215,7 +9230,11 @@ fn h_op(vm: i32, bp: i32, pi: i32, pc: i32, ri: i32) -> i32 {
             };
             if bad {
                 vm.frames[fi].pc = pc + 1;
-                vm.r_check_fail(pi, sub, w2);
+                if sub >= 3 {
+                    vm.r_tostr(bp, w1, sub == 4);
+                } else {
+                    vm.r_check_fail(pi, sub, w2);
+                }
             }
         }
         R_STEP_PUSH => vm.r_step_push(pi, bp, fi, pc, w1),
@@ -9265,7 +9284,13 @@ fn h_op(vm: i32, bp: i32, pi: i32, pc: i32, ri: i32) -> i32 {
             let o = vm.new_object();
             vm.rset((bp + w1) as usize, Val::Obj(o));
         }
-        R_NEW_ARRAY => vm.r_new_array(bp, w1, w2),
+        R_NEW_ARRAY => {
+            if sub == 1 {
+                vm.r_concat(bp, fi, pc, w1, w2);
+            } else {
+                vm.r_new_array(bp, w1, w2);
+            }
+        }
         R_SET_GLOBAL => {
             // as rrun's R_SET_GLOBAL
             let g = vm.global;

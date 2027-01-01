@@ -2544,50 +2544,12 @@ impl Vm {
         p.cstrs = Vec::new();
     }
 
-    /// collect(): marks the strings the roots and the live objects (marked)
-    /// hold, then frees the rest of the table.
-    fn mark_strs(&mut self) {
-        // the counts start again from the heap (as the objects' in trace)
+    /// collect(): marks the strings the roots hold (trace marked and counted
+    /// those of the live objects), then frees the rest of the table. `old`:
+    /// the counts before (rc_check).
+    fn mark_strs(&mut self, old: &Vec<i32>) {
         let ns = self.strs.len();
-        let mut old: Vec<i32> = Vec::new();
-        if self.rc_check {
-            old = srcs_of(&self.strs);
-        }
         let mut i: usize = 0;
-        while i < ns {
-            self.strs[i].rc = 0;
-            i += 1;
-        }
-        let total = self.objs.len();
-        i = 0;
-        while i < total {
-            if self.objs[i].marked {
-                let p = self.colds[self.objs[i].cold as usize].prim;
-                self.smark_count(p);
-                let nv = self.objs[i].nv as usize;
-                let mut j: usize = 0;
-                while j < nv {
-                    let v = self.objs[i].get_slot(j);
-                    self.smark_count(v);
-                    j += 1;
-                }
-                let ne = self.evecs[self.objs[i].elems as usize].v.len();
-                j = 0;
-                while j < ne {
-                    let v = self.evecs[self.objs[i].elems as usize].v[j];
-                    self.smark_count(v);
-                    j += 1;
-                }
-                let ne2 = self.colds[self.objs[i].cold as usize].elems2.len();
-                j = 0;
-                while j < ne2 {
-                    let v = self.colds[self.objs[i].cold as usize].elems2[j];
-                    self.smark_count(v);
-                    j += 1;
-                }
-            }
-            i += 1;
-        }
         let mut roots: Vec<int> = Vec::new();
         self.smark_roots(&mut roots);
         // a prefix keeps the handles its text lies in
@@ -5398,6 +5360,113 @@ impl Vm {
     }
 
     // ---- arithmetic helpers
+
+    /// OP_TOSTR: `v` as text; with `add` as `+` takes an operand next to a
+    /// string (valueOf before toString).
+    pub fn tostr_op(&mut self, v: Val, add: bool) -> Val {
+        if v.is_str() {
+            return v;
+        }
+        let mut p = v;
+        if add && v.is_obj() {
+            p = self.to_primitive(&v, "default");
+            if self.throwing {
+                return Val::Undef();
+            }
+            if p.is_str() {
+                return p;
+            }
+        }
+        let s = self.to_str(&p);
+        if self.throwing {
+            return Val::Undef();
+        }
+        self.rc_val(s)
+    }
+
+    /// OP_CONCAT: the texts of the `n` values from stack slot `from` on,
+    /// joined with one copy. A long string at either end takes add_vals's
+    /// ways instead (the rest appended to or put before its own buffer).
+    pub fn concat_vals(&mut self, from: int, n: int) -> Val {
+        let mut size: int = 0;
+        let mut full: int = 0;
+        let mut only: int = 0;
+        let mut i = from;
+        while i < from + n {
+            let mut v = self.stack[i as usize];
+            if !v.is_num() && !v.is_str() {
+                v = self.tostr_op(v, true);
+                if self.throwing {
+                    return Val::Undef();
+                }
+                self.stack[i as usize] = v;
+            }
+            if let Some(h) = v.as_str() {
+                if h != 0 {
+                    size += self.hsize(h);
+                    full += 1;
+                    only = i;
+                }
+            } else {
+                // (a small whole number's digits)
+                size += 10;
+                full += 1;
+                only = i;
+            }
+            i += 1;
+        }
+        if full == 0 {
+            return Val::Str(0);
+        }
+        if full == 1 && self.stack[only as usize].is_str() {
+            return self.stack[only as usize];
+        }
+        if size >= 1024 {
+            let a = self.stack[from as usize];
+            let b = self.stack[(from + n - 1) as usize];
+            let la = if let Some(h) = a.as_str() { self.hsize(h) } else { 0 };
+            let lb = if let Some(h) = b.as_str() { self.hsize(h) } else { 0 };
+            if la >= 1024 || lb >= 1024 {
+                return self.concat_long(from, n);
+            }
+        }
+        if self.str_too_long(size as double) {
+            return Val::Undef();
+        }
+        let h = self.take_handle(size, 0);
+        let mut s = rc_take_buf(&mut self.strs[h as usize].buf, size as usize);
+        i = from;
+        while i < from + n {
+            let v = self.stack[i as usize];
+            if let Some(x) = v.as_str() {
+                jsstr::push_js(&mut s, self.sref(x));
+            } else {
+                let x = v.num();
+                if push_small_int(&mut s, x) < 0 {
+                    crate::num::push_number(&mut s, x);
+                }
+            }
+            i += 1;
+        }
+        rc_refill(&mut self.strs[h as usize].buf, s);
+        Val::Str(h)
+    }
+
+    /// concat_vals with a long string first or last: a `+` at a time, the
+    /// last one onto all the others.
+    fn concat_long(&mut self, from: int, n: int) -> Val {
+        let mut r = Val::Str(0);
+        let mut i = from;
+        while i < from + n {
+            let v = self.stack[i as usize];
+            r = self.add_vals(&r, &v);
+            if self.throwing {
+                return Val::Undef();
+            }
+            i += 1;
+        }
+        r
+    }
 
     pub fn add_vals(&mut self, a: &Val, b: &Val) -> Val {
         if a.is_num() && b.is_num() { let x = a.num(); let y = b.num();
@@ -9021,13 +9090,14 @@ impl Vm {
             }
             OP_TOSTR => {
                 let v = self.pop();
-                if let Some(_) = v.as_str() {
-                    self.stack.push(v);
-                } else {
-                    let s = self.to_str(&v);
-                    let sv11 = self.rc_val(s);
-                    self.stack.push(sv11);
-                }
+                let r = self.tostr_op(v, op.b == 1);
+                self.stack.push(r);
+            }
+            OP_CONCAT => {
+                let from = (self.stack.len() as int) - (op.a as int);
+                let r = self.concat_vals(from, (op.a as int));
+                self.stack.truncate(from as usize);
+                self.stack.push(r);
             }
             OP_JF_KEEP => {
                 if !self.truthy_v(self.top()) {
@@ -10197,53 +10267,73 @@ impl Vm {
         }
     }
 
+    /// trace: one value of a live object. With `count` its string is marked
+    /// and counted too (mark_strs).
+    #[inline(always)]
+    fn trace_val(&mut self, v: Val, count: bool, work: &mut Vec<int>) {
+        if let Some(x) = v.as_obj() {
+            let ob = crate::rvm::obj_mut(&mut self.objs, x as usize);
+            if count {
+                ob.rc += 1;
+            }
+            if !ob.marked {
+                ob.marked = true;
+                work.push(x);
+            }
+        } else if count {
+            self.smark_count(v);
+        } else {
+        }
+    }
+
     fn trace(&mut self, work: &mut Vec<int>, count: bool) {
         while !work.is_empty() {
             let o = work.pop().unwrap();
-            let (proto, env, home) = {
-                let ob = &self.objs[o as usize];
-                // an ArrayBuffer's home is what its numbers hold (typed.rs)
-                (ob.proto, ob.env, if ob.class == C_ARRAYBUFFER { -1 } else { self.colds[ob.cold as usize].home })
+            let (proto, env, cold, nv, xe) = {
+                let ob = crate::rvm::obj_at(&self.objs, o as usize);
+                (ob.proto, ob.env, ob.cold, ob.nv as usize, ob.elems as usize)
             };
-            let prim = obj_of(&self.colds[self.objs[o as usize].cold as usize].prim);
-            // no vector per object: four calls
             self.trace_ref(proto as int, count, work);
             self.trace_ref(env as int, count, work);
-            self.trace_ref(home, count, work);
-            self.trace_ref(prim, count, work);
-            let nv = self.objs[o as usize].nv as usize;
+            if cold != 0 {
+                // few objects have a Cold
+                self.trace_cold(o, count, work);
+            }
             let mut j: usize = 0;
             while j < nv {
-                if let Some(x) = (self.objs[o as usize].get_slot(j)).as_obj() {
-                    if count {
-                        self.objs[x as usize].rc += 1;
-                    }
-                    self.mark_obj(x, work);
-                }
+                let v = crate::rvm::obj_at(&self.objs, o as usize).get_slot(j);
+                self.trace_val(v, count, work);
                 j += 1;
             }
-            let ne = self.evecs[self.objs[o as usize].elems as usize].v.len();
-            j = 0;
-            while j < ne {
-                if let Some(x) = (self.evecs[self.objs[o as usize].elems as usize].v[j]).as_obj() {
-                    if count {
-                        self.objs[x as usize].rc += 1;
-                    }
-                    self.mark_obj(x, work);
+            if xe != 0 {
+                let ne = crate::rvm::evec_at(&self.evecs, xe).v.len();
+                j = 0;
+                while j < ne {
+                    let v = *crate::rvm::val_at(&crate::rvm::evec_at(&self.evecs, xe).v, j);
+                    self.trace_val(v, count, work);
+                    j += 1;
                 }
-                j += 1;
             }
-            let ne2 = self.colds[self.objs[o as usize].cold as usize].elems2.len();
-            j = 0;
-            while j < ne2 {
-                if let Some(x) = (self.colds[self.objs[o as usize].cold as usize].elems2[j]).as_obj() {
-                    if count {
-                        self.objs[x as usize].rc += 1;
-                    }
-                    self.mark_obj(x, work);
-                }
-                j += 1;
-            }
+        }
+    }
+
+    /// trace for what o's Cold holds.
+    #[inline(never)]
+    fn trace_cold(&mut self, o: int, count: bool, work: &mut Vec<int>) {
+        let c = self.objs[o as usize].cold as usize;
+        // an ArrayBuffer's home is what its numbers hold (typed.rs)
+        if self.objs[o as usize].class != C_ARRAYBUFFER {
+            let home = self.colds[c].home;
+            self.trace_ref(home, count, work);
+        }
+        let prim = self.colds[c].prim;
+        self.trace_val(prim, count, work);
+        let ne = self.colds[c].elems2.len();
+        let mut j: usize = 0;
+        while j < ne {
+            let v = self.colds[c].elems2[j];
+            self.trace_val(v, count, work);
+            j += 1;
         }
     }
 
@@ -10294,6 +10384,18 @@ impl Vm {
             self.objs[i2].rc = 0;
             i2 += 1;
         }
+        // the strings' counts start again from the heap too
+        let mut sold: Vec<i32> = Vec::new();
+        if self.rc_check {
+            sold = srcs_of(&self.strs);
+        }
+        let ns = self.strs.len();
+        i2 = 0;
+        while i2 < ns {
+            self.strs[i2].rc = 0;
+            i2 += 1;
+        }
+        let before = self.live;
         let mut work: Vec<int> = Vec::new();
         self.mark_roots(&mut work);
         self.trace(&mut work, true);
@@ -10311,7 +10413,7 @@ impl Vm {
             }
         }
         if !self.strs.is_empty() {
-            self.mark_strs();
+            self.mark_strs(&sold);
         }
         let mut live: int = 0;
         self.zct.clear();
@@ -10371,6 +10473,14 @@ impl Vm {
         self.gc_threshold = if live > GC_MIN { live } else { GC_MIN };
         self.made = 0;
         self.made_limit = if live * MADE_PER_LIVE > MADE_MIN { live * MADE_PER_LIVE } else { MADE_MIN };
+        if self.rc_on && !self.rc_check && live > GC_MIN / 4 && (before - live) * GC_BARREN < live {
+            // next to no cycles in it: the heap is growing, and the next
+            // collection would be as useless. Twice the room until then.
+            self.gc_threshold *= 2;
+            self.made_limit *= 2;
+            self.slimit *= 2;
+            self.sbytes_limit *= 2;
+        }
         self.zct_limit = self.next_zct_limit();
         self.gc_recheck();
     }
@@ -10774,6 +10884,9 @@ pub const MADE_MIN: int = 262144;
 /// the objects it waits for.
 pub const GC_MIN: int = 65536;
 pub const MADE_PER_LIVE: int = 8;
+/// A collection that freed less than one object in GC_BARREN live ones
+/// doubles the room before the next (Vm::collect).
+pub const GC_BARREN: int = 16;
 
 /// The smallest zct that makes a reclaim. Small, so that the objects a
 /// reclaim frees, and the slots it hands back, are still in the cache:

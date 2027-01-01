@@ -213,7 +213,7 @@ pub fn net_effect(op: &Op) -> int {
         OP_YIELD => 1,
         OP_CALL | OP_CALL_EVAL => ((-op.a - 1) as int),
         OP_NEW => (-op.a as int),
-        OP_SUPER_CALL | OP_NEW_ARRAY => (1 - op.a as int),
+        OP_SUPER_CALL | OP_NEW_ARRAY | OP_CONCAT => (1 - op.a as int),
         OP_OBJ_REST => (1 - op.a as int - op.b as int),
         OP_CLASS => {
             if op.a == 1 {
@@ -884,6 +884,19 @@ impl Tr {
                 self.popn((op.a as int));
                 self.set(i, R_NEW_ARRAY, 0, ns + w, (op.a as int), 0);
                 self.push_own(-1);
+            } else if (c as int) == OP_CONCAT {
+                // as R_NEW_ARRAY's window (sub 1: Vm::r_concat)
+                let w = d - (op.a as int);
+                self.mat_from(w);
+                self.popn((op.a as int));
+                self.set(i, R_NEW_ARRAY, 1, ns + w, (op.a as int), 0);
+                self.push_own(-1);
+            } else if (c as int) == OP_TOSTR {
+                // the value in its own slot: a primitive stays (what joins
+                // it to a string writes it), an object is made one there
+                self.mat(d - 1);
+                self.set(i, R_CHECK, if op.b == 1 { 4 } else { 3 }, ns + d - 1, 0, 0);
+                self.ep[(d - 1) as usize] = -1;
             } else if (c as int) == OP_NEW {
                 let w = d - (op.a as int) - 1;
                 // the stack op may run on the window: every operand in place

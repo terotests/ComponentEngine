@@ -353,6 +353,27 @@ impl Vm {
         }
     }
 
+    /// R_CHECK 3 and 4: the object in slot w1 made its string (OP_TOSTR).
+    #[inline(never)]
+    pub fn r_tostr(&mut self, bp: int, w1: int, add: bool) {
+        let v = self.stack[(bp + w1) as usize];
+        let r = self.tostr_op(v, add);
+        if !self.throwing {
+            self.rset((bp + w1) as usize, r);
+        }
+    }
+
+    /// R_NEW_ARRAY 1: the n values from slot w1 on joined into one string,
+    /// which takes slot w1 (OP_CONCAT).
+    #[inline(never)]
+    pub fn r_concat(&mut self, bp: int, fi: usize, pc: int, w1: int, n: int) {
+        self.frames[fi].pc = pc + 1;
+        let r = self.concat_vals(bp + w1, n);
+        if !self.throwing {
+            self.rset((bp + w1) as usize, r);
+        }
+    }
+
     /// R_CHECK's error: a let/const read too early (kind 0, `name` its
     /// constant), destructuring null / undefined (1) or a second super(…)
     /// (2).
@@ -1143,7 +1164,11 @@ impl Vm {
                         continue;
                     }
                     R_NEW_ARRAY => {
-                        self.r_new_array(bp, (w1 as int), (w2 as int));
+                        if ((w0 >> 8) & 255) == 1 {
+                            self.r_concat(bp, fi, pc, (w1 as int), (w2 as int));
+                        } else {
+                            self.r_new_array(bp, (w1 as int), (w2 as int));
+                        }
                     }
                     R_NEW => {
                         let argc = w2 as int;
@@ -1386,12 +1411,18 @@ impl Vm {
                             if let Some(o) = v.as_obj() { o == self.tdz_obj } else { false }
                         } else if sub == 1 {
                             v.is_undef() || v.is_null()
+                        } else if sub >= 3 {
+                            v.is_obj()
                         } else {
                             if let Some(o) = v.as_obj() { o != self.tdz_obj } else { true }
                         };
                         if bad {
                             self.frames[fi].pc = pc + 1;
-                            self.r_check_fail(pi, ((w0 >> 8) & 255) as int, (w2 as int));
+                            if sub >= 3 {
+                                self.r_tostr(bp, (w1 as int), sub == 4);
+                            } else {
+                                self.r_check_fail(pi, ((w0 >> 8) & 255) as int, (w2 as int));
+                            }
                         } else {
                             // (nothing called out: straight on)
                             pc = (pc + 1 + ((w0 >> 16) as int));
