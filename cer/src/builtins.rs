@@ -1957,15 +1957,30 @@ impl Vm {
             let a = self.new_array(out);
             return Val::Obj(a);
         }
-        let slen = jsstr::len(sepstr.as_str());
+        // the separator found in the units at hand (jsstr::index_of reads
+        // the whole string into units again at each match: 500 KB in
+        // 10 000 pieces took 27 s in C++)
+        let su = jsstr::units(sepstr.as_str());
+        let slen = su.len() as int;
+        let first = su[0];
         let mut from: int = 0;
-        loop {
-            let p = jsstr::index_of(s.as_str(), sepstr.as_str(), from);
-            if p < 0 || (out.len() as int) >= lim {
-                break;
+        let mut i: int = 0;
+        while i + slen <= n && (out.len() as int) < lim {
+            let mut hit = units[i as usize] == first;
+            let mut k: int = 1;
+            while hit && k < slen {
+                if units[(i + k) as usize] != su[k as usize] {
+                    hit = false;
+                }
+                k += 1;
             }
-            out.push(self.string_val(jsstr::sub_units(s.as_str(), units, from, p)));
-            from = p + slen;
+            if hit {
+                out.push(self.string_val(jsstr::sub_units(s.as_str(), units, from, i)));
+                i += slen;
+                from = i;
+            } else {
+                i += 1;
+            }
         }
         if (out.len() as int) < lim {
             out.push(self.string_val(jsstr::sub_units(s.as_str(), units, from, n)));
