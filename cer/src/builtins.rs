@@ -5321,7 +5321,7 @@ impl Vm {
                 }
                 Val::Undef()
             }
-            NF_PERF_NOW => Val::Num(now_ms()),
+            NF_PERF_NOW => Val::Num(self.page_now()),
             NF_PARSEINT => {
                 let s = self.to_string(&a0);
                 let r = arg(&args, 1);
