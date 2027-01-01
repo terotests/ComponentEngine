@@ -81,22 +81,16 @@ pub fn atom_operand(code: int) -> int {
 
 /// A parsed script compiled as a unit.
 pub fn compile(ast: Ast, root: int) -> Unit {
-    let names = first_atoms();
-    let mut atoms: HashMap<String, int> = HashMap::new();
-    let mut i: int = 0;
-    for n in names.iter() {
-        atoms.insert(n.clone(), i);
-        i += 1;
-    }
+    let tab = AtomTab::of(first_atoms());
     let source = ast.source.clone();
-    let mut c = Compiler::new(ast, atoms, names, 0);
+    let mut c = Compiler::new(ast, tab, 0);
     let entry = c.compile_program(root);
     let mut u = Unit::new();
     if !c.error.is_empty() || entry < 0 {
         u.error = if c.error.is_empty() { String::from("SyntaxError") } else { c.error.clone() };
         return u;
     }
-    u.atom_names = c.atom_names;
+    u.atom_names = c.tab.names;
     u.protos = c.protos;
     u.entry = entry;
     u.source = source;

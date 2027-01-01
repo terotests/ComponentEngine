@@ -93,8 +93,7 @@ struct FnState {
 
 pub struct Compiler {
     pub ast: Ast,
-    pub atoms: HashMap<String, int>,
-    pub atom_names: Vec<String>,
+    pub tab: AtomTab,
     pub protos: Vec<Proto>,
     pub proto_base: int,
     pub scopes: Vec<Scope>,
@@ -144,11 +143,10 @@ pub struct Compiler {
 }
 
 impl Compiler {
-    pub fn new(ast: Ast, atoms: HashMap<String, int>, atom_names: Vec<String>, proto_base: int) -> Compiler {
+    pub fn new(ast: Ast, tab: AtomTab, proto_base: int) -> Compiler {
         Compiler {
             ast: ast,
-            atoms: atoms,
-            atom_names: atom_names,
+            tab: tab,
             protos: Vec::new(),
             proto_base: proto_base,
             scopes: Vec::new(),
@@ -177,15 +175,7 @@ impl Compiler {
     }
 
     pub fn atom(&mut self, s: &str) -> int {
-        match self.atoms.get(s) {
-            Some(a) => *a,
-            None => {
-                let a = self.atom_names.len() as int;
-                self.atom_names.push(String::from(s));
-                self.atoms.insert(String::from(s), a);
-                a
-            }
-        }
+        self.tab.atom(s)
     }
 
     fn fail(&mut self, msg: &str) {
