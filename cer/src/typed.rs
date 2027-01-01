@@ -1411,7 +1411,7 @@ impl Vm {
             self.note_buf_bytes(n);
             let cid = self.cold_id(b) as usize;
             self.colds[cid].bytes = out;
-            self.colds[cid].home = -1;
+            self.colds[cid].home = TK_BYTES;
             let v = self.alloc(C_TYPED, obj_of(&args[1]));
             self.objs[v as usize].pos = TK_UINT8 as i32;
             self.put_env(v, b);
@@ -2089,16 +2089,36 @@ fn obj_val_of(o: int) -> Val {
     }
 }
 
-/// UTF-16 units as UTF-8 bytes, a lone surrogate as U+FFFD.
+/// UTF-16 units as UTF-8 bytes, a lone surrogate as U+FFFD. Their number
+/// is counted first and each is written in its place: a push onto a byte
+/// vector copies all of it in C++.
 fn utf8_bytes(u: &Vec<int>) -> Vec<u8> {
     let n = u.len();
-    let mut out: Vec<u8> = Vec::with_capacity(n);
+    let mut len: int = 0;
     let mut i: usize = 0;
+    while i < n {
+        let c = u[i];
+        i += 1;
+        if c < 0x80 {
+            len += 1;
+        } else if c < 0x800 {
+            len += 2;
+        } else if c >= 0xd800 && c < 0xdc00 && i < n && u[i] >= 0xdc00 && u[i] < 0xe000 {
+            len += 4;
+            i += 1;
+        } else {
+            len += 3;
+        }
+    }
+    let mut out: Vec<u8> = zero_bytes(len);
+    let mut at: usize = 0;
+    i = 0;
     while i < n {
         let mut c = u[i];
         i += 1;
         if c < 0x80 {
-            out.push(c as u8);
+            out[at] = c as u8;
+            at += 1;
             continue;
         }
         if c >= 0xd800 && c < 0xe000 {
@@ -2110,17 +2130,22 @@ fn utf8_bytes(u: &Vec<int>) -> Vec<u8> {
             }
         }
         if c < 0x800 {
-            out.push((0xc0 | (c >> 6)) as u8);
+            out[at] = (0xc0 | (c >> 6)) as u8;
+            at += 1;
         } else {
             if c < 0x10000 {
-                out.push((0xe0 | (c >> 12)) as u8);
+                out[at] = (0xe0 | (c >> 12)) as u8;
             } else {
-                out.push((0xf0 | (c >> 18)) as u8);
-                out.push((0x80 | ((c >> 12) & 63)) as u8);
+                out[at] = (0xf0 | (c >> 18)) as u8;
+                at += 1;
+                out[at] = (0x80 | ((c >> 12) & 63)) as u8;
             }
-            out.push((0x80 | ((c >> 6) & 63)) as u8);
+            at += 1;
+            out[at] = (0x80 | ((c >> 6) & 63)) as u8;
+            at += 1;
         }
-        out.push((0x80 | (c & 63)) as u8);
+        out[at] = (0x80 | (c & 63)) as u8;
+        at += 1;
     }
     out
 }

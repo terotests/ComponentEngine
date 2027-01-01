@@ -1343,3 +1343,11 @@ out(['{}', '[1]', ' 1', '1 ', '', 'x'].map(t => { try { JSON.rawJSON(t); return 
 out_.join('|').replace(/\n/g, '|')
 ----
 {"a":12345678901234567890,"b":["x"]} true false|SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError true null
+
+==== js __utf8Encode / __utf8Decode: the buffer seen as another kind, a long text
+var b = __utf8Encode('abcd'), r = [new Uint16Array(b.buffer).join(), new DataView(__utf8Encode('abcd').buffer).getUint32(0), Array.from(__utf8Encode('ä€\u{1F600}' + String.fromCharCode(0xd800))).join()];
+var s = 'abc ä€\u{1F600} '.repeat(60000), u = __utf8Encode(s);
+r.push(s.length, u.length, __utf8Decode(u) === s, __utf8Decode(new Uint8Array([97, 226, 130, 98])), String(__utf8Decode(new Uint8Array([255]), true)));
+r.join(' ')
+----
+25185,25699 1633837924 195,164,226,130,172,240,159,152,128,239,191,189 540000 840000 true a�b undefined
