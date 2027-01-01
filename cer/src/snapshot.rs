@@ -79,9 +79,10 @@ fn put_val(out: &mut String, st: &mut Strings, vm: &Vm, v: &Val) {
     }
 }
 
-/// A number: 7 and the integer for a small whole one, else 4 and its text.
+/// A number: 7 and the integer for a small whole one (one `int` holds on
+/// every target: Ranger's C++ has 32 bits), else 4 and its text.
 fn put_number(out: &mut String, x: double) {
-    if x == x && x >= -9007199254740991.0 && x <= 9007199254740991.0 && x == x.floor() && !(x == 0.0 && 1.0 / x < 0.0) {
+    if x == x && x >= -2147483647.0 && x <= 2147483647.0 && x == x.floor() && !(x == 0.0 && 1.0 / x < 0.0) {
         put_num(out, 7);
         put_num(out, x as int);
     } else {

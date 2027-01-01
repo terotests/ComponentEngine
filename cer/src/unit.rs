@@ -218,16 +218,19 @@ fn remap_priv_ids(s: &str, ids: &mut HashMap<String, int>, vm: &mut Vm) -> Strin
 // ---- the text
 
 pub fn put_num(out: &mut String, v: int) {
-    let mut z: int = if v >= 0 { v * 2 } else { -v * 2 - 1 };
-    loop {
-        let d = z % 32;
-        z = z / 32;
-        if z == 0 {
-            out.push(char_of(48 + d));
-            return;
-        }
+    // the sign is the first digit's lowest bit. Split off before anything
+    // is doubled: where `int` has 32 bits (Ranger's C++), v * 2 does not
+    // fit for a v of 2^30 and up (a hash, the random state)
+    let neg = v < 0;
+    let m: int = if neg { -(v + 1) } else { v };
+    let mut d: int = (m % 16) * 2 + (if neg { 1 } else { 0 });
+    let mut z: int = m / 16;
+    while z != 0 {
         out.push(char_of(80 + d));
+        d = z % 32;
+        z = z / 32;
     }
+    out.push(char_of(48 + d));
 }
 
 pub fn char_of(c: int) -> char {
@@ -238,12 +241,13 @@ pub fn char_of(c: int) -> char {
 }
 
 pub fn put_str(out: &mut String, s: &str) {
-    // printable ASCII as it is (the text stays ASCII, so a reader can cut
+    // printable ASCII, with line ends and tabs (a program's source), as
+    // it is (the text stays ASCII, so a reader can cut
     // it by position), anything else as code points
     let mut plain = true;
     for c in s.chars() {
         let k = c as int;
-        if k < 32 || k > 126 {
+        if k > 126 || (k < 32 && k != 10 && k != 9) {
             plain = false;
             break;
         }
@@ -366,22 +370,48 @@ impl Reader {
         Reader { s: String::from(text), pos: 0, len: text.as_bytes().len() as int, bad: false }
     }
 
+    /// The next digit: 0..31 a number's last, 32..63 one that more follow;
+    /// -1, and `bad`, when there is none.
+    fn digit(&mut self) -> int {
+        if self.pos >= self.len {
+            self.bad = true;
+            return -1;
+        }
+        let c = self.s.as_bytes()[self.pos as usize] as int;
+        self.pos += 1;
+        if c < 48 || c >= 112 {
+            self.bad = true;
+            return -1;
+        }
+        c - 48
+    }
+
     pub fn num(&mut self) -> int {
-        let mut v: int = 0;
-        let mut scale: int = 1;
-        loop {
-            if self.pos >= self.len {
-                self.bad = true;
+        // the first digit's lowest bit is the sign, the rest of it the
+        // number's lowest four bits (put_num): the number is never held
+        // doubled, which a 32-bit `int` has no room for
+        let mut c = self.digit();
+        if c < 0 {
+            return 0;
+        }
+        let mut more = c >= 32;
+        if more {
+            c -= 32;
+        }
+        let neg = c % 2 == 1;
+        let mut v: int = c / 2;
+        let mut scale: int = 16;
+        while more {
+            c = self.digit();
+            if c < 0 {
                 return 0;
             }
-            let c = self.s.as_bytes()[self.pos as usize] as int;
-            self.pos += 1;
-            if c >= 48 && c < 80 {
-                v += (c - 48) * scale;
-                break;
+            more = c >= 32;
+            if more {
+                c -= 32;
             }
-            if c >= 80 && c < 112 {
-                v += (c - 80) * scale;
+            v += c * scale;
+            if more {
                 if scale > 0x1000000000000 {
                     // more digits than any number the writer makes (damaged
                     // text); the next step would overflow i64
@@ -389,16 +419,9 @@ impl Reader {
                     return 0;
                 }
                 scale = scale * 32;
-                continue;
             }
-            self.bad = true;
-            return 0;
         }
-        if v % 2 == 0 {
-            v / 2
-        } else {
-            -((v + 1) / 2)
-        }
+        if neg { -v - 1 } else { v }
     }
 
     pub fn string(&mut self) -> String {
