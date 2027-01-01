@@ -589,7 +589,7 @@ pub fn code_ok(p: &Proto, na: int, np: int) -> bool {
         if c == OP_LOCAL_NULL_JF && (op.b < 0 || ((op.b / 256) as int) >= ns) {
             return false;
         }
-        if (c == OP_CALL || c == OP_CALL_EVAL || c == OP_NEW || c == OP_SUPER_CALL || c == OP_NEW_ARRAY || c == OP_OBJ_REST) && (op.a < 0 || op.a > 1048576) {
+        if (c == OP_CALL || c == OP_CALL_EVAL || c == OP_NEW || c == OP_SUPER_CALL || c == OP_NEW_ARRAY || c == OP_CONCAT || c == OP_OBJ_REST) && (op.a < 0 || op.a > 1048576) {
             return false;
         }
         if c == OP_OBJ_REST && (op.b < 0 || op.b > 1048576) {

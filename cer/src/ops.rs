@@ -305,3 +305,7 @@ pub const OP_CHECK_UNINIT: int = 158;
 pub const OP_SET_SUPER: int = 159;
 /// `super[k] = v`: [k, v] -> [v]
 pub const OP_SET_SUPER_ELEM: int = 160;
+/// [v1, .. va] -> [their texts joined]: a template literal, or `"a" + x +
+/// "b"` from its first string on, as one string (Vm::concat_vals). An
+/// object among them was made a primitive where it was read (OP_TOSTR)
+pub const OP_CONCAT: int = 161;

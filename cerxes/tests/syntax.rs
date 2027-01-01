@@ -483,3 +483,13 @@ fn promise_then_catch_resolve_natively_keep_their_steps() {
     assert_eq!(r, "set up");
     assert_eq!(e.eval("out.join()"), "own then,true,true,false,true,function,get [Symbol.species],7,then,2,catch,1,true,false,patched,TypeError,TypeError,true,a:1,same:true:1,c:2,thenable,tick1,th:6,tick2,adopt:7,tick3");
 }
+
+/// Surrogate halves that meet where a string chain or a template literal
+/// joins its pieces are one character, and a lone one in a row of records
+/// is escaped (cases.txt is also run on targets without lone surrogates).
+#[test]
+fn surrogates_in_joined_strings() {
+    let mut e = Engine::new();
+    let r = e.eval("var hi = String.fromCharCode(0xd83d), lo = String.fromCharCode(0xde00); function f(a, b) { return 'q' + a + b + 'x' + a + `${b}${1}${a}` + b; } f(hi, lo) === 'q\\u{1f600}x\\u{1f600}1\\u{1f600}' && f(hi, lo).length === 9 && JSON.stringify(['\u{100000}x']) === '[\"\u{100000}x\"]' && JSON.stringify([{ a: hi, b: 'é' + hi + lo }, { a: lo, b: '12345678' + lo }]) === '[{\"a\":\"\\\\ud83d\",\"b\":\"é\\u{1f600}\"},{\"a\":\"\\\\ude00\",\"b\":\"12345678\\\\ude00\"}]'");
+    assert_eq!(r, "true");
+}
