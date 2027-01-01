@@ -278,7 +278,7 @@ fn main() {
                 let opz = std::mem::size_of::<cerxes::value::Op>();
                 let sc: usize = v.protos.iter().map(|p| p.code.capacity() * opz).sum();
                 let kc: usize = v.protos.iter().map(|p| p.consts.capacity() * vs).sum();
-                eprintln!("code: stack {:.1} MB ({} protos, op {} B) consts {:.1} rcode {:.1} kvals {:.1} intern {}", mb(sc), v.protos.len(), opz, mb(kc), mb(v.rcode.capacity() * opz), mb(v.kvals.capacity() * vs), v.atoms.len());
+                eprintln!("code: stack {:.1} MB ({} protos, op {} B) consts {:.1} rcode {:.1} kvals {:.1} intern {}", mb(sc), v.protos.len(), opz, mb(kc), mb(v.rcode.capacity() * opz), mb(v.kvals.capacity() * vs), v.atom_names.len());
             }
             let mut h: Vec<(usize, i64)> = hist.iter().map(|(k, n)| (*n, *k as i64)).collect();
             h.sort();

@@ -154,23 +154,20 @@ impl Vm {
             self.throw_syntax(msg.as_str());
             return Val::Undef();
         }
-        self.atoms_sync();
-        let atoms = self.atoms.clone();
-        let names = self.atom_names.clone();
+        let tab = self.tab_take();
         let base = self.protos.len() as int;
         // strict eval code (the caller's or its own "use strict") keeps its
         // declarations to itself
         let own_strict = (p.ast.nodes[root as usize].flags & crate::ast::F_STRICT) != 0;
-        let mut c = compiler::Compiler::new(p.ast, atoms, names, base);
+        let mut c = compiler::Compiler::new(p.ast, tab, base);
         c.local_program = strict || (own_strict && is_eval);
         let entry = c.compile_program(root);
+        self.tab_give(c.tab);
         if !c.error.is_empty() || entry < 0 {
             let msg = if c.error.is_empty() { String::from("invalid code") } else { c.error.replace("SyntaxError: ", "") };
             self.throw_syntax(msg.as_str());
             return Val::Undef();
         }
-        self.atoms = c.atoms;
-        self.atom_names = c.atom_names;
         for pr in c.protos {
             let mut p2 = pr;
             self.link_strs(&mut p2);
@@ -189,24 +186,21 @@ impl Vm {
     /// proto, or -1 (nothing changed) and the error when pcomp cannot
     /// compile it.
     fn pcomp_program(&mut self, code: &str, strict: bool, is_eval: bool) -> (int, String) {
-        self.atoms_sync();
-        let atoms = self.atoms.clone();
-        let names = self.atom_names.clone();
+        let tab = self.tab_take();
         let base = self.protos.len() as int;
-        let mut c = crate::pcomp::PComp::new(code, atoms, names, base);
+        let mut c = crate::pcomp::PComp::new(code, tab, base);
         c.local_program = strict;
         c.local_if_strict = is_eval;
         c.lazy_toks = self.lazy_toks_for(code);
         // its classes' private keys: ids of the engine (as unit::link's)
         c.priv_next = self.priv_seq + 1;
         let entry = c.compile_program();
+        self.tab_give(c.tab);
         self.priv_seq = c.priv_next;
         if !c.error.is_empty() || entry < 0 {
             let e = if c.error.is_empty() { String::from("SyntaxError") } else { c.error.clone() };
             return (-1, e);
         }
-        self.atoms = c.atoms;
-        self.atom_names = c.atom_names;
         for pr in c.protos {
             let mut p2 = pr;
             self.link_strs(&mut p2);
@@ -228,25 +222,22 @@ impl Vm {
         if !self.pcomp || src.starts_with("/*@cerxesModule ") {
             return self.eval_source(src, strict, true);
         }
-        self.atoms_sync();
-        let atoms = self.atoms.clone();
-        let names = self.atom_names.clone();
+        let tab = self.tab_take();
         let base = self.protos.len() as int;
-        let mut c = crate::pcomp::PComp::new(src, atoms, names, base);
+        let mut c = crate::pcomp::PComp::new(src, tab, base);
         c.force_strict = strict;
         c.local_if_strict = true;
         c.outer_desc = String::from(desc);
         c.lazy_toks = self.lazy_toks_for(src);
         c.priv_next = self.priv_seq + 1;
         let entry = c.compile_program();
+        self.tab_give(c.tab);
         self.priv_seq = c.priv_next;
         if !c.error.is_empty() || entry < 0 {
             let e = if c.error.is_empty() { String::from("invalid code") } else { c.error.replace("SyntaxError: ", "") };
             self.throw_syntax(e.as_str());
             return Val::Undef();
         }
-        self.atoms = c.atoms;
-        self.atom_names = c.atom_names;
         for pr in c.protos {
             let mut p2 = pr;
             self.link_strs(&mut p2);
@@ -322,11 +313,9 @@ impl Vm {
         let prefix: int = head.as_bytes().len() as int;
         let text = format!("{}{}{}", head, body, tail);
         let desc = self.protos[pi].lazy_desc.clone();
-        self.atoms_sync();
-        let atoms = crate::vm::take_atoms(&mut self.atoms);
-        let names = crate::vm::take_names(&mut self.atom_names);
+        let tab = self.tab_take();
         let base = self.protos.len() as int;
-        let mut c = crate::pcomp::PComp::new(text.as_str(), atoms, names, base);
+        let mut c = crate::pcomp::PComp::new(text.as_str(), tab, base);
         c.force_strict = (lazy & 4) != 0;
         c.lazy_proto_strict = (lazy & 8) != 0;
         c.local_if_strict = true;
@@ -335,10 +324,8 @@ impl Vm {
         c.lazy_toks = self.lazy_toks;
         c.priv_next = self.priv_seq + 1;
         let entry = c.compile_program();
+        self.tab_give(c.tab);
         self.priv_seq = c.priv_next;
-        // the names back (with the ones the compile added)
-        self.atoms = c.atoms;
-        self.atom_names = c.atom_names;
         if !c.error.is_empty() || entry < 0 || c.first_fn < 0 {
             let e = if c.error.is_empty() { String::from("invalid code") } else { c.error.replace("SyntaxError: ", "") };
             self.throw_syntax(e.as_str());
@@ -388,19 +375,16 @@ impl Vm {
     /// A module's function (`parser::module_source`) compiled with pcomp
     /// and linked: its proto, or -1 (nothing changed).
     fn pcomp_module(&mut self, ms: &parser::ModuleSource) -> int {
-        self.atoms_sync();
-        let atoms = self.atoms.clone();
-        let names = self.atom_names.clone();
+        let tab = self.tab_take();
         let base = self.protos.len() as int;
-        let mut c = crate::pcomp::PComp::new_syntax(ms.body.as_str(), atoms, names, base, ms.jsx, ms.jsx_factory.as_str(), ms.jsx_fragment.as_str());
+        let mut c = crate::pcomp::PComp::new_syntax(ms.body.as_str(), tab, base, ms.jsx, ms.jsx_factory.as_str(), ms.jsx_fragment.as_str());
         c.ts = ms.typescript;
         c.module_path = ms.path.clone();
         let entry = c.compile_program();
+        self.tab_give(c.tab);
         if !c.error.is_empty() || entry < 0 {
             return -1;
         }
-        self.atoms = c.atoms;
-        self.atom_names = c.atom_names;
         for pr in c.protos {
             let mut p2 = pr;
             self.link_strs(&mut p2);
