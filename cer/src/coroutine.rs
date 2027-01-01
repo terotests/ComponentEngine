@@ -634,7 +634,21 @@ impl Vm {
 
     /// Calls `it.return()` when there is one (closing an iterator early).
     pub fn iter_close(&mut self, it: &Val) {
-        if !is_obj(it) || self.class_of(it) == C_ITER {
+        if !is_obj(it) {
+            return;
+        }
+        let io = obj_of(it);
+        if self.objs[io as usize].class == C_ITER {
+            // one of the engine's has nothing to close; an iter_open one
+            // not spent closes the iterator in it
+            let pair = self.objs[io as usize].env as int;
+            if self.objs[io as usize].pos == ITER_WRAPPED && pair >= 0 {
+                self.put_env(io, -1);
+                let inner = self.evecs[self.objs[pair as usize].elems as usize].v[0].clone();
+                self.temp_roots.push(inner.clone());
+                self.iter_close(&inner);
+                self.temp_roots.pop();
+            }
             return;
         }
         let a = self.intern("return");
@@ -856,7 +870,7 @@ impl Vm {
     /// `new Map(iterable)` / `new Set(iterable)` the general way: each
     /// entry through `adder`, the iterator closed when one fails.
     pub fn fill_collection(&mut self, m: int, src: &Val, adder: Val, is_map: bool) {
-        let it = self.iter_values(src);
+        let it = self.iter_open(src);
         if self.throwing {
             return;
         }

@@ -501,6 +501,8 @@ pub const C_NUMBER: i32 = 11;
 pub const C_STRING: i32 = 12;
 pub const C_ACCESSOR: i32 = 13;
 pub const C_ITER: i32 = 14;
+/// `pos` of a C_ITER that wraps an iterator from outside (Vm::iter_open)
+pub const ITER_WRAPPED: i32 = 64;
 pub const C_MAP: i32 = 15;
 pub const C_SET: i32 = 16;
 pub const C_SYMBOL: i32 = 17;
@@ -521,6 +523,8 @@ pub const C_SARGS: i32 = 24;
 /// a DataView (typed.rs): its buffer in env, byte offset in func, byte
 /// length in pos (-1: tracks a resizable buffer's length)
 pub const C_DATAVIEW: i32 = 25;
+/// a JSON.rawJSON object: its text in its own rawJSON property
+pub const C_RAWJSON: i32 = 26;
 
 // property attributes
 pub const P_HIDDEN: int = 1;

@@ -24,6 +24,7 @@
 
 use ranger::prelude::*;
 
+use crate::jsstr;
 use crate::value::*;
 use crate::vm::*;
 
@@ -97,6 +98,13 @@ pub const NF_DV_SET: int = 974;
 /// __taNew(kind, length, prototype, ArrayBuffer.prototype): `new
 /// XArray(length)` for an integer length (undefined otherwise).
 pub const NF_TA_KIND: int = 975;
+/// __utf8Encode(s, its prototype, ArrayBuffer.prototype): the string's
+/// UTF-8 bytes in a new Uint8Array (a lone surrogate as U+FFFD).
+pub const NF_UTF8_ENC: int = 983;
+/// __utf8Decode(view, fatal, ignoreBOM): the view's bytes as UTF-8 text,
+/// broken ones as U+FFFD (the Encoding standard's decoder); undefined
+/// when fatal and broken, or when it is no typed array in bounds.
+pub const NF_UTF8_DEC: int = 984;
 pub const NF_TA_SUB: int = 976;
 pub const NF_TA_NEW: int = 977;
 /// __taSort(view): sorts a number-kind view as the default comparator
@@ -1365,6 +1373,8 @@ impl Vm {
         self.method(g, "__taSub", NF_TA_SUB, 4);
         self.method(g, "__taNew", NF_TA_NEW, 4);
         self.method(g, "__taSort", NF_TA_SORT, 1);
+        self.method(g, "__utf8Encode", NF_UTF8_ENC, 1);
+        self.method(g, "__utf8Decode", NF_UTF8_DEC, 3);
         self.method(g, "__bufMax", NF_BUF_MAX, 1);
         self.method(g, "__bufResize", NF_BUF_RESIZE, 2);
     }
@@ -1380,6 +1390,52 @@ impl Vm {
         }
         let b = self.objs[t as usize].env as int;
         b >= 0 && (self.objs[b as usize].pos & 1) == 0 && !self.buf_resizable(b)
+    }
+
+    /// NF_UTF8_ENC / NF_UTF8_DEC (see there).
+    fn call_native_utf8(&mut self, id: int, args: &Vec<Val>) -> Val {
+        if args.len() < 3 {
+            return Val::Undef();
+        }
+        if id == NF_UTF8_ENC {
+            let t = self.to_str(&args[0]);
+            if self.throwing {
+                return Val::Undef();
+            }
+            let out = utf8_bytes(&jsstr::units(t.as_str()));
+            let n = out.len() as int;
+            if self.alloc_refused(n as double) {
+                return Val::Undef();
+            }
+            let b = self.alloc(C_ARRAYBUFFER, obj_of(&args[2]));
+            self.note_buf_bytes(n);
+            let cid = self.cold_id(b) as usize;
+            self.colds[cid].bytes = out;
+            self.colds[cid].home = -1;
+            let v = self.alloc(C_TYPED, obj_of(&args[1]));
+            self.objs[v as usize].pos = TK_UINT8 as i32;
+            self.put_env(v, b);
+            self.objs[v as usize].func = 0;
+            self.put_prim(v, Val::Num(n as double));
+            return Val::Obj(v);
+        }
+        let t = obj_of(&args[0]);
+        if t < 0 || self.objs[t as usize].class != C_TYPED || self.ta_out_of_bounds(t) {
+            return Val::Undef();
+        }
+        let b = self.objs[t as usize].env as int;
+        self.buf_to_bytes(b);
+        let from = self.objs[t as usize].func as int;
+        let to = from + self.ta_length(t) * kind_size(self.objs[t as usize].pos as int);
+        let fatal = self.truthy_v(&args[1]);
+        let bom = self.truthy_v(&args[2]);
+        let c = self.objs[b as usize].cold as usize;
+        let mut bad = false;
+        let r = utf8_text(&self.colds[c].bytes, from, to, bom, &mut bad);
+        if fatal && bad {
+            return Val::Undef();
+        }
+        self.string_val(r)
     }
 
     /// NF_TA_KIND / NF_TA_SUB / NF_TA_NEW (see there).
@@ -1642,6 +1698,9 @@ impl Vm {
                 self.put_env(f, slow);
             }
             return Val::Obj(f);
+        }
+        if id == NF_UTF8_ENC || id == NF_UTF8_DEC {
+            return self.call_native_utf8(id, args);
         }
         if id == NF_TA_KIND || id == NF_TA_SUB || id == NF_TA_NEW || id == NF_TA_SORT {
             return self.call_native_ta2(id, args);
@@ -2028,4 +2087,81 @@ fn obj_val_of(o: int) -> Val {
     } else {
         Val::Undef()
     }
+}
+
+/// UTF-16 units as UTF-8 bytes, a lone surrogate as U+FFFD.
+fn utf8_bytes(u: &Vec<int>) -> Vec<u8> {
+    let n = u.len();
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    while i < n {
+        let mut c = u[i];
+        i += 1;
+        if c < 0x80 {
+            out.push(c as u8);
+            continue;
+        }
+        if c >= 0xd800 && c < 0xe000 {
+            if c < 0xdc00 && i < n && u[i] >= 0xdc00 && u[i] < 0xe000 {
+                c = 0x10000 + ((c - 0xd800) << 10) + (u[i] - 0xdc00);
+                i += 1;
+            } else {
+                c = 0xfffd;
+            }
+        }
+        if c < 0x800 {
+            out.push((0xc0 | (c >> 6)) as u8);
+        } else {
+            if c < 0x10000 {
+                out.push((0xe0 | (c >> 12)) as u8);
+            } else {
+                out.push((0xf0 | (c >> 18)) as u8);
+                out.push((0x80 | ((c >> 12) & 63)) as u8);
+            }
+            out.push((0x80 | ((c >> 6) & 63)) as u8);
+        }
+        out.push((0x80 | (c & 63)) as u8);
+    }
+    out
+}
+
+/// Bytes [from, to) of `b` as UTF-8 text: the Encoding standard's decoder
+/// (each broken sequence's longest valid start is one U+FFFD and sets
+/// `bad`). A byte order mark at the start is left out unless `bom`.
+fn utf8_text(b: &Vec<u8>, from: int, to: int, bom: bool, bad: &mut bool) -> String {
+    let mut out = String::new();
+    let mut i = from;
+    if !bom && from + 3 <= to && (b[from as usize] as int) == 0xef && (b[(from + 1) as usize] as int) == 0xbb && (b[(from + 2) as usize] as int) == 0xbf {
+        i += 3;
+    }
+    while i < to {
+        let c = b[i as usize] as int;
+        i += 1;
+        if c < 0x80 {
+            jsstr::push_cp(&mut out, c);
+            continue;
+        }
+        let more: int = if c >= 0xc2 && c < 0xe0 { 1 } else if c >= 0xe0 && c < 0xf0 { 2 } else if c >= 0xf0 && c < 0xf5 { 3 } else { 0 };
+        let mut lo: int = if c == 0xe0 { 0xa0 } else if c == 0xf0 { 0x90 } else { 0x80 };
+        let mut hi: int = if c == 0xed { 0x9f } else if c == 0xf4 { 0x8f } else { 0xbf };
+        let mut cp: int = if more == 1 { c & 31 } else if more == 2 { c & 15 } else { c & 7 };
+        let mut k: int = 0;
+        while k < more && i < to {
+            let d = b[i as usize] as int;
+            if d < lo || d > hi {
+                break;
+            }
+            cp = (cp << 6) | (d & 63);
+            lo = 0x80;
+            hi = 0xbf;
+            i += 1;
+            k += 1;
+        }
+        if more == 0 || k < more {
+            *bad = true;
+            cp = 0xfffd;
+        }
+        jsstr::push_code(&mut out, cp);
+    }
+    out
 }

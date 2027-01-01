@@ -5642,7 +5642,7 @@ impl PComp {
             self.fs[j].proto.code[dstep as usize].b = (aret as i32);
             return ex(E_OTHER);
         }
-        self.op(OP_ITER_VALUES);
+        self.emit(OP_ITER_VALUES, 1, 0);
         self.op(OP_UNDEF);
         self.emit(OP_INT, 0, 0);
         let top = self.pc();

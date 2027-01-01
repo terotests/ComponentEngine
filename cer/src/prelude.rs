@@ -21,7 +21,7 @@ function hide(o, name, v) {
 function tag(o, name) { defineProperty(o, Symbol.toStringTag, { value: name, writable: false, enumerable: false, configurable: true }); }
 function isCallable(f) { return typeof f === 'function'; }
 function isObject(v) { return (typeof v === 'object' && v !== null) || typeof v === 'function'; }
-function toIntegerOrInfinity(v) { var n = Number(v); if (n !== n) return 0; if (n === Infinity || n === -Infinity) return n; return n < 0 ? -Math.floor(-n) : Math.floor(n); }
+function toIntegerOrInfinity(v) { var n = Number(v); if (n !== n) return 0; if (n === Infinity || n === -Infinity) return n; return (n < 0 ? -Math.floor(-n) : Math.floor(n)) + 0; }
 
 tag(Math, 'Math');
 tag(JSON, 'JSON');
@@ -718,10 +718,12 @@ hide(Promise, 'race', function race(items) {
   return cap.promise;
 });
 hide(Promise, 'try', function (f) {
-  var cap = capability(this); var args = [];
+  // (PromiseResolve: a promise of this constructor is answered itself)
+  if (!isObject(this)) throw new TypeError('Promise.try called on non-object');
+  var args = [], v;
   for (var i = 1; i < arguments.length; i++) args.push(arguments[i]);
-  try { cap.resolve(f.apply(undefined, args)); } catch (e) { cap.reject(e); }
-  return cap.promise;
+  try { v = f.apply(undefined, args); } catch (e) { var cap = capability(this); cap.reject(e); return cap.promise; }
+  return promiseResolveFn.call(this, v);
 });
 hide(Promise, 'allSettled', function allSettled(items) {
   var C = this;
@@ -1022,6 +1024,7 @@ var setArrayGeneric = globalThis.__setArrayGeneric; delete globalThis.__setArray
   fns[23] = function sort(cmp) {
     if (cmp !== undefined && typeof cmp !== 'function') throw new TypeError('The comparison function must be either a function or undefined');
     var o = toObj(this), len = lenOf(o), items = [];
+    if (len < 2) return o;
     for (var k = 0; k < len; k++) if (k in o) items[items.length] = o[k];
     sortItems(items, cmp);
     var j = 0;
@@ -1098,6 +1101,7 @@ var setArrayGeneric = globalThis.__setArrayGeneric; delete globalThis.__setArray
 // the bytes and the element access are native (typed.rs), the rest is here
 var bufNew = globalThis.__bufNew, bufInfo = globalThis.__bufInfo, bufGet = globalThis.__bufGet, bufSet = globalThis.__bufSet;
 var bufCopy = globalThis.__bufCopy, bufDetach = globalThis.__bufDetach, taMake = globalThis.__taMake, taInfo = globalThis.__taInfo, taLength = globalThis.__taLength, taSetFast = globalThis.__taSetFast, dvMake = globalThis.__dvMake, dvGetFast = globalThis.__dvGet, dvSetFast = globalThis.__dvSet, dvMethod = globalThis.__dvMethod, fastWrap = globalThis.__fastWrap, taKind = globalThis.__taKind, taSub = globalThis.__taSub, taNew = globalThis.__taNew, taSort = globalThis.__taSort;
+var utf8Encode = globalThis.__utf8Encode, utf8Decode = globalThis.__utf8Decode;
 var bufMax = globalThis.__bufMax, bufResize = globalThis.__bufResize;
 ['__bufNew', '__bufInfo', '__bufGet', '__bufSet', '__bufCopy', '__bufDetach', '__taMake', '__taInfo', '__taLength', '__taSetFast', '__dvMake', '__dvGet', '__dvSet', '__dvMethod', '__fastWrap', '__taKind', '__taSub', '__taNew', '__taSort', '__bufMax', '__bufResize'].forEach(function (k) { delete globalThis[k]; });
 function toIndex(v, what) {
@@ -1271,18 +1275,23 @@ function construct(kind, nt, a, b, c) {
   var src = a;
   if (taInfo(a) === undefined) {
     var iter = a[Symbol.iterator];
-    if (iter !== undefined && iter !== null) {
+    // (an array's own iterator: its elements as they are)
+    if (iter !== undefined && iter !== null && !(Array.isArray(a) && iter === AP.values && arrayIterNext === ARRAY_ITER_PROTO.next)) {
       if (!isCallable(iter)) throw new TypeError('Symbol.iterator is not a function');
       src = [];
       var it = iter.call(a);
-      for (;;) { var r = it.next(); if (r.done) break; src.push(r.value); }
+      if (!isObject(it)) throw new TypeError('Result of the Symbol.iterator method is not an object');
+      var next = it.next;
+      for (;;) { var r = next.call(it); if (!isObject(r)) throw new TypeError('Iterator result is not an object'); if (r.done) break; src.push(r.value); }
     }
   }
   var count = toLength(src.length);
-  var t = taMake(kind, bufNew(count * size, ArrayBuffer.prototype, false, undefined, kind), 0, count, proto);
-  for (var i = 0; i < count; i++) t[i] = src[i];
+  var t = taNew(kind, count, proto, ArrayBuffer.prototype);
+  if (t === undefined) t = taMake(kind, bufNew(count * size, ArrayBuffer.prototype, false, undefined, kind), 0, count, proto);
+  if (!taSetFast(t, src, 0)) for (var i = 0; i < count; i++) t[i] = src[i];
   return t;
 }
+var ARRAY_ITER_PROTO = getPrototypeOf([][Symbol.iterator]()), arrayIterNext = ARRAY_ITER_PROTO.next;
 function defineTA(kind, C) {
   CTORS[kind] = C;
   Object.setPrototypeOf(C, TypedArray);
@@ -1309,6 +1318,11 @@ defineTA(9, function BigInt64Array(a, b, c) { if (new.target === undefined) thro
 defineTA(10, function BigUint64Array(a, b, c) { if (new.target === undefined) throw new TypeError("Constructor BigUint64Array requires 'new'"); if (typeof a === 'number' && new.target === BigUint64Array) { var t = taNew(10, a, TA_PROTOS[10], ABUF_PROTO); if (t !== undefined) return t; } return construct(10, new.target, a, b, c); });
 defineTA(11, function Float16Array(a, b, c) { if (new.target === undefined) throw new TypeError("Constructor Float16Array requires 'new'"); if (typeof a === 'number' && new.target === Float16Array) { var t = taNew(11, a, TA_PROTOS[11], ABUF_PROTO); if (t !== undefined) return t; } return construct(11, new.target, a, b, c); });
 var f16cell = new Float16Array(1);
+// for a host's TextEncoder and TextDecoder: text to UTF-8 bytes in a
+// Uint8Array, and a typed array's bytes to text (undefined when fatal and
+// not UTF-8). Hidden, so that a host can take them off the global object.
+hide(globalThis, '__utf8Encode', function __utf8Encode(s) { return utf8Encode(s, TA_PROTOS[1], ABUF_PROTO); });
+hide(globalThis, '__utf8Decode', function __utf8Decode(u8, fatal, keepBOM) { return utf8Decode(u8, !!fatal, !!keepBOM); });
 hide(Math, 'f16round', function f16round(x) { f16cell[0] = x; return f16cell[0]; });
 getter(TypedArray, Symbol.species, speciesSelf);
 
@@ -1401,11 +1415,13 @@ hide(TAP, 'includes', function includes(x, from) {
 });
 hide(TAP, 'indexOf', function indexOf(x, from) {
   var n = len(this, 'TypedArray.prototype.indexOf');
+  if (n === 0) return -1;
   for (var i = relIndex(from, n, 0); i < n; i++) if (this[i] === x) return i;
   return -1;
 });
 hide(TAP, 'lastIndexOf', function lastIndexOf(x, from) {
   var n = len(this, 'TypedArray.prototype.lastIndexOf');
+  if (n === 0) return -1;
   var k = arguments.length > 1 ? toIntegerOrInfinity(from) : n - 1;
   k = k < 0 ? n + k : Math.min(k, n - 1);
   for (var i = k; i >= 0; i--) if (this[i] === x) return i;
@@ -1557,6 +1573,7 @@ function dvLength(d) {
   if (d[2] < 0) return blen - d[1];
   return d[1] + d[2] > blen ? -1 : d[2];
 }
+setLength(DataView, 1);
 var DVP = DataView.prototype;
 function dv(o, what) { var d = dvOf(o); if (d === undefined) throw new TypeError(what + ' called on incompatible receiver'); return d; }
 getter(DVP, 'buffer', function () { return dv(this, 'DataView.prototype.buffer')[0]; });
@@ -2166,6 +2183,7 @@ function arrayThis(t) {
 // (an object `this` and a uint32 length, as from an array, without the
 // calls of arrayThis and toLength)
 hide(AP, 'forEach', setLength(function forEach(f, t) {
+  'use strict';
   var o = typeof this === 'object' && this !== null ? this : arrayThis(this), n = o.length;
   if ((n >>> 0) !== n) n = toLength(n);
   if (typeof f !== 'function') throw new TypeError('callback is not a function');
@@ -2175,6 +2193,7 @@ hide(AP, 'forEach', setLength(function forEach(f, t) {
   else for (var i = 0; i < n; i++) if (i in o) fcall.call(f, t, o[i], i, o);
 }, 1));
 hide(AP, 'map', setLength(function map(f, t) {
+  'use strict';
   var o = typeof this === 'object' && this !== null ? this : arrayThis(this), n = o.length;
   if ((n >>> 0) !== n) n = toLength(n);
   if (typeof f !== 'function') throw new TypeError('callback is not a function');
@@ -2206,8 +2225,11 @@ hide(Array, 'from', setLength(function from(items, mapFn, thisArg) {
     if (!isCallable(iter)) throw new TypeError('Symbol.iterator is not a function');
     A = ctor ? new C() : [];
     var it = iter.call(items);
+    if (!isObject(it)) throw new TypeError('Result of the Symbol.iterator method is not an object');
+    var next = it.next;
     for (;;) {
-      var r = it.next();
+      var r = next.call(it);
+      if (!isObject(r)) throw new TypeError('Iterator result ' + String(r) + ' is not an object');
       if (r.done) break;
       var v = r.value;
       if (mapFn) {
@@ -2296,6 +2318,8 @@ hide(Array, 'of', function of() {
 });
 
 var RP = RegExp.prototype, SP = String.prototype;
+var rxPlain = globalThis.__rxPlain; delete globalThis.__rxPlain;
+hide(SP, 'trimLeft', SP.trimStart); hide(SP, 'trimRight', SP.trimEnd);
 function named0(f, n) { return defineProperty(f, 'name', { value: n, configurable: true }); }
 var sMatch = SP.match, sReplace = SP.replace, sSearch = SP.search, sSplit = SP.split, sMatchAll = SP.matchAll, sReplaceAll = SP.replaceAll;
 function needRegExp(r, what) { if (!isObject(r)) throw new TypeError('RegExp.prototype[' + what + '] called on incompatible receiver'); }
@@ -2442,10 +2466,13 @@ function symMethod(sym, name, f) {
 }
 // as the specification writes them, on any object (String.prototype's
 // methods take the native path for a plain RegExp themselves)
-symMethod(Symbol.match, 'match', function (s) { 'use strict'; needRegExp(this, 'Symbol.match'); return genMatch(this, String(s)); });
-symMethod(Symbol.replace, 'replace', function (s, r) { 'use strict'; needRegExp(this, 'Symbol.replace'); return genReplace(this, String(s), r); });
-symMethod(Symbol.search, 'search', function (s) { 'use strict'; needRegExp(this, 'Symbol.search'); return genSearch(this, String(s)); });
-symMethod(Symbol.split, 'split', function (s, lim) { 'use strict'; needRegExp(this, 'Symbol.split'); return genSplit(this, String(s), lim); });
+hide(RP, Symbol.match, fastWrap(sMatch, function (s) { 'use strict'; needRegExp(this, 'Symbol.match'); return genMatch(this, String(s)); }, '[Symbol.match]', 1, true));
+hide(RP, Symbol.replace, fastWrap(sReplace, function (s, r) { 'use strict'; needRegExp(this, 'Symbol.replace'); return genReplace(this, String(s), r); }, '[Symbol.replace]', 2, true));
+hide(RP, Symbol.search, fastWrap(sSearch, function (s) { 'use strict'; needRegExp(this, 'Symbol.search'); return genSearch(this, String(s)); }, '[Symbol.search]', 1, true));
+hide(RP, Symbol.split, fastWrap(sSplit, function (s, lim) {
+  needRegExp(this, 'Symbol.split');
+  return genSplit(this, String(s), lim);
+}, '[Symbol.split]', 2, true));
 var RSIP = create(getPrototypeOf(getPrototypeOf([][Symbol.iterator]()))), rsiState = new WeakMap();
 defineProperty(RSIP, Symbol.toStringTag, { value: 'RegExp String Iterator', writable: false, enumerable: false, configurable: true });
 hide(RSIP, 'next', function next() {
@@ -2490,12 +2517,18 @@ hide(SP, 'matchAll', setLength(named0(function matchAll(x) {
   var f = function (x, y) {
     'use strict';
     if (this === undefined || this === null) throw new TypeError('String.prototype.' + name + ' called on null or undefined');
-    if (isObject(x) && !(x instanceof RegExp && getPrototypeOf(x) === RP)) {
+    if (isObject(x) && (name === 'search' || !rxPlain(x))) {
+      if (name === 'replaceAll' && isRegExpLike(x)) {
+        var fl = x.flags;
+        if (fl === undefined || fl === null) throw new TypeError('The flags of a RegExp passed to replaceAll must not be null or undefined');
+        if (String(fl).indexOf('g') < 0) throw new TypeError('replaceAll must be called with a global RegExp');
+      }
       var m = x[name === 'replaceAll' ? Symbol.replace : sym];
       if (m !== undefined && m !== null) {
-        if (name === 'replaceAll' && isObject(x) && x instanceof RegExp && String(x.flags).indexOf('g') < 0) throw new TypeError('replaceAll must be called with a global RegExp');
         return m.call(x, this, y);
       }
+      // no method: its text, a RegExp's too
+      return nat.call(String(this), String(x), y);
     }
     return nat.call(this, x, y);
   };
@@ -2562,24 +2595,6 @@ hide(AP, 'includes', setLength(function includes(x, from) {
   for (var i = relIndex(from, n, 0); i < n; i++) { var v = O[i]; if (v === x || (v !== v && x !== x)) return true; }
   return false;
 }, 1));
-var nativeFlags = gopd(RP, 'flags').get;
-var flagNames = [['hasIndices', 'd'], ['global', 'g'], ['ignoreCase', 'i'], ['multiline', 'm'], ['dotAll', 's'], ['unicode', 'u'], ['unicodeSets', 'v'], ['sticky', 'y']];
-flagNames.forEach(function (e) {
-  if (gopd(RP, e[0]) !== undefined) return;
-  getter(RP, e[0], function () {
-    'use strict';
-    if (this === RP) return undefined;
-    if (!isRegExpObj(this)) throw new TypeError('RegExp.prototype.' + e[0] + ' getter called on non-RegExp');
-    return sIndexOf.call(String(nativeFlags.call(this)), e[1]) >= 0;
-  });
-});
-getter(RP, 'flags', function () {
-  'use strict';
-  if (!isObject(this)) throw new TypeError('RegExp.prototype.flags getter called on non-object');
-  var r = '';
-  for (var i = 0; i < flagNames.length; i++) if (this[flagNames[i][0]]) r += flagNames[i][1];
-  return r;
-});
 hide(RegExp, 'escape', function escape(s) {
   if (typeof s !== 'string') throw new TypeError('RegExp.escape requires a string');
   var out = '';
@@ -2595,15 +2610,6 @@ hide(RegExp, 'escape', function escape(s) {
     out += c;
   }
   return out;
-});
-var reSplit = RP[Symbol.split];
-hide(RP, Symbol.split, function (s, lim) {
-  needRegExp(this, 'Symbol.split');
-  if (!isRegExpObj(this)) return genSplit(this, String(s), lim);
-  var C = speciesOf(this, RegExp);
-  var rx = this;
-  if (C !== RegExp) rx = new C(this, String(this.flags));
-  return sSplit.call(String(s), rx instanceof RegExp ? rx : this, lim);
 });
 ['__defineGetter__', '__defineSetter__', '__lookupGetter__', '__lookupSetter__'].forEach(function (name) {
   var nat = OP[name];
