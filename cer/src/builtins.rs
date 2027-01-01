@@ -4970,6 +4970,10 @@ impl Vm {
                 return Val::Undef();
             }
             let req = if args.is_empty() { String::new() } else { self.to_string(&args[0]) };
+            if let Some(f) = &self.host_sync_fn {
+                let answer = f(req);
+                return self.string_val(answer);
+            }
             let answer = self.host_sync.call(&req);
             return self.string_val(answer);
         }
