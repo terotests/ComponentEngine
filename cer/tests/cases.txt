@@ -1351,3 +1351,41 @@ r.push(s.length, u.length, __utf8Decode(u) === s, __utf8Decode(new Uint8Array([9
 r.join(' ')
 ----
 25185,25699 1633837924 195,164,226,130,172,240,159,152,128,239,191,189 540000 840000 true a�b undefined
+
+==== js a string built by += while its earlier values are kept
+(function(){ var s='0123456789012345678901234567890123456789', keep=[], i; for(i=0;i<300;i++){ if(i%50===0) keep.push(s); s+='ab'+i } var p=s+'X', q=s+'YZ'; return [s.length, keep.map(function(k){return k.length+k.slice(-4)}).join(), p.length, p.slice(-3), q.slice(-4), keep[1]===keep[1]+'', keep[2]===keep[3], keep[3].charCodeAt(100), s.indexOf(keep[5])].join('|') })()
+----
+1430|406789,230ab49,430ab99,680b149,930b199,1180b249|1431|99X|99YZ|true|false|49|0
+
+==== js += on text past ASCII, a number, and object keys from such strings
+(function(){ var a='é'.repeat(40), b=a; a+='ö'; a+=1; a+=-2.5; var m={}; m[b]=1; m[a]=2; return [b.length, a.length, a.slice(-6), m[b], m['é'.repeat(40)], m[b+'ö1-2.5'], typeof a===typeof b, a.charCodeAt(40)].join() })()
+----
+40,46,ö1-2.5,1,1,2,true,246
+
+==== js many appends with prefixes kept across a collection
+(function(){ var s='', t=[]; for (var i=0;i<20000;i++){ s+='x'; if(i%4000===0) t.push(s) } for (i=0;i<20000;i++) ({a:'g'+i}); return s.length+','+t.map(function(x){return x.length}).join()+','+(t[2]==='x'.repeat(8001)) })()
+----
+20000,1,4001,8001,12001,16001,true
+
+==== js the lexer: a / after ) and keywords, numbers, templates, escapes
+(function(){ var n=0, o={'if':1}; if (n) /a\)/.test(''); while (n) /b\(/; for (;n;) /c]/; var r=(1)/2/1, q=[4][0]/2/1, z=n++/1; return [r,q,z,o.if/1, 1?.5:2, `${`}${1/1}`}/`, '\u{61}\x62\143', /^[/]\/$/.test('//'), 0x1F, 0b11, 1_000, .5, 1e3, a\u0062c=7].join() ; var abc; var a; })()
+----
+0.5,2,0,1,0.5,}1/,abc,true,31,3,1000,0.5,1000,7
+
+==== js the lexer: what it cannot read is a SyntaxError
+['a\nb"c', "1 2 @", '"abc', '/x', '`a${1', '1a', '0x', 'a \\ b', '/* x', '#1'].map(function(s){ try { new Function(s); return 'ok' } catch (e) { return e.name } }).join()
+----
+SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError
+
+==== js case mapping, replace, affixes, trim, a text read from its end, sites of many shapes, plain calls
+var o=[];
+o.push('aZ9 é'.toUpperCase(),'ABC[z'.toLowerCase(),'ÀB'.toLowerCase(),'ß'.toUpperCase(),''.toUpperCase()==='');
+o.push('a.b.a'.replace('a','x'),'a.b.a'.replaceAll('a','é'),'aaa'.replaceAll('a','$&b'),'abc'.replace('','-'),'äxä'.replaceAll('x',''));
+o.push('abc'.startsWith('ab'),'abc'.endsWith('bc'),'a'.endsWith('abc'),'éa'.endsWith('a'),'abcab'.lastIndexOf('ab'),'abcab'.lastIndexOf('ab',2),'abc'.lastIndexOf(''),'ab'.lastIndexOf('abc'));
+o.push(' \tx '.trim()+'|','\u00a0x\u2003'.trim()+'|',JSON.stringify(['a\\b','"','\u0001','ok']));
+var t='',i; for(i=0;i<80;i++) t+='word'+i+' é '; var n=0,m; while((m=/^(\S+|\s+)/.exec(t))){ n+=m[0].length; t=t.slice(m[0].length); } o.push(n);
+function P(v){ this['k'+v]=0; this.q=v; } var s=0; for(i=0;i<300;i++){ var p=new P(i%9); s+=p.q; if(i%50===0) Object.defineProperty(p,'q',{get:function(){return 100;}}); s+=p.q; } o.push(s);
+function f(a,b,c){ var d; return [a,b,c,d].join(); } o.push(f(1),f(1,2,3,4)); function g(){ return typeof this; } o.push(g.call(1));
+o.join(';')
+----
+AZ9 É;abc[z;àb;SS;true;x.b.a;é.b.é;ababab;-abc;ää;true;true;false;true;3;0;3;-1;x|;x|;["a\\b","\"","\u0001","ok"];710;2961;1,,,;1,2,3,;object

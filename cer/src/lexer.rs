@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Tokens of a script. The whole source is read at once; whether a `/`
+//! Tokens of a script, read one at a time; whether a `/`
 //! starts a regular expression or divides is decided from the token before
 //! it, as a parser would.
 
@@ -31,14 +31,15 @@ pub struct Tok {
     /// where the token starts and ends in the source (chars)
     pub start: int,
     pub end: int,
-    /// (cerxes: a punctuator's index; always -1 here)
+    /// a punctuator's index (Lexer.punct_text) when the lexer is `lean`:
+    /// its text is then left empty; -1 otherwise
     pub punct: int,
 }
 
 impl Lexer {
-    /// (cerxes: punctuator `ki`'s text; no punctuator has an index here)
-    pub fn punct_text(&self, _ki: int) -> String {
-        String::new()
+    /// Punctuator `ki`'s text (Tok.punct).
+    pub fn punct_text(&self, ki: int) -> String {
+        self.puncts[ki as usize].clone()
     }
 }
 
@@ -87,69 +88,122 @@ pub fn lexer_for(src: &str, _jsx: bool, _factory: &str, _fragment: &str) -> Lexe
 pub struct Lexer {
     /// the tokens' extras (Tok.x)
     pub xs: Vec<TokX>,
-    src: Vec<char>,
+    /// the source's characters, as numbers (a `char` is a string in C++ and
+    /// JavaScript, one for each character)
+    src: Vec<i32>,
     pos: int,
     line: int,
     pub error: String,
-    /// next_tok's tokens (CEr reads them all at once) and the next one
-    buf: Vec<Tok>,
-    bi: int,
-    filled: bool,
+    /// what the previous token allows a `/` to be
+    regex_ok: bool,
+    /// the previous token is `if`, `while`, `for` or `with`
+    kw: bool,
+    /// the open parentheses: whether each follows `if`, `while`, `for` or
+    /// `with`, after whose `)` a `/` starts a regular expression
+    parens: Vec<bool>,
+    /// the punctuators (puncts)
+    puncts: Vec<String>,
+    /// per ASCII character, the punctuators that start with it: the first's
+    /// index + 1 (0 none), and per punctuator the next one's
+    punct_head: Vec<i32>,
+    punct_next: Vec<i32>,
     /// where a host's compile began (CErXes' lexer checks the stack from
     /// it; this one reads a substitution as text and does not recurse)
     pub sp0: int,
-    /// (cerxes: punctuators by index, without text)
+    /// punctuators by index (Tok.punct), without text
     pub lean: bool,
 }
 
 /// The next token (pcomp reads them one at a time); after the last, or
 /// after an error (`error`), T_EOF.
 pub fn next_tok(lx: &mut Lexer) -> Tok {
-    if !lx.filled {
-        lx.buf = lx.tokenize();
-        lx.filled = true;
-        lx.bi = 0;
-    }
-    if lx.bi < lx.buf.len() as int {
-        let t = &lx.buf[lx.bi as usize];
-        let mut c = Tok::new(t.kind, t.line, t.nl);
-        c.text = t.text.clone();
-        c.num = t.num;
-        c.x = t.x;
-        c.escaped = t.escaped;
-        c.start = t.start;
-        c.end = t.end;
-        lx.bi += 1;
-        return c;
-    }
-    Tok::new(T_EOF, lx.line, true)
+    lx.read_tok()
 }
 
-fn is_id_start(c: char) -> bool {
+/// A string's characters as numbers.
+#[ranger::target(cpp)]
+fn codes_of(s: &str) -> Vec<i32> {
+    let v: Vec<i32> = ranger::native!(
+        rust: Vec::new(),
+        cpp: "r_to_chars({s})",
+    );
+    v
+}
+
+#[ranger::target(rust, es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
+fn codes_of(s: &str) -> Vec<i32> {
+    let mut v: Vec<i32> = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        v.push(c as i32);
+    }
+    v
+}
+
+/// id_wide of a character past ASCII given by its code.
+fn char_wide(c: int, start: bool) -> bool {
+    match char::from_u32(c as u32) {
+        Some(ch) => crate::regex::id_wide(ch, start),
+        None => false,
+    }
+}
+
+fn wide_space(c: int) -> bool {
+    match char::from_u32(c as u32) {
+        Some(ch) => ch.is_whitespace(),
+        None => false,
+    }
+}
+
+fn is_id_start(c: int) -> bool {
     if (c as int) < 128 {
-        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$';
+        return (c >= b'a' as int && c <= b'z' as int) || (c >= b'A' as int && c <= b'Z' as int) || c == b'_' as int || c == b'$' as int;
     }
-    crate::regex::id_wide(c, true)
+    char_wide(c, true)
 }
 
-fn is_id_part(c: char) -> bool {
+fn is_id_part(c: int) -> bool {
     if (c as int) < 128 {
-        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$';
+        return (c >= b'a' as int && c <= b'z' as int) || (c >= b'A' as int && c <= b'Z' as int) || (c >= b'0' as int && c <= b'9' as int) || c == b'_' as int || c == b'$' as int;
     }
-    c == '\u{200c}' || c == '\u{200d}' || crate::regex::id_wide(c, false)
+    c == 0x200c || c == 0x200d || char_wide(c, false)
 }
 
-fn hex_val(c: char) -> int {
-    if c >= '0' && c <= '9' {
+fn is_digit(c: int) -> bool {
+    c >= b'0' as int && c <= b'9' as int
+}
+
+fn hex_val(c: int) -> int {
+    if c >= b'0' as int && c <= b'9' as int {
         return (c as int) - 48;
     }
-    if c >= 'a' && c <= 'f' {
+    if c >= b'a' as int && c <= b'f' as int {
         return (c as int) - 87;
     }
-    if c >= 'A' && c <= 'F' {
+    if c >= b'A' as int && c <= b'F' as int {
         return (c as int) - 55;
     }
     -1
+}
+
+/// Where the punctuators of one character start in `puncts`.
+const PUNCT_ONE: usize = 33;
+
+/// The ASCII characters [from, to) of `v` as text.
+#[ranger::target(cpp)]
+fn ascii_text(v: &Vec<i32>, from: int, to: int) -> String {
+    let r: String = ranger::native!(rust: String::new(), cpp: "std::string({v}.begin() + {from}, {v}.begin() + {to})");
+    r
+}
+
+#[ranger::target(rust, es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
+fn ascii_text(v: &Vec<i32>, from: int, to: int) -> String {
+    let mut s = String::new();
+    let mut i = from;
+    while i < to {
+        jsstr::push_cp(&mut s, v[i as usize] as int);
+        i += 1;
+    }
+    s
 }
 
 /// Punctuators, longest first so the scan takes the longest match.
@@ -192,24 +246,25 @@ pub fn push_code_point(out: &mut String, cp: int) {
 
 impl Lexer {
     pub fn new(src: &str) -> Lexer {
-        let mut lx = Lexer { xs: Vec::new(), src: src.chars().collect::<Vec<char>>(), pos: 0, line: 1, error: String::new(), buf: Vec::new(), bi: 0, filled: false, sp0: 0, lean: false };
+        let mut lx = Lexer { xs: Vec::new(), src: codes_of(src), pos: 0, line: 1, error: String::new(), regex_ok: true, kw: false, parens: Vec::new(), puncts: puncts(), punct_head: Vec::new(), punct_next: Vec::new(), sp0: 0, lean: false };
+        lx.index_puncts();
         // a hashbang line at the very start is a comment
-        if lx.src.len() >= 2 && lx.src[0] == '#' && lx.src[1] == '!' {
-            while (lx.pos as usize) < lx.src.len() && lx.src[lx.pos as usize] != '\n' && lx.src[lx.pos as usize] != '\r' {
+        if lx.src.len() >= 2 && lx.src[0] as int == b'#' as int && lx.src[1] as int == b'!' as int {
+            while (lx.pos as usize) < lx.src.len() && lx.src[lx.pos as usize] as int != b'\n' as int && lx.src[lx.pos as usize] as int != b'\r' as int {
                 lx.pos += 1;
             }
         }
         lx
     }
 
-    fn at(&self, i: int) -> char {
+    fn at(&self, i: int) -> int {
         if i < 0 || i >= self.src.len() as int {
-            return '\0';
+            return 0;
         }
-        self.src[i as usize]
+        self.src[i as usize] as int
     }
 
-    fn cur(&self) -> char {
+    fn cur(&self) -> int {
         self.at(self.pos)
     }
 
@@ -225,28 +280,28 @@ impl Lexer {
         let n = self.src.len() as int;
         while self.pos < n {
             let c = self.cur();
-            if c == '\n' || c == '\r' || c == '\u{2028}' || c == '\u{2029}' {
+            if c == b'\n' as int || c == b'\r' as int || c == 0x2028 || c == 0x2029 {
                 nl = true;
-                if c == '\n' {
+                if c == b'\n' as int {
                     self.line += 1;
                 }
                 self.pos += 1;
-            } else if c == ' ' || c == '\t' || c == '\u{b}' || c == '\u{c}' || c == '\u{a0}' || c == '\u{feff}' || (c as int > 127 && c.is_whitespace()) {
+            } else if c == b' ' as int || c == b'\t' as int || c == 0xb || c == 0xc || c == 0xa0 || c == 0xfeff || (c > 127 && wide_space(c)) {
                 self.pos += 1;
-            } else if c == '/' && self.at(self.pos + 1) == '/' {
-                while self.pos < n && self.cur() != '\n' && self.cur() != '\r' {
+            } else if c == b'/' as int && self.at(self.pos + 1) == b'/' as int {
+                while self.pos < n && self.cur() != b'\n' as int && self.cur() != b'\r' as int {
                     self.pos += 1;
                 }
-            } else if c == '/' && self.at(self.pos + 1) == '*' {
+            } else if c == b'/' as int && self.at(self.pos + 1) == b'*' as int {
                 self.pos += 2;
                 let mut closed = false;
                 while self.pos < n {
-                    if self.cur() == '*' && self.at(self.pos + 1) == '/' {
+                    if self.cur() == b'*' as int && self.at(self.pos + 1) == b'/' as int {
                         self.pos += 2;
                         closed = true;
                         break;
                     }
-                    if self.cur() == '\n' {
+                    if self.cur() == b'\n' as int {
                         nl = true;
                         self.line += 1;
                     }
@@ -255,9 +310,9 @@ impl Lexer {
                 if !closed {
                     self.fail("unterminated comment");
                 }
-            } else if (c == '<' && self.at(self.pos + 1) == '!' && self.at(self.pos + 2) == '-' && self.at(self.pos + 3) == '-') || (nl && c == '-' && self.at(self.pos + 1) == '-' && self.at(self.pos + 2) == '>') {
+            } else if (c == b'<' as int && self.at(self.pos + 1) == b'!' as int && self.at(self.pos + 2) == b'-' as int && self.at(self.pos + 3) == b'-' as int) || (nl && c == b'-' as int && self.at(self.pos + 1) == b'-' as int && self.at(self.pos + 2) == b'>' as int) {
                 // an HTML-like comment, as a script allows
-                while self.pos < n && self.cur() != '\n' {
+                while self.pos < n && self.cur() != b'\n' as int {
                     self.pos += 1;
                 }
             } else {
@@ -269,153 +324,153 @@ impl Lexer {
 
     pub fn tokenize(&mut self) -> Vec<Tok> {
         let mut toks: Vec<Tok> = Vec::new();
-        let ps = puncts();
-        let n = self.src.len() as int;
-        // what the previous token allows a `/` to be
-        let mut regex_ok = true;
-        // the open parentheses: whether each follows `if`, `while`, `for` or
-        // `with`, after whose `)` a `/` starts a regular expression
-        let mut parens: Vec<bool> = Vec::new();
-        let mut start: int = 0;
         loop {
-            // the token read last ends here
-            let tn = toks.len();
-            if tn > 0 && toks[tn - 1].end < 0 {
-                toks[tn - 1].start = start;
-                toks[tn - 1].end = self.pos;
-            }
-            let nl = self.skip_space();
-            start = self.pos;
-            if !self.error.is_empty() {
+            let t = self.read_tok();
+            let k = t.kind;
+            if k == T_EOF && !self.error.is_empty() {
                 break;
             }
-            if self.pos >= n {
-                grow_toks(&mut toks);
-                toks.push(Tok::new(T_EOF, self.line, true));
-                break;
-            }
-            let c = self.cur();
-            let line = self.line;
-            if is_id_start(c) || c == '\\' {
-                let mut t = Tok::new(T_IDENT, line, nl);
-                t.text = self.read_ident(&mut t.escaped);
-                regex_ok = regex_after_word(t.text.as_str()) && !t.escaped;
-                grow_toks(&mut toks);
-                toks.push(t);
-                continue;
-            }
-            if c == '#' && (is_id_start(self.at(self.pos + 1)) || self.at(self.pos + 1) == '\\') {
-                self.pos += 1;
-                let mut t = Tok::new(T_PRIVATE, line, nl);
-                t.text = self.read_ident(&mut t.escaped);
-                regex_ok = false;
-                grow_toks(&mut toks);
-                toks.push(t);
-                continue;
-            }
-            if (c >= '0' && c <= '9') || (c == '.' && self.at(self.pos + 1) >= '0' && self.at(self.pos + 1) <= '9') {
-                let mut t = Tok::new(T_NUM, line, nl);
-                t.num = self.read_number(&mut t.text);
-                regex_ok = false;
-                grow_toks(&mut toks);
-                toks.push(t);
-                continue;
-            }
-            if c == '"' || c == '\'' {
-                let mut t = Tok::new(T_STR, line, nl);
-                t.text = self.read_string(c, &mut t.escaped);
-                regex_ok = false;
-                grow_toks(&mut toks);
-                toks.push(t);
-                continue;
-            }
-            if c == '`' {
-                let mut t = Tok::new(T_TEMPLATE, line, nl);
-                self.read_template(&mut t);
-                regex_ok = false;
-                grow_toks(&mut toks);
-                toks.push(t);
-                continue;
-            }
-            if c == '/' && regex_ok {
-                let mut t = Tok::new(T_REGEX, line, nl);
-                self.read_regex(&mut t);
-                regex_ok = false;
-                grow_toks(&mut toks);
-                toks.push(t);
-                continue;
-            }
-            let mut found = false;
-            let c0 = c as int;
-            for p in ps.iter() {
-                // punctuators are ASCII: compare bytes, first byte first
-                // (jsstr::byte_at, jsstr::size: in JavaScript as_bytes is an
-                // encoding of p, for each punctuator at each token)
-                if jsstr::byte_at(p.as_str(), 0) != c0 {
-                    continue;
-                }
-                let plen = jsstr::size(p.as_str());
-                let mut ok = true;
-                let mut k: int = 1;
-                while k < plen {
-                    if (self.at(self.pos + k) as int) != jsstr::byte_at(p.as_str(), k) {
-                        ok = false;
-                        break;
-                    }
-                    k += 1;
-                }
-                // `?.` followed by a digit is `?` and a number
-                if ok && p.as_str() == "?." {
-                    let d = self.at(self.pos + 2);
-                    if d >= '0' && d <= '9' {
-                        ok = false;
-                    }
-                }
-                if ok {
-                    let mut t = Tok::new(T_PUNCT, line, nl);
-                    t.text = p.clone();
-                    self.pos += plen;
-                    let s = p.as_str();
-                    regex_ok = !(s == ")" || s == "]" || s == "}" || s == "++" || s == "--");
-                    if s == "}" {
-                        regex_ok = true;
-                    }
-                    if s == "(" {
-                        let k = toks.len();
-                        let mut keyword = false;
-                        if k > 0 && toks[k - 1].kind == T_IDENT && !toks[k - 1].escaped {
-                            let w = toks[k - 1].text.as_str();
-                            keyword = w == "if" || w == "while" || w == "for" || w == "with";
-                        }
-                        parens.push(keyword);
-                    } else if s == ")" && !parens.is_empty() {
-                        // `if (…) /re/.test(s)`: the condition's `)`
-                        if parens[parens.len() - 1] {
-                            regex_ok = true;
-                        }
-                        parens.pop();
-                    }
-                    grow_toks(&mut toks);
-                toks.push(t);
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                self.fail(format!("unexpected character '{}'", c).as_str());
+            grow_toks(&mut toks);
+            toks.push(t);
+            if k == T_EOF {
                 break;
             }
         }
         toks
     }
 
+    /// The next token; T_EOF at the end of the source and after an error
+    /// (`error`).
+    fn read_tok(&mut self) -> Tok {
+        let nl = self.skip_space();
+        let start = self.pos;
+        if !self.error.is_empty() || self.pos >= self.src.len() as int {
+            return Tok::new(T_EOF, self.line, true);
+        }
+        let c = self.cur();
+        let line = self.line;
+        let after_kw = self.kw;
+        self.kw = false;
+        let mut t = Tok::new(T_IDENT, line, nl);
+        t.start = start;
+        if is_id_start(c) || c == b'\\' as int {
+            t.text = self.read_ident(&mut t.escaped);
+            let w = t.text.as_str();
+            self.regex_ok = !t.escaped && regex_after_word(w);
+            self.kw = !t.escaped && (w == "if" || w == "while" || w == "for" || w == "with");
+        } else if c == b'#' as int && (is_id_start(self.at(self.pos + 1)) || self.at(self.pos + 1) == b'\\' as int) {
+            self.pos += 1;
+            t.kind = T_PRIVATE;
+            t.text = self.read_ident(&mut t.escaped);
+            self.regex_ok = false;
+        } else if is_digit(c) || (c == b'.' as int && is_digit(self.at(self.pos + 1))) {
+            t.kind = T_NUM;
+            t.num = self.read_number(&mut t.text);
+            self.regex_ok = false;
+        } else if c == b'"' as int || c == b'\'' as int {
+            t.kind = T_STR;
+            t.text = self.read_string(c, &mut t.escaped);
+            self.regex_ok = false;
+        } else if c == b'`' as int {
+            t.kind = T_TEMPLATE;
+            self.read_template(&mut t);
+            self.regex_ok = false;
+        } else if c == b'/' as int && self.regex_ok {
+            t.kind = T_REGEX;
+            self.read_regex(&mut t);
+            self.regex_ok = false;
+        } else {
+            let k = self.find_punct(c);
+            if k < 0 {
+                self.fail(format!("unexpected character '{}'", self.char_text(c)).as_str());
+                return Tok::new(T_EOF, self.line, true);
+            }
+            t.kind = T_PUNCT;
+            let c2 = self.at(self.pos + 1);
+            let n = jsstr::size(self.puncts[k as usize].as_str());
+            self.pos += n;
+            if self.lean {
+                t.punct = k;
+            } else {
+                t.text = self.puncts[k as usize].clone();
+            }
+            // after `)`, `]`, `++` and `--` a `/` divides
+            self.regex_ok = !((n == 1 && (c == b')' as int || c == b']' as int)) || (n == 2 && c == c2 && (c == b'+' as int || c == b'-' as int)));
+            if c == b'(' as int {
+                self.parens.push(after_kw);
+            } else if c == b')' as int && !self.parens.is_empty() {
+                // `if (…) /re/.test(s)`: the condition's `)`
+                if self.parens[self.parens.len() - 1] {
+                    self.regex_ok = true;
+                }
+                self.parens.pop();
+            }
+        }
+        t.end = self.pos;
+        t
+    }
+
+    /// A character's text, for a message.
+    fn char_text(&self, c: int) -> String {
+        let mut s = String::new();
+        jsstr::push_cp(&mut s, c);
+        s
+    }
+
+    /// The index in `puncts` of the longest punctuator here, which starts
+    /// with c; -1 when there is none.
+    fn find_punct(&self, c: int) -> int {
+        let c1 = self.at(self.pos + 1);
+        let c2 = self.at(self.pos + 2);
+        // most are one character, and the next one is none of these
+        let more = c1 == b'=' as int || c1 == b'>' as int || c1 == b'<' as int || c1 == b'.' as int || c1 == b'*' as int || c1 == b'&' as int || c1 == b'|' as int || c1 == b'?' as int || c1 == b'+' as int || c1 == b'-' as int;
+        if c >= 128 {
+            return -1;
+        }
+        let mut k = self.punct_head[c as usize] as int - 1;
+        while k >= 0 {
+            if more || k >= PUNCT_ONE as int {
+                let p = self.puncts[k as usize].as_str();
+                let n = jsstr::size(p);
+                // (punctuators are ASCII)
+                let ok = (n < 2 || jsstr::byte_at(p, 1) == c1) && (n < 3 || jsstr::byte_at(p, 2) == c2) && (n < 4 || jsstr::byte_at(p, 3) == self.at(self.pos + 3));
+                // `?.` followed by a digit is `?` and a number
+                if ok && !(n == 2 && c == b'?' as int && c1 == b'.' as int && is_digit(c2)) {
+                    return k;
+                }
+            }
+            k = self.punct_next[k as usize] as int - 1;
+        }
+        -1
+    }
+
+    /// punct_head and punct_next from `puncts`, in its order.
+    fn index_puncts(&mut self) {
+        let mut i: usize = 0;
+        while i < 128 {
+            self.punct_head.push(0);
+            i += 1;
+        }
+        i = 0;
+        while i < self.puncts.len() {
+            self.punct_next.push(0);
+            i += 1;
+        }
+        while i > 0 {
+            i -= 1;
+            let c = jsstr::byte_at(self.puncts[i].as_str(), 0) as usize;
+            self.punct_next[i] = self.punct_head[c];
+            self.punct_head[c] = (i + 1) as i32;
+        }
+    }
+
     fn read_unicode_escape(&mut self) -> int {
         // after `\u`
-        if self.cur() == '{' {
+        if self.cur() == b'{' as int {
             self.pos += 1;
             let mut v: int = 0;
             let mut digits = 0;
-            while self.cur() != '}' {
+            while self.cur() != b'}' as int {
                 let h = hex_val(self.cur());
                 if h < 0 {
                     self.fail("bad unicode escape");
@@ -447,18 +502,25 @@ impl Lexer {
     }
 
     fn read_ident(&mut self, escaped: &mut bool) -> String {
-        let mut s = String::new();
+        // most names are ASCII without an escape: one piece
+        let from = self.pos;
+        let mut to = from;
+        while self.at(to) < 128 && is_id_part(self.at(to)) {
+            to += 1;
+        }
+        let mut s = ascii_text(&self.src, from, to);
+        self.pos = to;
         loop {
             let c = self.cur();
-            if c == '\\' && self.at(self.pos + 1) == 'u' {
+            if c == b'\\' as int && self.at(self.pos + 1) == b'u' as int {
                 self.pos += 2;
                 let cp = self.read_unicode_escape();
                 let ok = match char::from_u32(cp as u32) {
-                    Some(ch) => {
+                    Some(_) => {
                         if s.is_empty() {
-                            is_id_start(ch)
+                            is_id_start(cp)
                         } else {
-                            is_id_part(ch)
+                            is_id_part(cp)
                         }
                     }
                     None => false,
@@ -471,7 +533,7 @@ impl Lexer {
                 continue;
             }
             if is_id_part(c) {
-                s.push(c);
+                jsstr::push_cp(&mut s, c);
                 self.pos += 1;
                 continue;
             }
@@ -490,10 +552,10 @@ impl Lexer {
         let start = self.pos;
         let c = self.cur();
         let nx = self.at(self.pos + 1);
-        if c == '0' && (nx == 'x' || nx == 'X' || nx == 'o' || nx == 'O' || nx == 'b' || nx == 'B') {
-            let base: double = if nx == 'x' || nx == 'X' {
+        if c == b'0' as int && (nx == b'x' as int || nx == b'X' as int || nx == b'o' as int || nx == b'O' as int || nx == b'b' as int || nx == b'B' as int) {
+            let base: double = if nx == b'x' as int || nx == b'X' as int {
                 16.0
-            } else if nx == 'o' || nx == 'O' {
+            } else if nx == b'o' as int || nx == b'O' as int {
                 8.0
             } else {
                 2.0
@@ -504,7 +566,7 @@ impl Lexer {
             let mut text = String::new();
             loop {
                 let d = self.cur();
-                if d == '_' {
+                if d == b'_' as int {
                     self.pos += 1;
                     continue;
                 }
@@ -513,11 +575,11 @@ impl Lexer {
                     break;
                 }
                 v = v * base + (h as double);
-                text.push(d);
+                jsstr::push_cp(&mut text, d);
                 digits += 1;
                 self.pos += 1;
             }
-            if self.cur() == 'n' {
+            if self.cur() == b'n' as int {
                 // a BigInt literal: its decimal text, marked
                 self.pos += 1;
                 let dec = crate::bigint::from_radix(text.as_str(), base as int);
@@ -530,11 +592,11 @@ impl Lexer {
             return v;
         }
         // legacy octal: 017
-        if c == '0' && nx >= '0' && nx <= '9' {
+        if c == b'0' as int && nx >= b'0' as int && nx <= b'9' as int {
             let mut k = self.pos + 1;
             let mut octal = true;
-            while self.at(k) >= '0' && self.at(k) <= '9' {
-                if self.at(k) >= '8' {
+            while self.at(k) >= b'0' as int && self.at(k) <= b'9' as int {
+                if self.at(k) >= b'8' as int {
                     octal = false;
                 }
                 k += 1;
@@ -542,7 +604,7 @@ impl Lexer {
             if octal {
                 let mut v: double = 0.0;
                 self.pos += 1;
-                while self.cur() >= '0' && self.cur() <= '7' {
+                while self.cur() >= b'0' as int && self.cur() <= b'7' as int {
                     v = v * 8.0 + (((self.cur() as int) - 48) as double);
                     self.pos += 1;
                 }
@@ -551,18 +613,18 @@ impl Lexer {
             }
         }
         // NonOctalDecimalIntegerLiteral (08, 09): legacy, not in strict code
-        let lead0 = c == '0' && nx >= '0' && nx <= '9';
+        let lead0 = c == b'0' as int && nx >= b'0' as int && nx <= b'9' as int;
         let mut text = String::new();
-        while (self.cur() >= '0' && self.cur() <= '9') || self.cur() == '_' {
-            if self.cur() != '_' {
-                text.push(self.cur());
+        while (self.cur() >= b'0' as int && self.cur() <= b'9' as int) || self.cur() == b'_' as int {
+            if self.cur() != b'_' as int {
+                jsstr::push_cp(&mut text, self.cur());
             }
             self.pos += 1;
         }
         if lead0 {
             raw.push_str("octal");
         }
-        if self.cur() == 'n' {
+        if self.cur() == b'n' as int {
             if lead0 {
                 self.fail("Invalid BigInt literal");
             }
@@ -573,27 +635,27 @@ impl Lexer {
             *raw = format!("n:{}", dec);
             return text.parse::<f64>().unwrap_or(0.0);
         }
-        if self.cur() == '.' {
+        if self.cur() == b'.' as int {
             text.push('.');
             self.pos += 1;
-            while (self.cur() >= '0' && self.cur() <= '9') || self.cur() == '_' {
-                if self.cur() != '_' {
-                    text.push(self.cur());
+            while (self.cur() >= b'0' as int && self.cur() <= b'9' as int) || self.cur() == b'_' as int {
+                if self.cur() != b'_' as int {
+                    jsstr::push_cp(&mut text, self.cur());
                 }
                 self.pos += 1;
             }
         }
-        if self.cur() == 'e' || self.cur() == 'E' {
+        if self.cur() == b'e' as int || self.cur() == b'E' as int {
             let save = self.pos;
             let mut exp = String::from("e");
             self.pos += 1;
-            if self.cur() == '+' || self.cur() == '-' {
-                exp.push(self.cur());
+            if self.cur() == b'+' as int || self.cur() == b'-' as int {
+                jsstr::push_cp(&mut exp, self.cur());
                 self.pos += 1;
             }
             let mut digits = 0;
-            while self.cur() >= '0' && self.cur() <= '9' {
-                exp.push(self.cur());
+            while self.cur() >= b'0' as int && self.cur() <= b'9' as int {
+                jsstr::push_cp(&mut exp, self.cur());
                 self.pos += 1;
                 digits += 1;
             }
@@ -616,7 +678,7 @@ impl Lexer {
 
     fn check_after_number(&mut self) {
         let c = self.cur();
-        if is_id_start(c) || (c >= '0' && c <= '9') {
+        if is_id_start(c) || (c >= b'0' as int && c <= b'9' as int) {
             self.fail("identifier starts immediately after numeric literal");
         }
     }
@@ -625,43 +687,43 @@ impl Lexer {
     fn read_escape(&mut self, out: &mut String, in_template: bool, octal: &mut bool) {
         let c = self.cur();
         self.pos += 1;
-        if c == 'n' {
+        if c == b'n' as int {
             out.push('\n');
-        } else if c == 't' {
+        } else if c == b't' as int {
             out.push('\t');
-        } else if c == 'r' {
+        } else if c == b'r' as int {
             out.push('\r');
-        } else if c == 'b' {
+        } else if c == b'b' as int {
             out.push('\u{8}');
-        } else if c == 'f' {
+        } else if c == b'f' as int {
             out.push('\u{c}');
-        } else if c == 'v' {
+        } else if c == b'v' as int {
             out.push('\u{b}');
-        } else if c == '0' && !(self.cur() >= '0' && self.cur() <= '9') {
+        } else if c == b'0' as int && !(self.cur() >= b'0' as int && self.cur() <= b'9' as int) {
             out.push('\0');
-        } else if c >= '0' && c <= '7' {
+        } else if c >= b'0' as int && c <= b'7' as int {
             if in_template {
                 self.fail("octal escape in template");
             }
             *octal = true;
             let mut v: int = (c as int) - 48;
-            if self.cur() >= '0' && self.cur() <= '7' {
+            if self.cur() >= b'0' as int && self.cur() <= b'7' as int {
                 v = v * 8 + ((self.cur() as int) - 48);
                 self.pos += 1;
-                if c <= '3' && self.cur() >= '0' && self.cur() <= '7' {
+                if c <= b'3' as int && self.cur() >= b'0' as int && self.cur() <= b'7' as int {
                     v = v * 8 + ((self.cur() as int) - 48);
                     self.pos += 1;
                 }
             }
             push_code_point(out, v);
-        } else if c == '8' || c == '9' {
+        } else if c == b'8' as int || c == b'9' as int {
             // NonOctalDecimalEscapeSequence: an error where octal ones are
             if in_template {
                 self.fail("octal escape in template");
             }
             *octal = true;
-            out.push(c);
-        } else if c == 'x' {
+            jsstr::push_cp(out, c);
+        } else if c == b'x' as int {
             let a = hex_val(self.cur());
             let b = hex_val(self.at(self.pos + 1));
             if a < 0 || b < 0 {
@@ -670,10 +732,10 @@ impl Lexer {
             }
             self.pos += 2;
             push_code_point(out, a * 16 + b);
-        } else if c == 'u' {
+        } else if c == b'u' as int {
             let mut cp = self.read_unicode_escape();
             // a surrogate pair written as two escapes
-            if cp >= 0xd800 && cp <= 0xdbff && self.cur() == '\\' && self.at(self.pos + 1) == 'u' {
+            if cp >= 0xd800 && cp <= 0xdbff && self.cur() == b'\\' as int && self.at(self.pos + 1) == b'u' as int {
                 let save = self.pos;
                 self.pos += 2;
                 let lo = self.read_unicode_escape();
@@ -684,19 +746,19 @@ impl Lexer {
                 }
             }
             push_code_point(out, cp);
-        } else if c == '\r' {
-            if self.cur() == '\n' {
+        } else if c == b'\r' as int {
+            if self.cur() == b'\n' as int {
                 self.pos += 1;
             }
             self.line += 1;
-        } else if c == '\n' || c == '\u{2028}' || c == '\u{2029}' {
+        } else if c == b'\n' as int || c == 0x2028 || c == 0x2029 {
             self.line += 1;
         } else {
-            out.push(c);
+            jsstr::push_cp(out, c);
         }
     }
 
-    fn read_string(&mut self, q: char, octal: &mut bool) -> String {
+    fn read_string(&mut self, q: int, octal: &mut bool) -> String {
         self.pos += 1;
         let mut s = String::new();
         let n = self.src.len() as int;
@@ -710,11 +772,11 @@ impl Lexer {
                 self.pos += 1;
                 break;
             }
-            if c == '\n' || c == '\r' {
+            if c == b'\n' as int || c == b'\r' as int {
                 self.fail("unterminated string");
                 break;
             }
-            if c == '\\' {
+            if c == b'\\' as int {
                 self.pos += 1;
                 self.read_escape(&mut s, false, octal);
                 continue;
@@ -723,7 +785,7 @@ impl Lexer {
             if (c as int) >= crate::jsstr::LONE {
                 push_code_point(&mut s, c as int);
             } else {
-                s.push(c);
+                jsstr::push_cp(&mut s, c);
             }
             self.pos += 1;
         }
@@ -735,14 +797,14 @@ impl Lexer {
         let mut out = String::new();
         let mut i = from;
         while i < to {
-            let c = self.src[i as usize];
-            if c == '\r' {
+            let c = self.src[i as usize] as int;
+            if c == b'\r' as int {
                 out.push('\n');
-                if i + 1 < to && self.src[(i + 1) as usize] == '\n' {
+                if i + 1 < to && self.src[(i + 1) as usize] as int == b'\n' as int {
                     i += 1;
                 }
             } else {
-                out.push(c);
+                jsstr::push_cp(&mut out, c);
             }
             i += 1;
         }
@@ -753,8 +815,8 @@ impl Lexer {
     /// cooked string is then undefined).
     fn template_escape(&mut self, out: &mut String) -> bool {
         let c = self.cur();
-        if c >= '0' && c <= '9' {
-            if c == '0' && !(self.at(self.pos + 1) >= '0' && self.at(self.pos + 1) <= '9') {
+        if c >= b'0' as int && c <= b'9' as int {
+            if c == b'0' as int && !(self.at(self.pos + 1) >= b'0' as int && self.at(self.pos + 1) <= b'9' as int) {
                 self.pos += 1;
                 out.push('\0');
                 return true;
@@ -762,14 +824,14 @@ impl Lexer {
             self.pos += 1;
             return false;
         }
-        if c == 'x' {
+        if c == b'x' as int {
             if hex_val(self.at(self.pos + 1)) < 0 || hex_val(self.at(self.pos + 2)) < 0 {
                 self.pos += 1;
                 return false;
             }
         }
-        if c == 'u' {
-            if self.at(self.pos + 1) == '{' {
+        if c == b'u' as int {
+            if self.at(self.pos + 1) == b'{' as int {
                 let mut i = self.pos + 2;
                 let mut v: int = 0;
                 let mut digits = 0;
@@ -781,7 +843,7 @@ impl Lexer {
                     digits += 1;
                     i += 1;
                 }
-                if digits == 0 || v > 0x10ffff || self.at(i) != '}' {
+                if digits == 0 || v > 0x10ffff || self.at(i) != b'}' as int {
                     self.pos += 1;
                     return false;
                 }
@@ -814,20 +876,20 @@ impl Lexer {
                 break;
             }
             let c = self.cur();
-            if c == '`' {
+            if c == b'`' as int {
                 let raw = self.raw_between(start, self.pos);
                 x.raws.push(raw);
                 self.pos += 1;
                 break;
             }
-            if c == '\\' {
+            if c == b'\\' as int {
                 self.pos += 1;
                 if !self.template_escape(&mut cur) {
                     ok = false;
                 }
                 continue;
             }
-            if c == '$' && self.at(self.pos + 1) == '{' {
+            if c == b'$' as int && self.at(self.pos + 1) == b'{' as int {
                 let raw = self.raw_between(start, self.pos);
                 x.raws.push(raw);
                 self.pos += 2;
@@ -846,20 +908,20 @@ impl Lexer {
                 start = self.pos;
                 continue;
             }
-            if c == '\r' {
+            if c == b'\r' as int {
                 // line terminators in a template are normalised to \n
                 cur.push('\n');
                 self.pos += 1;
-                if self.cur() == '\n' {
+                if self.cur() == b'\n' as int {
                     self.pos += 1;
                 }
                 self.line += 1;
                 continue;
             }
-            if c == '\n' {
+            if c == b'\n' as int {
                 self.line += 1;
             }
-            cur.push(c);
+            jsstr::push_cp(&mut cur, c);
             self.pos += 1;
         }
         x.parts.push(cur);
@@ -876,99 +938,99 @@ impl Lexer {
     fn copy_sub(&mut self, e: &mut String) -> bool {
         let n = self.src.len() as int;
         let mut depth = 1;
-        let mut prev = '\0';
+        let mut prev = 0;
         let mut word = String::new();
         while self.pos < n {
             let d = self.cur();
-            if d == '{' {
+            if d == b'{' as int {
                 depth += 1;
-            } else if d == '}' {
+            } else if d == b'}' as int {
                 depth -= 1;
                 if depth == 0 {
                     self.pos += 1;
                     return true;
                 }
-            } else if d == '"' || d == '\'' {
-                e.push(d);
+            } else if d == b'"' as int || d == b'\'' as int {
+                jsstr::push_cp(e, d);
                 self.pos += 1;
                 while self.pos < n {
                     let x = self.cur();
-                    e.push(x);
+                    jsstr::push_cp(e, x);
                     self.pos += 1;
-                    if x == '\\' {
-                        e.push(self.cur());
+                    if x == b'\\' as int {
+                        jsstr::push_cp(e, self.cur());
                         self.pos += 1;
                         continue;
                     }
-                    if x == d || x == '\n' {
+                    if x == d || x == b'\n' as int {
                         break;
                     }
                 }
                 prev = d;
                 word = String::new();
                 continue;
-            } else if d == '`' {
+            } else if d == b'`' as int {
                 self.copy_nested_template(e);
                 prev = d;
                 word = String::new();
                 continue;
-            } else if d == '/' && self.at(self.pos + 1) == '/' {
-                while self.pos < n && self.cur() != '\n' {
-                    e.push(self.cur());
+            } else if d == b'/' as int && self.at(self.pos + 1) == b'/' as int {
+                while self.pos < n && self.cur() != b'\n' as int {
+                    jsstr::push_cp(e, self.cur());
                     self.pos += 1;
                 }
                 continue;
-            } else if d == '/' && self.at(self.pos + 1) == '*' {
+            } else if d == b'/' as int && self.at(self.pos + 1) == b'*' as int {
                 e.push_str("/*");
                 self.pos += 2;
-                while self.pos < n && !(self.cur() == '*' && self.at(self.pos + 1) == '/') {
-                    if self.cur() == '\n' {
+                while self.pos < n && !(self.cur() == b'*' as int && self.at(self.pos + 1) == b'/' as int) {
+                    if self.cur() == b'\n' as int {
                         self.line += 1;
                     }
-                    e.push(self.cur());
+                    jsstr::push_cp(e, self.cur());
                     self.pos += 1;
                 }
                 e.push_str("*/");
                 self.pos += 2;
                 continue;
-            } else if d == '/' && Lexer::regex_may_follow(prev, &word) {
-                e.push(d);
+            } else if d == b'/' as int && Lexer::regex_may_follow(prev, &word) {
+                jsstr::push_cp(e, d);
                 self.pos += 1;
                 let mut class = false;
                 while self.pos < n {
                     let x = self.cur();
-                    if x == '\n' {
+                    if x == b'\n' as int {
                         break;
                     }
-                    e.push(x);
+                    jsstr::push_cp(e, x);
                     self.pos += 1;
-                    if x == '\\' {
-                        e.push(self.cur());
+                    if x == b'\\' as int {
+                        jsstr::push_cp(e, self.cur());
                         self.pos += 1;
                         continue;
                     }
-                    if x == '[' {
+                    if x == b'[' as int {
                         class = true;
-                    } else if x == ']' {
+                    } else if x == b']' as int {
                         class = false;
-                    } else if x == '/' && !class {
+                    } else if x == b'/' as int && !class {
                         break;
                     }
                 }
-                prev = 'a';
+                prev = b'a' as int;
                 word = String::new();
                 continue;
-            } else if d == '\n' {
+            } else if d == b'\n' as int {
                 self.line += 1;
             }
             if is_id_part(d) {
-                word.push(d);
+                jsstr::push_cp(&mut word, d);
                 prev = d;
-            } else if d != ' ' && d != '\t' && d != '\n' && d != '\r' {
+            } else if d != b' ' as int && d != b'\t' as int && d != b'\n' as int && d != b'\r' as int {
                 word = String::new();
                 prev = d;
             }
-            e.push(d);
+            jsstr::push_cp(e, d);
             self.pos += 1;
         }
         false
@@ -982,28 +1044,28 @@ impl Lexer {
         self.pos += 1;
         while self.pos < n {
             let x = self.cur();
-            if x == '\\' {
-                e.push(x);
-                e.push(self.at(self.pos + 1));
+            if x == b'\\' as int {
+                jsstr::push_cp(e, x);
+                jsstr::push_cp(e, self.at(self.pos + 1));
                 self.pos += 2;
                 continue;
             }
-            if x == '`' {
-                e.push(x);
+            if x == b'`' as int {
+                jsstr::push_cp(e, x);
                 self.pos += 1;
                 return;
             }
-            if x == '$' && self.at(self.pos + 1) == '{' {
+            if x == b'$' as int && self.at(self.pos + 1) == b'{' as int {
                 e.push_str("${");
                 self.pos += 2;
                 self.copy_sub(e);
                 e.push('}');
                 continue;
             }
-            if x == '\n' {
+            if x == b'\n' as int {
                 self.line += 1;
             }
-            e.push(x);
+            jsstr::push_cp(e, x);
             self.pos += 1;
         }
     }
@@ -1011,11 +1073,11 @@ impl Lexer {
     /// In a substitution's source: a `/` after prev (the last character
     /// that is not a space) and word (the name it ends, if any) starts a
     /// regular expression, not a division
-    fn regex_may_follow(prev: char, word: &String) -> bool {
-        if prev == '\0' {
+    fn regex_may_follow(prev: int, word: &String) -> bool {
+        if prev == 0 {
             return true;
         }
-        if prev == ')' || prev == ']' || prev == '}' {
+        if prev == b')' as int || prev == b']' as int || prev == b'}' as int {
             return false;
         }
         if is_id_part(prev) {
@@ -1030,31 +1092,31 @@ impl Lexer {
         let mut body = String::new();
         let mut in_class = false;
         loop {
-            if self.pos >= n || self.cur() == '\n' {
+            if self.pos >= n || self.cur() == b'\n' as int {
                 self.fail("unterminated regular expression");
                 return;
             }
             let c = self.cur();
-            if c == '\\' {
-                body.push(c);
-                body.push(self.at(self.pos + 1));
+            if c == b'\\' as int {
+                jsstr::push_cp(&mut body, c);
+                jsstr::push_cp(&mut body, self.at(self.pos + 1));
                 self.pos += 2;
                 continue;
             }
-            if c == '[' {
+            if c == b'[' as int {
                 in_class = true;
-            } else if c == ']' {
+            } else if c == b']' as int {
                 in_class = false;
-            } else if c == '/' && !in_class {
+            } else if c == b'/' as int && !in_class {
                 self.pos += 1;
                 break;
             }
-            body.push(c);
+            jsstr::push_cp(&mut body, c);
             self.pos += 1;
         }
         let mut flags = String::new();
         while is_id_part(self.cur()) {
-            flags.push(self.cur());
+            jsstr::push_cp(&mut flags, self.cur());
             self.pos += 1;
         }
         t.text = body;

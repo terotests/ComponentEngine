@@ -373,6 +373,7 @@ fn elem_get(colds: &Vec<Cold>, c: usize, at: int, kind: int) -> (bool, double) {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 fn elem_get(colds: &Vec<Cold>, c: usize, at: int, kind: int) -> (bool, double) {
     if kind == TK_UINT8 || kind == TK_UINT8C {
         return (true, colds[c].bytes[at as usize] as double);
@@ -430,6 +431,7 @@ fn elem_put(colds: &mut Vec<Cold>, c: usize, at: int, kind: int, x: double) -> b
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 fn elem_put(colds: &mut Vec<Cold>, c: usize, at: int, kind: int, x: double) -> bool {
     if kind > TK_UINT8C || x != floor(x) {
         return false;

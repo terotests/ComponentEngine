@@ -385,6 +385,15 @@ pub struct Vm {
     /// (shape * 65536 + slot) for a property read or write that sees two
     /// shapes; the site's c and this swap on a hit
     pub ic2: Vec<i32>,
+    /// per function (CT_W ints each), what a call and a return read of its
+    /// Proto, set when it is translated: rstate, nparams, nslots, env_size,
+    /// strict, rentry, fsize, rbase. Side by side, so a call of a function
+    /// not called lately costs one cache line.
+    pub ctab: Vec<i32>,
+    /// own properties by shape and name, for the sites whose two inline
+    /// caches miss: (shape * 65536 + slot, the name's atom) each, as in an
+    /// inline cache (ic_of)
+    pub own_tab: Vec<i32>,
     /// R_GET_METHOD's method cache (rcode c <= -100000, entry -100000 - c):
     /// receiver shape, shape epoch, prototype, its shape, slot; 5 ints each
     pub mcache: Vec<i32>,
@@ -699,13 +708,14 @@ fn same_str(a: &Rc<String>, b: &Rc<String>) -> bool {
     r
 }
 
-/// The same box (Rust's Rc); the other targets compare the strings.
+/// The same box (Rust's Rc, C++'s shared text); the other targets compare
+/// the strings.
 fn rc_same(a: &Rc<String>, b: &Rc<String>) -> bool {
     let r: bool = ranger::native!(
         rust: { Rc::ptr_eq(a, b) },
         es6: "({a} === {b})",
         go: "({a} == {b})",
-        cpp: "({a} == {b})",
+        cpp: "({a}.p == {b}.p)",
     );
     r
 }
@@ -773,7 +783,14 @@ pub fn truthy(v: &Val) -> bool {
     t > 0xFFFA && (b & V_LOW) != 0
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+pub fn truthy(v: &Val) -> bool {
+    let b = v.b;
+    let r: bool = ranger::native!(rust: false, cpp: "nb_truthy({b})");
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn truthy(v: &Val) -> bool {
     match v.kind() {
         VK::Undef => false,
@@ -938,6 +955,8 @@ impl Vm {
             sempty: Rc::new(String::new()),
             rpic: Vec::new(),
             ic2: Vec::new(),
+            ctab: Vec::new(),
+            own_tab: Vec::new(),
             mcache: Vec::new(),
             rx_shapes: Vec::new(),
             gn_memo: Vec::new(),
@@ -2228,7 +2247,7 @@ impl Vm {
         if self.snew > 0 {
             self.snew -= 1;
         }
-        rc_vacate(&mut self.strs[i].buf, &self.sempty);
+        st_vacate(&mut self.strs, i, &self.sempty);
         self.strs[i].up = -1;
         self.strs[i].len = 0;
         self.strs[i].off = 0;
@@ -2265,7 +2284,7 @@ impl Vm {
             return Val::Str(0);
         }
         let h = self.take_handle(jsstr::size(s), 0);
-        rc_fill_str(&mut self.strs[h as usize].buf, s);
+        st_fill(&mut self.strs, h as usize, s);
         Val::Str(h)
     }
 
@@ -2274,7 +2293,7 @@ impl Vm {
             return Val::Str(0);
         }
         let h = self.take_handle(jsstr::size(s.as_str()), 0);
-        rc_refill(&mut self.strs[h as usize].buf, s);
+        st_refill(&mut self.strs, h as usize, s);
         Val::Str(h)
     }
 
@@ -2299,6 +2318,18 @@ impl Vm {
         x
     }
 
+    /// C++: the handle's own text, by reference. A prefix (up >= 0) keeps
+    /// a copy of its text once it is read (st_view).
+    #[ranger::target(cpp)]
+    pub fn sref(&self, h: int) -> &str {
+        if self.strs[h as usize].up >= 0 {
+            st_view(&self.strs, h as usize);
+        }
+        let e = &self.strs[h as usize];
+        e.buf.as_str()
+    }
+
+    #[ranger::target(rust, es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
     pub fn sref(&self, h: int) -> &str {
         if self.strs[h as usize].up < 0 {
             stx(&self.strs[h as usize]).as_str()
@@ -2347,6 +2378,14 @@ impl Vm {
     /// The UTF-16 unit at `i` of handle `h` when its text is ASCII (its
     /// length is its bytes): -1 out of range; -2 when it is not ASCII
     /// (the caller's general path then).
+    #[ranger::target(cpp)]
+    pub fn hunit(&mut self, h: int, i: int) -> int {
+        let n = self.hlen(h);
+        st_byte(&self.strs, h as usize, i, n)
+    }
+
+    /// (as above)
+    #[ranger::target(rust, es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
     pub fn hunit(&mut self, h: int, i: int) -> int {
         let n = self.hlen(h);
         if self.strs[h as usize].up < 0 {
@@ -2369,6 +2408,12 @@ impl Vm {
         jsstr::byte_at(s, i)
     }
 
+    #[ranger::target(cpp)]
+    pub fn sget(&self, h: int) -> Rc<String> {
+        st_rc(&self.strs, h as usize)
+    }
+
+    #[ranger::target(rust, es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
     pub fn sget(&self, h: int) -> Rc<String> {
         if self.strs[h as usize].up < 0 {
             stx(&self.strs[h as usize]).clone()
@@ -2381,20 +2426,20 @@ impl Vm {
     /// nothing else holds that buffer: the new string's handle (h stays the
     /// old text, a prefix of it), or -1 and nothing changed.
     pub fn str_append(&mut self, h: int, b: &str) -> int {
-        if !prepend_ok() {
+        if !append_ok() {
             return str_append_other(self, h, b);
         }
         let i = h as usize;
-        // (an append in place is Rust's, rc_push: the others' strings are
-        // immutable values, and their lengths below are not free)
-        if !prepend_ok() || h <= 0 || self.strs[i].up >= 0 || self.strs[i].flag != 0 {
+        // (an append in place is Rust's and C++'s, st_push: the others'
+        // strings are immutable values, and their lengths below are not free)
+        if !append_ok() || h <= 0 || self.strs[i].up >= 0 || self.strs[i].flag != 0 {
             return -1;
         }
         let n = stx(&self.strs[i]).as_bytes().len() as int;
         if n + (b.as_bytes().len() as int) > MAX_STR_BYTES || jsstr::joins(stx(&self.strs[i]).as_str(), b) {
             return -1;
         }
-        if !rc_push(&mut self.strs[i].buf, b) {
+        if !st_push(&mut self.strs, i, b) {
             return -1;
         }
         let rc = self.strs[i].buf.clone();
@@ -2630,7 +2675,7 @@ impl Vm {
         while i < ns {
             self.strs[i].inz = false;
             if self.strs[i].flag == 0 && !self.strs[i].mark {
-                rc_vacate(&mut self.strs[i].buf, &self.sempty);
+                st_vacate(&mut self.strs, i, &self.sempty);
                 self.strs[i].up = -1;
                 self.strs[i].off = 0;
                 self.strs[i].suo = -1;
@@ -2644,7 +2689,7 @@ impl Vm {
                 // and strings never brought a collection
                 bytes += st_own_bytes(&self.strs[i]);
                 if self.strs[i].flag == 0 {
-                    rc_trim(&mut self.strs[i].buf);
+                    st_trim(&mut self.strs, i);
                 }
                 if self.strs[i].flag == 0 && self.strs[i].rc == 0 {
                     // held by roots only
@@ -3380,6 +3425,16 @@ impl Vm {
     /// typeof as 0 undefined, 1 object, 2 boolean, 3 number, 4 string,
     /// 5 function, 6 symbol, 7 bigint
     pub fn type_index(&self, v: &Val) -> usize {
+        // (no union built for the common ones: a std::variant in C++)
+        if v.is_str() {
+            return 4;
+        }
+        if v.is_num() {
+            return 3;
+        }
+        if v.is_undef() {
+            return 0;
+        }
         match v.kind() {
             VK::Undef => 0,
             VK::Null => 1,
@@ -3573,8 +3628,14 @@ impl Vm {
         }
     }
 
+    #[ranger::target(cpp)]
+    pub fn hsame(&self, x: int, y: int) -> bool {
+        x == y || st_same(&self.strs, x as usize, y as usize)
+    }
+
     /// Whether handles x and y hold the same text; flat texts compared
-    /// where they are (sref is a copy in C++).
+    /// where they are.
+    #[ranger::target(rust, es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
     pub fn hsame(&self, x: int, y: int) -> bool {
         if x == y {
             return true;
@@ -5485,6 +5546,25 @@ impl Vm {
             return Val::Undef();
         }
         let h = self.take_handle(size, 0);
+        if st_open(&mut self.strs, h as usize, size as usize) {
+            i = from;
+            while i < from + n {
+                let v = self.stack[i as usize];
+                if v.is_str() {
+                    st_add(&mut self.strs, h as usize, v.strh() as usize);
+                } else {
+                    let x = v.num();
+                    if x >= 0.0 && x < 2147483647.0 && x == ((x as int) as double) {
+                        st_add_int(&mut self.strs, h as usize, x as int);
+                    } else {
+                        let t = number_to_string(x);
+                        st_push(&mut self.strs, h as usize, t.as_str());
+                    }
+                }
+                i += 1;
+            }
+            return Val::Str(h);
+        }
         let mut s = rc_take_buf(&mut self.strs[h as usize].buf, size as usize);
         i = from;
         while i < from + n {
@@ -5556,6 +5636,9 @@ impl Vm {
                     return Val::Undef();
                 }
                 let h = self.take_handle(n as int, 0);
+                if st_cat(&mut self.strs, h as usize, x as usize, y as usize) {
+                    return Val::Str(h);
+                }
                 let mut s = rc_take_buf(&mut self.strs[h as usize].buf, n as usize);
                 s.push_str(self.sref(x));
                 jsstr::push_js(&mut s, self.sref(y));
@@ -5567,6 +5650,11 @@ impl Vm {
                 if y >= 0.0 && y < 2147483647.0 && y == ((y as int) as double) {
                     let n = self.hsize(x) + 10;
                     let h = self.take_handle(n as int, 0);
+                    if st_open(&mut self.strs, h as usize, n as usize) {
+                        st_add(&mut self.strs, h as usize, x as usize);
+                        st_add_int(&mut self.strs, h as usize, y as int);
+                        return Val::Str(h);
+                    }
                     let mut s = rc_take_buf(&mut self.strs[h as usize].buf, n as usize);
                     s.push_str(self.sref(x));
                     if push_small_int(&mut s, y) >= 0 {
@@ -11140,7 +11228,25 @@ pub fn rx_suffix(prev: &Rc<String>, s: &Rc<String>, prev_n: int) -> int {
     skip
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+pub fn rx_suffix(prev: &Rc<String>, s: &Rc<String>, prev_n: int) -> int {
+    let r: int = ranger::native!(rust: -1, cpp: "r_rx_suffix({prev}, {s}, {prev_n})", cpp_polyfill: r#"#include <cstring>
+#include <string>
+// RX_KEEP_MIN bytes or more, the end of `a`: how many units come before it
+static inline int r_rx_suffix(const std::string& a, const std::string& b, int prev_n) {
+  if (b.size() < 256 || b.size() >= a.size()) { return -1; }
+  const size_t cut = a.size() - b.size();
+  const unsigned char* p = (const unsigned char*)a.data();
+  if ((p[cut] & 0xC0) == 0x80 || std::memcmp(p + cut, b.data(), b.size()) != 0) { return -1; }
+  int n = 0;
+  for (size_t i = 0; i < cut; i++) { n += ((p[i] & 0xC0) != 0x80) + (p[i] >= 0xF0); }
+  return n > prev_n ? -1 : n;
+}
+"#);
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn rx_suffix(_prev: &Rc<String>, _s: &Rc<String>, _prev_n: int) -> int {
     -1
 }
@@ -11151,7 +11257,13 @@ pub fn units_from(v: &Vec<int>, off: int) -> Vec<int> {
     v[(off as usize)..].to_vec()
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+pub fn units_from(v: &Vec<int>, off: int) -> Vec<int> {
+    let r: Vec<int> = ranger::native!(rust: Vec::new(), cpp: "std::vector<int>({v}.begin() + {off}, {v}.end())");
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn units_from(v: &Vec<int>, off: int) -> Vec<int> {
     let mut out: Vec<int> = Vec::new();
     let mut i = off as usize;
@@ -11400,6 +11512,256 @@ pub fn rc_push(rc: &mut Rc<String>, b: &str) -> bool {
     false
 }
 
+/// Whether a string grows in place (st_push): Rust, and C++, whose strings
+/// are a shared text too (rg_rcstr).
+#[ranger::target(rust, cpp)]
+pub fn append_ok() -> bool {
+    true
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn append_ok() -> bool {
+    false
+}
+
+// ---- texts of the string table (Vm.strs) by index
+//
+// In Rust and the targets with immutable strings these are the rc_*
+// functions of the entry's box. In C++ a `&mut` of a field is a box of its
+// own and a String a copy, two or three allocations a string, so there they
+// work on the entry where it is (the r_st_* templates).
+
+/// The C++ runtime of st_*: written once into the generated file.
+#[ranger::target(cpp)]
+pub fn st_rt() -> int {
+    let r: int = ranger::native!(
+        rust: 0,
+        cpp: "0",
+        cpp_polyfill: r#"#include <cstring>
+#include <string>
+// the string a box holds when nothing else holds the box, else null. (The
+// boxes are made by make_shared, whose object is not itself const.)
+template <class B> inline std::string* r_st_own(B& b) { return b.p.use_count() == 1 ? const_cast<std::string*>(b.p.get()) : nullptr; }
+// a prefix's (or slice's) text, copied out of the buffer it lies in
+template <class S> __attribute__((noinline)) void r_st_view(const S& t, int h) {
+  auto& e = *t[h];
+  if ((int)e.buf.size() == e.__len) { return; }
+  int x = e.up;
+  while (t[x]->up >= 0) { x = t[x]->up; }
+  e.buf = t[x]->buf.p->substr(e.off, e.__len);
+}
+template <class S> inline const std::string& r_st_text(const S& t, int h) {
+  auto& e = *t[h];
+  if (e.up >= 0) { r_st_view(t, h); }
+  return *e.buf.p;
+}
+template <class S> inline auto r_st_rc(const S& t, int h) { r_st_text(t, h); return t[h]->buf; }
+// an empty text of h's own with room for n bytes
+template <class S> inline std::string& r_st_open(S& t, int h, int n) {
+  auto& b = t[h]->buf;
+  std::string* s = r_st_own(b);
+  if (s) { s->clear(); } else { b.p = std::make_shared<std::string>(); s = const_cast<std::string*>(b.p.get()); }
+  if ((size_t)n > s->capacity()) { s->reserve(n); }
+  return *s;
+}
+template <class S> inline bool r_st_cat(S& t, int h, int x, int y) {
+  const std::string& a = r_st_text(t, x);
+  const std::string& b = r_st_text(t, y);
+  std::string& s = r_st_open(t, h, (int)(a.size() + b.size()));
+  s.append(a); s.append(b);
+  return true;
+}
+template <class S> inline bool r_st_fill(S& t, int h, const std::string& x) { r_st_open(t, h, 0).assign(x); return true; }
+template <class S> inline bool r_st_push(S& t, int h, const std::string& x) {
+  std::string* s = r_st_own(t[h]->buf);
+  if (!s) { return false; }
+  s->append(x);
+  return true;
+}
+template <class S> inline bool r_st_add(S& t, int h, int x) { const_cast<std::string&>(*t[h]->buf.p).append(r_st_text(t, x)); return true; }
+template <class S> inline bool r_st_add_int(S& t, int h, int x) {
+  char d[12]; int p = 12; unsigned n = (unsigned)x;
+  do { d[--p] = (char)('0' + n % 10); n /= 10; } while (n);
+  const_cast<std::string&>(*t[h]->buf.p).append(d + p, 12 - p);
+  return true;
+}
+template <class S, class E> inline bool r_st_vacate(S& t, int h, const E& empty) {
+  auto& b = t[h]->buf;
+  std::string* s = r_st_own(b);
+  if (s && s->capacity() <= 64) { s->clear(); } else { b = empty; }
+  return true;
+}
+template <class S> inline bool r_st_trim(S& t, int h) {
+  std::string* s = r_st_own(t[h]->buf);
+  if (s && s->size() >= 256 && s->capacity() > s->size() + s->size() / 4) { s->shrink_to_fit(); }
+  return true;
+}
+template <class S> inline bool r_st_same(const S& t, int x, int y) {
+  const auto& a = *t[x];
+  const auto& b = *t[y];
+  if (a.atom >= 0 && b.atom >= 0) { return a.atom == b.atom; }
+  if (a.ulen >= 0 && b.ulen >= 0 && a.ulen != b.ulen) { return false; }
+  const std::string& p = r_st_text(t, x);
+  const std::string& q = r_st_text(t, y);
+  return p.size() == q.size() && (&p == &q || std::memcmp(p.data(), q.data(), p.size()) == 0);
+}
+template <class S> inline int r_st_byte(const S& t, int h, int i, int n) {
+  const std::string& s = r_st_text(t, h);
+  if ((size_t)n != s.size()) { return -2; }
+  return i < 0 || i >= n ? -1 : (int)(unsigned char)s[i];
+}
+"#
+    );
+    r
+}
+
+/// The text of entry i, shared.
+#[ranger::target(cpp)]
+pub fn st_rc(strs: &Vec<SEnt>, i: usize) -> Rc<String> {
+    let r: Rc<String> = ranger::native!(rust: { strs[i].buf.clone() }, cpp: "r_st_rc({strs}, {i})");
+    r
+}
+
+/// A prefix's text read out of the buffer it lies in, kept in its entry.
+#[ranger::target(cpp)]
+pub fn st_view(strs: &Vec<SEnt>, i: usize) -> bool {
+    let r: bool = ranger::native!(rust: false, cpp: "(r_st_view({strs}, {i}), true)");
+    r
+}
+
+/// Whether entries x and y hold the same text.
+#[ranger::target(cpp)]
+pub fn st_same(strs: &Vec<SEnt>, x: usize, y: usize) -> bool {
+    let r: bool = ranger::native!(rust: false, cpp: "r_st_same({strs}, {x}, {y})");
+    r
+}
+
+/// Byte i of entry h's text of n UTF-16 units: -1 out of range, -2 when
+/// the text is not ASCII.
+#[ranger::target(cpp)]
+pub fn st_byte(strs: &Vec<SEnt>, h: usize, i: int, n: int) -> int {
+    let r: int = ranger::native!(rust: 0, cpp: "r_st_byte({strs}, {h}, {i}, {n})");
+    r
+}
+
+/// Entry h's text becomes x's and y's joined; false where the caller does
+/// it (everywhere but C++).
+#[ranger::target(cpp)]
+#[inline(always)]
+pub fn st_cat(strs: &mut Vec<SEnt>, h: usize, x: usize, y: usize) -> bool {
+    let r: bool = ranger::native!(rust: false, cpp: "r_st_cat({strs}, {h}, {x}, {y})");
+    r
+}
+
+#[ranger::target(rust, es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
+pub fn st_cat(_strs: &mut Vec<SEnt>, _h: usize, _x: usize, _y: usize) -> bool {
+    false
+}
+
+/// Entry h gets an empty text with room for n bytes, for st_add; false
+/// where the caller builds the text itself (everywhere but C++).
+#[ranger::target(cpp)]
+#[inline(always)]
+pub fn st_open(strs: &mut Vec<SEnt>, h: usize, n: usize) -> bool {
+    let r: bool = ranger::native!(rust: false, cpp: "(r_st_open({strs}, {h}, {n}), true)");
+    r
+}
+
+#[ranger::target(rust, es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
+pub fn st_open(_strs: &mut Vec<SEnt>, _h: usize, _n: usize) -> bool {
+    false
+}
+
+/// Entry x's text after entry h's (st_open).
+#[ranger::target(cpp)]
+pub fn st_add(strs: &mut Vec<SEnt>, h: usize, x: usize) -> bool {
+    let r: bool = ranger::native!(rust: false, cpp: "r_st_add({strs}, {h}, {x})");
+    r
+}
+
+#[ranger::target(rust, es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn st_add(_strs: &mut Vec<SEnt>, _h: usize, _x: usize) -> bool {
+    false
+}
+
+/// The digits of x >= 0 after entry h's text (st_open).
+#[ranger::target(cpp)]
+pub fn st_add_int(strs: &mut Vec<SEnt>, h: usize, x: int) -> bool {
+    let r: bool = ranger::native!(rust: false, cpp: "r_st_add_int({strs}, {h}, {x})");
+    r
+}
+
+#[ranger::target(rust, es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn st_add_int(_strs: &mut Vec<SEnt>, _h: usize, _x: int) -> bool {
+    false
+}
+
+/// rc_push of entry i's text.
+#[ranger::target(cpp)]
+pub fn st_push(strs: &mut Vec<SEnt>, i: usize, b: &str) -> bool {
+    let r: bool = ranger::native!(rust: false, cpp: "r_st_push({strs}, {i}, {b})");
+    r
+}
+
+#[ranger::target(rust, es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn st_push(strs: &mut Vec<SEnt>, i: usize, b: &str) -> bool {
+    rc_push(&mut strs[i].buf, b)
+}
+
+/// rc_fill_str of entry i's text.
+#[ranger::target(cpp)]
+pub fn st_fill(strs: &mut Vec<SEnt>, i: usize, s: &str) -> bool {
+    let r: bool = ranger::native!(rust: false, cpp: "r_st_fill({strs}, {i}, {s})");
+    r
+}
+
+#[ranger::target(rust, es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn st_fill(strs: &mut Vec<SEnt>, i: usize, s: &str) -> bool {
+    rc_fill_str(&mut strs[i].buf, s);
+    true
+}
+
+/// rc_refill of entry i's text.
+#[ranger::target(cpp)]
+pub fn st_refill(strs: &mut Vec<SEnt>, i: usize, s: String) -> bool {
+    let r: bool = ranger::native!(rust: false, cpp: "r_st_fill({strs}, {i}, {s})");
+    r
+}
+
+#[ranger::target(rust, es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn st_refill(strs: &mut Vec<SEnt>, i: usize, s: String) -> bool {
+    rc_refill(&mut strs[i].buf, s);
+    true
+}
+
+/// rc_vacate of entry i's text.
+#[ranger::target(cpp)]
+pub fn st_vacate(strs: &mut Vec<SEnt>, i: usize, empty: &Rc<String>) -> bool {
+    let r: bool = ranger::native!(rust: false, cpp: "r_st_vacate({strs}, {i}, {empty})");
+    r
+}
+
+#[ranger::target(rust, es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn st_vacate(strs: &mut Vec<SEnt>, i: usize, empty: &Rc<String>) -> bool {
+    rc_vacate(&mut strs[i].buf, empty);
+    true
+}
+
+/// rc_trim of entry i's text.
+#[ranger::target(cpp)]
+pub fn st_trim(strs: &mut Vec<SEnt>, i: usize) -> bool {
+    let r: bool = ranger::native!(rust: false, cpp: "r_st_trim({strs}, {i})");
+    r
+}
+
+#[ranger::target(rust, es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn st_trim(strs: &mut Vec<SEnt>, i: usize) -> bool {
+    rc_trim(&mut strs[i].buf);
+    true
+}
+
 /// A freed string slot lets its text go. Rust: the box stays when nothing
 /// else holds it, for the next string of the slot (rc_refill); the other
 /// targets point the slot at the empty string.
@@ -11571,6 +11933,7 @@ pub fn stx(e: &SEnt) -> &Rc<String> {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn stx(e: &SEnt) -> &Rc<String> {
     &e.buf
 }
@@ -11641,6 +12004,7 @@ pub fn stsize(e: &SEnt) -> int {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn stsize(e: &SEnt) -> int {
     jsstr::size(e.buf.as_str())
 }
@@ -12374,6 +12738,7 @@ pub fn native_sp() -> int {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn native_sp() -> int {
     0
 }

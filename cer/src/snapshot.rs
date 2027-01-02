@@ -572,6 +572,8 @@ fn restore_as(vm: &mut Vm, text: &str, check: bool, keep_tables: bool) -> bool {
         i += 1;
     }
     vm.rcode = Vec::new();
+    vm.ctab = Vec::new();
+    vm.own_tab = Vec::new();
     vm.kvals = Vec::new();
     vm.rtab = Vec::new();
     vm.rpic = Vec::new();
