@@ -2103,9 +2103,37 @@ function dtfSlots(o, what) {
 }
 getter(DateTimeFormatP, 'format', function () {
   var s = dtfSlots(this, 'format');
-  if (!s.bound) s.bound = [(d) => joinParts(formatValue(s, d))][0];
+  if (!s.bound) s.bound = [(d) => formatText(s, d)][0];
   return s.bound;
 });
+// format's text. A pattern of date fields alone gives the same text for a
+// whole local day, one without seconds for a minute: the last texts are
+// kept by that time and the zone's offset (date libraries read a zone's
+// offset through a format for every date they make)
+function formatText(s, x) {
+  var v = dateTimeValue(s, x), p = dtfPattern(s, v.kind);
+  if (v.kind !== 'main') return joinParts(partsWith(s, p.toks, v.t, v.sub, v.plain));
+  if (p.keep === undefined) p.keep = keepUnit(p.toks);
+  if (p.keep === 0) return joinParts(partsWith(s, p.toks, v.t, 0, false));
+  var off = zoneOffsetMs(s.timeZone, v.t), k = Math.floor((v.t + off) / p.keep) + '|' + off;
+  var m = s.texts, r;
+  if (m !== undefined) { r = m[k]; if (r !== undefined) return r; }
+  if (m === undefined || s.nTexts >= 64) { m = s.texts = create(null); s.nTexts = 0; }
+  s.nTexts++;
+  return m[k] = joinParts(partsWith(s, p.toks, v.t, 0, false));
+}
+// how long (ms) a pattern's text holds: 0 for one with seconds or a zone's
+// name, which can change with the offset the same
+function keepUnit(toks) {
+  var u = 86400000;
+  for (var i = 0; i < toks.length; i++) {
+    var f = toks[i].f;
+    if (!f) continue;
+    if ('sSAzvVZxX'.indexOf(f) >= 0) return 0;
+    if ('abBhHkKm'.indexOf(f) >= 0) u = 60000;
+  }
+  return u;
+}
 function partsOut(parts, source) {
   var out = [];
   for (var i = 0; i < parts.length; i++) {

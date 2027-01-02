@@ -2753,12 +2753,12 @@ defineProperty(AP, Symbol.unscopables, { value: unscop, writable: false, enumera
 defineProperty(Date.prototype, Symbol.toPrimitive, { value: (function () { var f = asMethod(function (hint) {
   'use strict';
   if (!isObject(this)) throw new TypeError('Date.prototype[Symbol.toPrimitive] called on non-object');
-  var order = hint === 'number' ? ['valueOf', 'toString'] : hint === 'string' || hint === 'default' ? ['toString', 'valueOf'] : null;
-  if (order === null) throw new TypeError('Invalid hint: ' + String(hint));
-  for (var i = 0; i < 2; i++) {
-    var f = this[order[i]];
-    if (isCallable(f)) { var r = f.call(this); if (!isObject(r)) return r; }
-  }
+  var num = hint === 'number', f, r;
+  if (!num && hint !== 'string' && hint !== 'default') throw new TypeError('Invalid hint: ' + String(hint));
+  f = num ? this.valueOf : this.toString;
+  if (isCallable(f)) { r = f.call(this); if (!isObject(r)) return r; }
+  f = num ? this.toString : this.valueOf;
+  if (isCallable(f)) { r = f.call(this); if (!isObject(r)) return r; }
   throw new TypeError('Cannot convert object to primitive value');
 }); defineProperty(f, 'name', { value: '[Symbol.toPrimitive]', configurable: true }); return f; })(), writable: false, enumerable: false, configurable: true });
 hide(Number, 'parseFloat', parseFloat);
