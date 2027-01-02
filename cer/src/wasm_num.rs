@@ -40,138 +40,138 @@ template <class F> static inline int32_t wsat_i32(F x) { if (x != x) { return 0;
 template <class F> static inline uint32_t wsat_u32(F x) { if (x != x || x <= (F)0) { return 0; } if (x >= (F)4294967296.0) { return UINT32_MAX; } return (uint32_t)x; }
 template <class F> static inline int64_t wsat_i64(F x) { if (x != x) { return 0; } if (x <= (F)-9223372036854775808.0) { return INT64_MIN; } if (x >= (F)9223372036854775808.0) { return INT64_MAX; } return (int64_t)x; }
 template <class F> static inline uint64_t wsat_u64(F x) { if (x != x || x <= (F)0) { return 0; } if (x >= (F)18446744073709551616.0) { return UINT64_MAX; } return (uint64_t)x; }
-static inline double wx_i32_eqz(double a) { return rb(wu32(a) == 0); }
-static inline double wx_i32_eq(double a, double b) { return rb(wu32(a) == wu32(b)); }
-static inline double wx_i32_ne(double a, double b) { return rb(wu32(a) != wu32(b)); }
-static inline double wx_i32_lt_s(double a, double b) { return rb(wi32(a) < wi32(b)); }
-static inline double wx_i32_lt_u(double a, double b) { return rb(wu32(a) < wu32(b)); }
-static inline double wx_i32_gt_s(double a, double b) { return rb(wi32(a) > wi32(b)); }
-static inline double wx_i32_gt_u(double a, double b) { return rb(wu32(a) > wu32(b)); }
-static inline double wx_i32_le_s(double a, double b) { return rb(wi32(a) <= wi32(b)); }
-static inline double wx_i32_le_u(double a, double b) { return rb(wu32(a) <= wu32(b)); }
-static inline double wx_i32_ge_s(double a, double b) { return rb(wi32(a) >= wi32(b)); }
-static inline double wx_i32_ge_u(double a, double b) { return rb(wu32(a) >= wu32(b)); }
-static inline double wx_i64_eqz(double a) { return rb(wu64(a) == 0); }
-static inline double wx_i64_eq(double a, double b) { return rb(wu64(a) == wu64(b)); }
-static inline double wx_i64_ne(double a, double b) { return rb(wu64(a) != wu64(b)); }
-static inline double wx_i64_lt_s(double a, double b) { return rb(wi64(a) < wi64(b)); }
-static inline double wx_i64_lt_u(double a, double b) { return rb(wu64(a) < wu64(b)); }
-static inline double wx_i64_gt_s(double a, double b) { return rb(wi64(a) > wi64(b)); }
-static inline double wx_i64_gt_u(double a, double b) { return rb(wu64(a) > wu64(b)); }
-static inline double wx_i64_le_s(double a, double b) { return rb(wi64(a) <= wi64(b)); }
-static inline double wx_i64_le_u(double a, double b) { return rb(wu64(a) <= wu64(b)); }
-static inline double wx_i64_ge_s(double a, double b) { return rb(wi64(a) >= wi64(b)); }
-static inline double wx_i64_ge_u(double a, double b) { return rb(wu64(a) >= wu64(b)); }
-static inline double wx_f32_eq(double a, double b) { return rb(wf32(a) == wf32(b)); }
-static inline double wx_f64_eq(double a, double b) { return rb(a == b); }
-static inline double wx_f32_ne(double a, double b) { return rb(wf32(a) != wf32(b)); }
-static inline double wx_f64_ne(double a, double b) { return rb(a != b); }
-static inline double wx_f32_lt(double a, double b) { return rb(wf32(a) < wf32(b)); }
-static inline double wx_f64_lt(double a, double b) { return rb(a < b); }
-static inline double wx_f32_gt(double a, double b) { return rb(wf32(a) > wf32(b)); }
-static inline double wx_f64_gt(double a, double b) { return rb(a > b); }
-static inline double wx_f32_le(double a, double b) { return rb(wf32(a) <= wf32(b)); }
-static inline double wx_f64_le(double a, double b) { return rb(a <= b); }
-static inline double wx_f32_ge(double a, double b) { return rb(wf32(a) >= wf32(b)); }
-static inline double wx_f64_ge(double a, double b) { return rb(a >= b); }
-static inline double wx_i32_clz(double a) { return r32(wclz32(wu32(a))); }
-static inline double wx_i32_ctz(double a) { return r32(wctz32(wu32(a))); }
-static inline double wx_i32_popcnt(double a) { return r32((uint32_t)__builtin_popcountll(wu32(a))); }
-static inline double wx_i32_add(double a, double b) { return r32(wu32(a) + wu32(b)); }
-static inline double wx_i32_sub(double a, double b) { return r32(wu32(a) - wu32(b)); }
-static inline double wx_i32_mul(double a, double b) { return r32(wu32(a) * wu32(b)); }
-static inline double wx_i32_div_s(double a, double b) { return r32((uint32_t)(wi32(a) / wi32(b))); }
-static inline double wx_i32_div_u(double a, double b) { return r32(wu32(a) / wu32(b)); }
-static inline double wx_i32_rem_s(double a, double b) { return r32(wi32(b) == -1 ? 0 : (uint32_t)(wi32(a) % wi32(b))); }
-static inline double wx_i32_rem_u(double a, double b) { return r32(wu32(a) % wu32(b)); }
-static inline double wx_i32_and(double a, double b) { return r32(wu32(a) & wu32(b)); }
-static inline double wx_i32_or(double a, double b) { return r32(wu32(a) | wu32(b)); }
-static inline double wx_i32_xor(double a, double b) { return r32(wu32(a) ^ wu32(b)); }
-static inline double wx_i32_shl(double a, double b) { return r32(wu32(a) << (wu32(b) & 31)); }
-static inline double wx_i32_shr_s(double a, double b) { return r32((uint32_t)(wi32(a) >> (wu32(b) & 31))); }
-static inline double wx_i32_shr_u(double a, double b) { return r32(wu32(a) >> (wu32(b) & 31)); }
-static inline double wx_i32_rotl(double a, double b) { return r32(wrotl32(wu32(a), (unsigned)(wu32(b) & 31))); }
-static inline double wx_i32_rotr(double a, double b) { return r32(wrotr32(wu32(a), (unsigned)(wu32(b) & 31))); }
-static inline double wx_i64_clz(double a) { return r64(wclz64(wu64(a))); }
-static inline double wx_i64_ctz(double a) { return r64(wctz64(wu64(a))); }
-static inline double wx_i64_popcnt(double a) { return r64((uint64_t)__builtin_popcountll(wu64(a))); }
-static inline double wx_i64_add(double a, double b) { return r64(wu64(a) + wu64(b)); }
-static inline double wx_i64_sub(double a, double b) { return r64(wu64(a) - wu64(b)); }
-static inline double wx_i64_mul(double a, double b) { return r64(wu64(a) * wu64(b)); }
-static inline double wx_i64_div_s(double a, double b) { return r64((uint64_t)(wi64(a) / wi64(b))); }
-static inline double wx_i64_div_u(double a, double b) { return r64(wu64(a) / wu64(b)); }
-static inline double wx_i64_rem_s(double a, double b) { return r64(wi64(b) == -1 ? 0 : (uint64_t)(wi64(a) % wi64(b))); }
-static inline double wx_i64_rem_u(double a, double b) { return r64(wu64(a) % wu64(b)); }
-static inline double wx_i64_and(double a, double b) { return r64(wu64(a) & wu64(b)); }
-static inline double wx_i64_or(double a, double b) { return r64(wu64(a) | wu64(b)); }
-static inline double wx_i64_xor(double a, double b) { return r64(wu64(a) ^ wu64(b)); }
-static inline double wx_i64_shl(double a, double b) { return r64(wu64(a) << (wu64(b) & 63)); }
-static inline double wx_i64_shr_s(double a, double b) { return r64((uint64_t)(wi64(a) >> (wu64(b) & 63))); }
-static inline double wx_i64_shr_u(double a, double b) { return r64(wu64(a) >> (wu64(b) & 63)); }
-static inline double wx_i64_rotl(double a, double b) { return r64(wrotl64(wu64(a), (unsigned)(wu64(b) & 63))); }
-static inline double wx_i64_rotr(double a, double b) { return r64(wrotr64(wu64(a), (unsigned)(wu64(b) & 63))); }
-static inline double wx_f32_abs(double a) { return r32(wu32(a) & 0x7fffffffu); }
-static inline double wx_f32_neg(double a) { return r32(wu32(a) ^ 0x80000000u); }
-static inline double wx_f32_ceil(double a) { return rf32(std::ceil(wf32(a))); }
-static inline double wx_f32_floor(double a) { return rf32(std::floor(wf32(a))); }
-static inline double wx_f32_trunc(double a) { return rf32(std::trunc(wf32(a))); }
-static inline double wx_f32_nearest(double a) { return rf32(std::nearbyint(wf32(a))); }
-static inline double wx_f32_sqrt(double a) { return rf32(std::sqrt(wf32(a))); }
-static inline double wx_f32_add(double a, double b) { return rf32(wf32(a) + wf32(b)); }
-static inline double wx_f32_sub(double a, double b) { return rf32(wf32(a) - wf32(b)); }
-static inline double wx_f32_mul(double a, double b) { return rf32(wf32(a) * wf32(b)); }
-static inline double wx_f32_div(double a, double b) { return rf32(wf32(a) / wf32(b)); }
-static inline double wx_f32_min(double a, double b) { return rf32(wfmin(wf32(a), wf32(b))); }
-static inline double wx_f32_max(double a, double b) { return rf32(wfmax(wf32(a), wf32(b))); }
-static inline double wx_f32_copysign(double a, double b) { return r32((wu32(a) & 0x7fffffffu) | (wu32(b) & 0x80000000u)); }
-static inline double wx_f64_abs(double a) { return r64(wu64(a) & 0x7fffffffffffffffull); }
-static inline double wx_f64_neg(double a) { return r64(wu64(a) ^ 0x8000000000000000ull); }
-static inline double wx_f64_ceil(double a) { return std::ceil(a); }
-static inline double wx_f64_floor(double a) { return std::floor(a); }
-static inline double wx_f64_trunc(double a) { return std::trunc(a); }
-static inline double wx_f64_nearest(double a) { return std::nearbyint(a); }
-static inline double wx_f64_sqrt(double a) { return std::sqrt(a); }
-static inline double wx_f64_add(double a, double b) { return a + b; }
-static inline double wx_f64_sub(double a, double b) { return a - b; }
-static inline double wx_f64_mul(double a, double b) { return a * b; }
-static inline double wx_f64_div(double a, double b) { return a / b; }
-static inline double wx_f64_min(double a, double b) { return wfmin(a, b); }
-static inline double wx_f64_max(double a, double b) { return wfmax(a, b); }
-static inline double wx_f64_copysign(double a, double b) { return r64((wu64(a) & 0x7fffffffffffffffull) | (wu64(b) & 0x8000000000000000ull)); }
-static inline double wx_i32_wrap_i64(double a) { return r32((uint32_t)wu64(a)); }
-static inline double wx_i32_trunc_f32_s(double a) { return r32((uint32_t)(int32_t)wf32(a)); }
-static inline double wx_i32_trunc_f32_u(double a) { return r32((uint32_t)wf32(a)); }
-static inline double wx_i32_trunc_f64_s(double a) { return r32((uint32_t)(int32_t)a); }
-static inline double wx_i32_trunc_f64_u(double a) { return r32((uint32_t)a); }
-static inline double wx_i64_extend_i32_s(double a) { return r64((uint64_t)(int64_t)wi32(a)); }
-static inline double wx_i64_extend_i32_u(double a) { return r64((uint64_t)wu32(a)); }
-static inline double wx_i64_trunc_f32_s(double a) { return r64((uint64_t)(int64_t)wf32(a)); }
-static inline double wx_i64_trunc_f32_u(double a) { return r64((uint64_t)wf32(a)); }
-static inline double wx_i64_trunc_f64_s(double a) { return r64((uint64_t)(int64_t)a); }
-static inline double wx_i64_trunc_f64_u(double a) { return r64((uint64_t)a); }
-static inline double wx_f32_convert_i32_s(double a) { return rf32((float)wi32(a)); }
-static inline double wx_f32_convert_i32_u(double a) { return rf32((float)wu32(a)); }
-static inline double wx_f32_convert_i64_s(double a) { return rf32((float)wi64(a)); }
-static inline double wx_f32_convert_i64_u(double a) { return rf32((float)wu64(a)); }
-static inline double wx_f32_demote_f64(double a) { return rf32((float)a); }
-static inline double wx_f64_convert_i32_s(double a) { return (double)wi32(a); }
-static inline double wx_f64_convert_i32_u(double a) { return (double)wu32(a); }
-static inline double wx_f64_convert_i64_s(double a) { return (double)wi64(a); }
-static inline double wx_f64_convert_i64_u(double a) { return (double)wu64(a); }
-static inline double wx_f64_promote_f32(double a) { return (double)wf32(a); }
-static inline double wx_i32_extend8_s(double a) { return r32((uint32_t)(int32_t)(int8_t)(uint8_t)wu32(a)); }
-static inline double wx_i32_extend16_s(double a) { return r32((uint32_t)(int32_t)(int16_t)(uint16_t)wu32(a)); }
-static inline double wx_i64_extend8_s(double a) { return r64((uint64_t)(int64_t)(int8_t)(uint8_t)wu64(a)); }
-static inline double wx_i64_extend16_s(double a) { return r64((uint64_t)(int64_t)(int16_t)(uint16_t)wu64(a)); }
-static inline double wx_i64_extend32_s(double a) { return r64((uint64_t)(int64_t)(int32_t)(uint32_t)wu64(a)); }
-static inline double wx_i32_trunc_sat_f32_s(double a) { return r32((uint32_t)wsat_i32(wf32(a))); }
-static inline double wx_i32_trunc_sat_f32_u(double a) { return r32(wsat_u32(wf32(a))); }
-static inline double wx_i32_trunc_sat_f64_s(double a) { return r32((uint32_t)wsat_i32(a)); }
-static inline double wx_i32_trunc_sat_f64_u(double a) { return r32(wsat_u32(a)); }
-static inline double wx_i64_trunc_sat_f32_s(double a) { return r64((uint64_t)wsat_i64(wf32(a))); }
-static inline double wx_i64_trunc_sat_f32_u(double a) { return r64(wsat_u64(wf32(a))); }
-static inline double wx_i64_trunc_sat_f64_s(double a) { return r64((uint64_t)wsat_i64(a)); }
-static inline double wx_i64_trunc_sat_f64_u(double a) { return r64(wsat_u64(a)); }
+static inline double wxc_i32_eqz(double a) { return rb(wu32(a) == 0); }
+static inline double wxc_i32_eq(double a, double b) { return rb(wu32(a) == wu32(b)); }
+static inline double wxc_i32_ne(double a, double b) { return rb(wu32(a) != wu32(b)); }
+static inline double wxc_i32_lt_s(double a, double b) { return rb(wi32(a) < wi32(b)); }
+static inline double wxc_i32_lt_u(double a, double b) { return rb(wu32(a) < wu32(b)); }
+static inline double wxc_i32_gt_s(double a, double b) { return rb(wi32(a) > wi32(b)); }
+static inline double wxc_i32_gt_u(double a, double b) { return rb(wu32(a) > wu32(b)); }
+static inline double wxc_i32_le_s(double a, double b) { return rb(wi32(a) <= wi32(b)); }
+static inline double wxc_i32_le_u(double a, double b) { return rb(wu32(a) <= wu32(b)); }
+static inline double wxc_i32_ge_s(double a, double b) { return rb(wi32(a) >= wi32(b)); }
+static inline double wxc_i32_ge_u(double a, double b) { return rb(wu32(a) >= wu32(b)); }
+static inline double wxc_i64_eqz(double a) { return rb(wu64(a) == 0); }
+static inline double wxc_i64_eq(double a, double b) { return rb(wu64(a) == wu64(b)); }
+static inline double wxc_i64_ne(double a, double b) { return rb(wu64(a) != wu64(b)); }
+static inline double wxc_i64_lt_s(double a, double b) { return rb(wi64(a) < wi64(b)); }
+static inline double wxc_i64_lt_u(double a, double b) { return rb(wu64(a) < wu64(b)); }
+static inline double wxc_i64_gt_s(double a, double b) { return rb(wi64(a) > wi64(b)); }
+static inline double wxc_i64_gt_u(double a, double b) { return rb(wu64(a) > wu64(b)); }
+static inline double wxc_i64_le_s(double a, double b) { return rb(wi64(a) <= wi64(b)); }
+static inline double wxc_i64_le_u(double a, double b) { return rb(wu64(a) <= wu64(b)); }
+static inline double wxc_i64_ge_s(double a, double b) { return rb(wi64(a) >= wi64(b)); }
+static inline double wxc_i64_ge_u(double a, double b) { return rb(wu64(a) >= wu64(b)); }
+static inline double wxc_f32_eq(double a, double b) { return rb(wf32(a) == wf32(b)); }
+static inline double wxc_f64_eq(double a, double b) { return rb(a == b); }
+static inline double wxc_f32_ne(double a, double b) { return rb(wf32(a) != wf32(b)); }
+static inline double wxc_f64_ne(double a, double b) { return rb(a != b); }
+static inline double wxc_f32_lt(double a, double b) { return rb(wf32(a) < wf32(b)); }
+static inline double wxc_f64_lt(double a, double b) { return rb(a < b); }
+static inline double wxc_f32_gt(double a, double b) { return rb(wf32(a) > wf32(b)); }
+static inline double wxc_f64_gt(double a, double b) { return rb(a > b); }
+static inline double wxc_f32_le(double a, double b) { return rb(wf32(a) <= wf32(b)); }
+static inline double wxc_f64_le(double a, double b) { return rb(a <= b); }
+static inline double wxc_f32_ge(double a, double b) { return rb(wf32(a) >= wf32(b)); }
+static inline double wxc_f64_ge(double a, double b) { return rb(a >= b); }
+static inline double wxc_i32_clz(double a) { return r32(wclz32(wu32(a))); }
+static inline double wxc_i32_ctz(double a) { return r32(wctz32(wu32(a))); }
+static inline double wxc_i32_popcnt(double a) { return r32((uint32_t)__builtin_popcountll(wu32(a))); }
+static inline double wxc_i32_add(double a, double b) { return r32(wu32(a) + wu32(b)); }
+static inline double wxc_i32_sub(double a, double b) { return r32(wu32(a) - wu32(b)); }
+static inline double wxc_i32_mul(double a, double b) { return r32(wu32(a) * wu32(b)); }
+static inline double wxc_i32_div_s(double a, double b) { return r32((uint32_t)(wi32(a) / wi32(b))); }
+static inline double wxc_i32_div_u(double a, double b) { return r32(wu32(a) / wu32(b)); }
+static inline double wxc_i32_rem_s(double a, double b) { return r32(wi32(b) == -1 ? 0 : (uint32_t)(wi32(a) % wi32(b))); }
+static inline double wxc_i32_rem_u(double a, double b) { return r32(wu32(a) % wu32(b)); }
+static inline double wxc_i32_and(double a, double b) { return r32(wu32(a) & wu32(b)); }
+static inline double wxc_i32_or(double a, double b) { return r32(wu32(a) | wu32(b)); }
+static inline double wxc_i32_xor(double a, double b) { return r32(wu32(a) ^ wu32(b)); }
+static inline double wxc_i32_shl(double a, double b) { return r32(wu32(a) << (wu32(b) & 31)); }
+static inline double wxc_i32_shr_s(double a, double b) { return r32((uint32_t)(wi32(a) >> (wu32(b) & 31))); }
+static inline double wxc_i32_shr_u(double a, double b) { return r32(wu32(a) >> (wu32(b) & 31)); }
+static inline double wxc_i32_rotl(double a, double b) { return r32(wrotl32(wu32(a), (unsigned)(wu32(b) & 31))); }
+static inline double wxc_i32_rotr(double a, double b) { return r32(wrotr32(wu32(a), (unsigned)(wu32(b) & 31))); }
+static inline double wxc_i64_clz(double a) { return r64(wclz64(wu64(a))); }
+static inline double wxc_i64_ctz(double a) { return r64(wctz64(wu64(a))); }
+static inline double wxc_i64_popcnt(double a) { return r64((uint64_t)__builtin_popcountll(wu64(a))); }
+static inline double wxc_i64_add(double a, double b) { return r64(wu64(a) + wu64(b)); }
+static inline double wxc_i64_sub(double a, double b) { return r64(wu64(a) - wu64(b)); }
+static inline double wxc_i64_mul(double a, double b) { return r64(wu64(a) * wu64(b)); }
+static inline double wxc_i64_div_s(double a, double b) { return r64((uint64_t)(wi64(a) / wi64(b))); }
+static inline double wxc_i64_div_u(double a, double b) { return r64(wu64(a) / wu64(b)); }
+static inline double wxc_i64_rem_s(double a, double b) { return r64(wi64(b) == -1 ? 0 : (uint64_t)(wi64(a) % wi64(b))); }
+static inline double wxc_i64_rem_u(double a, double b) { return r64(wu64(a) % wu64(b)); }
+static inline double wxc_i64_and(double a, double b) { return r64(wu64(a) & wu64(b)); }
+static inline double wxc_i64_or(double a, double b) { return r64(wu64(a) | wu64(b)); }
+static inline double wxc_i64_xor(double a, double b) { return r64(wu64(a) ^ wu64(b)); }
+static inline double wxc_i64_shl(double a, double b) { return r64(wu64(a) << (wu64(b) & 63)); }
+static inline double wxc_i64_shr_s(double a, double b) { return r64((uint64_t)(wi64(a) >> (wu64(b) & 63))); }
+static inline double wxc_i64_shr_u(double a, double b) { return r64(wu64(a) >> (wu64(b) & 63)); }
+static inline double wxc_i64_rotl(double a, double b) { return r64(wrotl64(wu64(a), (unsigned)(wu64(b) & 63))); }
+static inline double wxc_i64_rotr(double a, double b) { return r64(wrotr64(wu64(a), (unsigned)(wu64(b) & 63))); }
+static inline double wxc_f32_abs(double a) { return r32(wu32(a) & 0x7fffffffu); }
+static inline double wxc_f32_neg(double a) { return r32(wu32(a) ^ 0x80000000u); }
+static inline double wxc_f32_ceil(double a) { return rf32(std::ceil(wf32(a))); }
+static inline double wxc_f32_floor(double a) { return rf32(std::floor(wf32(a))); }
+static inline double wxc_f32_trunc(double a) { return rf32(std::trunc(wf32(a))); }
+static inline double wxc_f32_nearest(double a) { return rf32(std::nearbyint(wf32(a))); }
+static inline double wxc_f32_sqrt(double a) { return rf32(std::sqrt(wf32(a))); }
+static inline double wxc_f32_add(double a, double b) { return rf32(wf32(a) + wf32(b)); }
+static inline double wxc_f32_sub(double a, double b) { return rf32(wf32(a) - wf32(b)); }
+static inline double wxc_f32_mul(double a, double b) { return rf32(wf32(a) * wf32(b)); }
+static inline double wxc_f32_div(double a, double b) { return rf32(wf32(a) / wf32(b)); }
+static inline double wxc_f32_min(double a, double b) { return rf32(wfmin(wf32(a), wf32(b))); }
+static inline double wxc_f32_max(double a, double b) { return rf32(wfmax(wf32(a), wf32(b))); }
+static inline double wxc_f32_copysign(double a, double b) { return r32((wu32(a) & 0x7fffffffu) | (wu32(b) & 0x80000000u)); }
+static inline double wxc_f64_abs(double a) { return r64(wu64(a) & 0x7fffffffffffffffull); }
+static inline double wxc_f64_neg(double a) { return r64(wu64(a) ^ 0x8000000000000000ull); }
+static inline double wxc_f64_ceil(double a) { return std::ceil(a); }
+static inline double wxc_f64_floor(double a) { return std::floor(a); }
+static inline double wxc_f64_trunc(double a) { return std::trunc(a); }
+static inline double wxc_f64_nearest(double a) { return std::nearbyint(a); }
+static inline double wxc_f64_sqrt(double a) { return std::sqrt(a); }
+static inline double wxc_f64_add(double a, double b) { return a + b; }
+static inline double wxc_f64_sub(double a, double b) { return a - b; }
+static inline double wxc_f64_mul(double a, double b) { return a * b; }
+static inline double wxc_f64_div(double a, double b) { return a / b; }
+static inline double wxc_f64_min(double a, double b) { return wfmin(a, b); }
+static inline double wxc_f64_max(double a, double b) { return wfmax(a, b); }
+static inline double wxc_f64_copysign(double a, double b) { return r64((wu64(a) & 0x7fffffffffffffffull) | (wu64(b) & 0x8000000000000000ull)); }
+static inline double wxc_i32_wrap_i64(double a) { return r32((uint32_t)wu64(a)); }
+static inline double wxc_i32_trunc_f32_s(double a) { return r32((uint32_t)(int32_t)wf32(a)); }
+static inline double wxc_i32_trunc_f32_u(double a) { return r32((uint32_t)wf32(a)); }
+static inline double wxc_i32_trunc_f64_s(double a) { return r32((uint32_t)(int32_t)a); }
+static inline double wxc_i32_trunc_f64_u(double a) { return r32((uint32_t)a); }
+static inline double wxc_i64_extend_i32_s(double a) { return r64((uint64_t)(int64_t)wi32(a)); }
+static inline double wxc_i64_extend_i32_u(double a) { return r64((uint64_t)wu32(a)); }
+static inline double wxc_i64_trunc_f32_s(double a) { return r64((uint64_t)(int64_t)wf32(a)); }
+static inline double wxc_i64_trunc_f32_u(double a) { return r64((uint64_t)wf32(a)); }
+static inline double wxc_i64_trunc_f64_s(double a) { return r64((uint64_t)(int64_t)a); }
+static inline double wxc_i64_trunc_f64_u(double a) { return r64((uint64_t)a); }
+static inline double wxc_f32_convert_i32_s(double a) { return rf32((float)wi32(a)); }
+static inline double wxc_f32_convert_i32_u(double a) { return rf32((float)wu32(a)); }
+static inline double wxc_f32_convert_i64_s(double a) { return rf32((float)wi64(a)); }
+static inline double wxc_f32_convert_i64_u(double a) { return rf32((float)wu64(a)); }
+static inline double wxc_f32_demote_f64(double a) { return rf32((float)a); }
+static inline double wxc_f64_convert_i32_s(double a) { return (double)wi32(a); }
+static inline double wxc_f64_convert_i32_u(double a) { return (double)wu32(a); }
+static inline double wxc_f64_convert_i64_s(double a) { return (double)wi64(a); }
+static inline double wxc_f64_convert_i64_u(double a) { return (double)wu64(a); }
+static inline double wxc_f64_promote_f32(double a) { return (double)wf32(a); }
+static inline double wxc_i32_extend8_s(double a) { return r32((uint32_t)(int32_t)(int8_t)(uint8_t)wu32(a)); }
+static inline double wxc_i32_extend16_s(double a) { return r32((uint32_t)(int32_t)(int16_t)(uint16_t)wu32(a)); }
+static inline double wxc_i64_extend8_s(double a) { return r64((uint64_t)(int64_t)(int8_t)(uint8_t)wu64(a)); }
+static inline double wxc_i64_extend16_s(double a) { return r64((uint64_t)(int64_t)(int16_t)(uint16_t)wu64(a)); }
+static inline double wxc_i64_extend32_s(double a) { return r64((uint64_t)(int64_t)(int32_t)(uint32_t)wu64(a)); }
+static inline double wxc_i32_trunc_sat_f32_s(double a) { return r32((uint32_t)wsat_i32(wf32(a))); }
+static inline double wxc_i32_trunc_sat_f32_u(double a) { return r32(wsat_u32(wf32(a))); }
+static inline double wxc_i32_trunc_sat_f64_s(double a) { return r32((uint32_t)wsat_i32(a)); }
+static inline double wxc_i32_trunc_sat_f64_u(double a) { return r32(wsat_u32(a)); }
+static inline double wxc_i64_trunc_sat_f32_s(double a) { return r64((uint64_t)wsat_i64(wf32(a))); }
+static inline double wxc_i64_trunc_sat_f32_u(double a) { return r64(wsat_u64(wf32(a))); }
+static inline double wxc_i64_trunc_sat_f64_s(double a) { return r64((uint64_t)wsat_i64(a)); }
+static inline double wxc_i64_trunc_sat_f64_u(double a) { return r64(wsat_u64(a)); }
 "#
     );
     r
@@ -271,7 +271,7 @@ pub fn wx_i32_eqz(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_eqz(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_eqz({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_eqz({a})");
     r
 }
 
@@ -283,7 +283,7 @@ pub fn wx_i32_eq(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_eq(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_eq({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_eq({a}, {b})");
     r
 }
 
@@ -295,7 +295,7 @@ pub fn wx_i32_ne(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_ne(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_ne({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_ne({a}, {b})");
     r
 }
 
@@ -307,7 +307,7 @@ pub fn wx_i32_lt_s(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_lt_s(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_lt_s({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_lt_s({a}, {b})");
     r
 }
 
@@ -319,7 +319,7 @@ pub fn wx_i32_lt_u(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_lt_u(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_lt_u({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_lt_u({a}, {b})");
     r
 }
 
@@ -331,7 +331,7 @@ pub fn wx_i32_gt_s(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_gt_s(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_gt_s({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_gt_s({a}, {b})");
     r
 }
 
@@ -343,7 +343,7 @@ pub fn wx_i32_gt_u(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_gt_u(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_gt_u({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_gt_u({a}, {b})");
     r
 }
 
@@ -355,7 +355,7 @@ pub fn wx_i32_le_s(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_le_s(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_le_s({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_le_s({a}, {b})");
     r
 }
 
@@ -367,7 +367,7 @@ pub fn wx_i32_le_u(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_le_u(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_le_u({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_le_u({a}, {b})");
     r
 }
 
@@ -379,7 +379,7 @@ pub fn wx_i32_ge_s(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_ge_s(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_ge_s({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_ge_s({a}, {b})");
     r
 }
 
@@ -391,7 +391,7 @@ pub fn wx_i32_ge_u(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_ge_u(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_ge_u({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_ge_u({a}, {b})");
     r
 }
 
@@ -403,7 +403,7 @@ pub fn wx_i64_eqz(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_eqz(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_eqz({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_eqz({a})");
     r
 }
 
@@ -415,7 +415,7 @@ pub fn wx_i64_eq(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_eq(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_eq({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_eq({a}, {b})");
     r
 }
 
@@ -427,7 +427,7 @@ pub fn wx_i64_ne(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_ne(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_ne({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_ne({a}, {b})");
     r
 }
 
@@ -439,7 +439,7 @@ pub fn wx_i64_lt_s(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_lt_s(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_lt_s({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_lt_s({a}, {b})");
     r
 }
 
@@ -451,7 +451,7 @@ pub fn wx_i64_lt_u(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_lt_u(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_lt_u({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_lt_u({a}, {b})");
     r
 }
 
@@ -463,7 +463,7 @@ pub fn wx_i64_gt_s(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_gt_s(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_gt_s({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_gt_s({a}, {b})");
     r
 }
 
@@ -475,7 +475,7 @@ pub fn wx_i64_gt_u(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_gt_u(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_gt_u({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_gt_u({a}, {b})");
     r
 }
 
@@ -487,7 +487,7 @@ pub fn wx_i64_le_s(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_le_s(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_le_s({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_le_s({a}, {b})");
     r
 }
 
@@ -499,7 +499,7 @@ pub fn wx_i64_le_u(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_le_u(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_le_u({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_le_u({a}, {b})");
     r
 }
 
@@ -511,7 +511,7 @@ pub fn wx_i64_ge_s(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_ge_s(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_ge_s({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_ge_s({a}, {b})");
     r
 }
 
@@ -523,7 +523,7 @@ pub fn wx_i64_ge_u(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_ge_u(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_ge_u({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_ge_u({a}, {b})");
     r
 }
 
@@ -535,7 +535,7 @@ pub fn wx_f32_eq(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_eq(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_eq({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_eq({a}, {b})");
     r
 }
 
@@ -547,7 +547,7 @@ pub fn wx_f64_eq(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_eq(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_eq({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_eq({a}, {b})");
     r
 }
 
@@ -559,7 +559,7 @@ pub fn wx_f32_ne(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_ne(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_ne({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_ne({a}, {b})");
     r
 }
 
@@ -571,7 +571,7 @@ pub fn wx_f64_ne(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_ne(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_ne({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_ne({a}, {b})");
     r
 }
 
@@ -583,7 +583,7 @@ pub fn wx_f32_lt(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_lt(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_lt({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_lt({a}, {b})");
     r
 }
 
@@ -595,7 +595,7 @@ pub fn wx_f64_lt(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_lt(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_lt({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_lt({a}, {b})");
     r
 }
 
@@ -607,7 +607,7 @@ pub fn wx_f32_gt(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_gt(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_gt({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_gt({a}, {b})");
     r
 }
 
@@ -619,7 +619,7 @@ pub fn wx_f64_gt(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_gt(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_gt({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_gt({a}, {b})");
     r
 }
 
@@ -631,7 +631,7 @@ pub fn wx_f32_le(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_le(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_le({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_le({a}, {b})");
     r
 }
 
@@ -643,7 +643,7 @@ pub fn wx_f64_le(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_le(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_le({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_le({a}, {b})");
     r
 }
 
@@ -655,7 +655,7 @@ pub fn wx_f32_ge(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_ge(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_ge({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_ge({a}, {b})");
     r
 }
 
@@ -667,7 +667,7 @@ pub fn wx_f64_ge(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_ge(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_ge({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_ge({a}, {b})");
     r
 }
 
@@ -679,7 +679,7 @@ pub fn wx_i32_clz(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_clz(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_clz({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_clz({a})");
     r
 }
 
@@ -691,7 +691,7 @@ pub fn wx_i32_ctz(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_ctz(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_ctz({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_ctz({a})");
     r
 }
 
@@ -703,7 +703,7 @@ pub fn wx_i32_popcnt(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_popcnt(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_popcnt({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_popcnt({a})");
     r
 }
 
@@ -715,7 +715,7 @@ pub fn wx_i32_add(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_add(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_add({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_add({a}, {b})");
     r
 }
 
@@ -727,7 +727,7 @@ pub fn wx_i32_sub(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_sub(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_sub({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_sub({a}, {b})");
     r
 }
 
@@ -739,7 +739,7 @@ pub fn wx_i32_mul(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_mul(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_mul({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_mul({a}, {b})");
     r
 }
 
@@ -751,7 +751,7 @@ pub fn wx_i32_div_s(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_div_s(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_div_s({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_div_s({a}, {b})");
     r
 }
 
@@ -763,7 +763,7 @@ pub fn wx_i32_div_u(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_div_u(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_div_u({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_div_u({a}, {b})");
     r
 }
 
@@ -775,7 +775,7 @@ pub fn wx_i32_rem_s(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_rem_s(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_rem_s({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_rem_s({a}, {b})");
     r
 }
 
@@ -787,7 +787,7 @@ pub fn wx_i32_rem_u(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_rem_u(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_rem_u({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_rem_u({a}, {b})");
     r
 }
 
@@ -799,7 +799,7 @@ pub fn wx_i32_and(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_and(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_and({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_and({a}, {b})");
     r
 }
 
@@ -811,7 +811,7 @@ pub fn wx_i32_or(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_or(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_or({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_or({a}, {b})");
     r
 }
 
@@ -823,7 +823,7 @@ pub fn wx_i32_xor(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_xor(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_xor({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_xor({a}, {b})");
     r
 }
 
@@ -835,7 +835,7 @@ pub fn wx_i32_shl(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_shl(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_shl({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_shl({a}, {b})");
     r
 }
 
@@ -847,7 +847,7 @@ pub fn wx_i32_shr_s(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_shr_s(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_shr_s({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_shr_s({a}, {b})");
     r
 }
 
@@ -859,7 +859,7 @@ pub fn wx_i32_shr_u(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_shr_u(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_shr_u({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_shr_u({a}, {b})");
     r
 }
 
@@ -871,7 +871,7 @@ pub fn wx_i32_rotl(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_rotl(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_rotl({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_rotl({a}, {b})");
     r
 }
 
@@ -883,7 +883,7 @@ pub fn wx_i32_rotr(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_rotr(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_rotr({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_rotr({a}, {b})");
     r
 }
 
@@ -895,7 +895,7 @@ pub fn wx_i64_clz(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_clz(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_clz({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_clz({a})");
     r
 }
 
@@ -907,7 +907,7 @@ pub fn wx_i64_ctz(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_ctz(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_ctz({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_ctz({a})");
     r
 }
 
@@ -919,7 +919,7 @@ pub fn wx_i64_popcnt(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_popcnt(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_popcnt({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_popcnt({a})");
     r
 }
 
@@ -931,7 +931,7 @@ pub fn wx_i64_add(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_add(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_add({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_add({a}, {b})");
     r
 }
 
@@ -943,7 +943,7 @@ pub fn wx_i64_sub(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_sub(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_sub({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_sub({a}, {b})");
     r
 }
 
@@ -955,7 +955,7 @@ pub fn wx_i64_mul(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_mul(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_mul({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_mul({a}, {b})");
     r
 }
 
@@ -967,7 +967,7 @@ pub fn wx_i64_div_s(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_div_s(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_div_s({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_div_s({a}, {b})");
     r
 }
 
@@ -979,7 +979,7 @@ pub fn wx_i64_div_u(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_div_u(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_div_u({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_div_u({a}, {b})");
     r
 }
 
@@ -991,7 +991,7 @@ pub fn wx_i64_rem_s(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_rem_s(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_rem_s({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_rem_s({a}, {b})");
     r
 }
 
@@ -1003,7 +1003,7 @@ pub fn wx_i64_rem_u(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_rem_u(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_rem_u({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_rem_u({a}, {b})");
     r
 }
 
@@ -1015,7 +1015,7 @@ pub fn wx_i64_and(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_and(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_and({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_and({a}, {b})");
     r
 }
 
@@ -1027,7 +1027,7 @@ pub fn wx_i64_or(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_or(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_or({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_or({a}, {b})");
     r
 }
 
@@ -1039,7 +1039,7 @@ pub fn wx_i64_xor(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_xor(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_xor({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_xor({a}, {b})");
     r
 }
 
@@ -1051,7 +1051,7 @@ pub fn wx_i64_shl(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_shl(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_shl({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_shl({a}, {b})");
     r
 }
 
@@ -1063,7 +1063,7 @@ pub fn wx_i64_shr_s(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_shr_s(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_shr_s({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_shr_s({a}, {b})");
     r
 }
 
@@ -1075,7 +1075,7 @@ pub fn wx_i64_shr_u(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_shr_u(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_shr_u({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_shr_u({a}, {b})");
     r
 }
 
@@ -1087,7 +1087,7 @@ pub fn wx_i64_rotl(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_rotl(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_rotl({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_rotl({a}, {b})");
     r
 }
 
@@ -1099,7 +1099,7 @@ pub fn wx_i64_rotr(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_rotr(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_rotr({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_rotr({a}, {b})");
     r
 }
 
@@ -1111,7 +1111,7 @@ pub fn wx_f32_abs(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_abs(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_abs({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_abs({a})");
     r
 }
 
@@ -1123,7 +1123,7 @@ pub fn wx_f32_neg(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_neg(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_neg({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_neg({a})");
     r
 }
 
@@ -1135,7 +1135,7 @@ pub fn wx_f32_ceil(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_ceil(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_ceil({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_ceil({a})");
     r
 }
 
@@ -1147,7 +1147,7 @@ pub fn wx_f32_floor(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_floor(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_floor({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_floor({a})");
     r
 }
 
@@ -1159,7 +1159,7 @@ pub fn wx_f32_trunc(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_trunc(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_trunc({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_trunc({a})");
     r
 }
 
@@ -1171,7 +1171,7 @@ pub fn wx_f32_nearest(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_nearest(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_nearest({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_nearest({a})");
     r
 }
 
@@ -1183,7 +1183,7 @@ pub fn wx_f32_sqrt(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_sqrt(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_sqrt({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_sqrt({a})");
     r
 }
 
@@ -1195,7 +1195,7 @@ pub fn wx_f32_add(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_add(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_add({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_add({a}, {b})");
     r
 }
 
@@ -1207,7 +1207,7 @@ pub fn wx_f32_sub(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_sub(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_sub({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_sub({a}, {b})");
     r
 }
 
@@ -1219,7 +1219,7 @@ pub fn wx_f32_mul(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_mul(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_mul({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_mul({a}, {b})");
     r
 }
 
@@ -1231,7 +1231,7 @@ pub fn wx_f32_div(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_div(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_div({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_div({a}, {b})");
     r
 }
 
@@ -1243,7 +1243,7 @@ pub fn wx_f32_min(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_min(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_min({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_min({a}, {b})");
     r
 }
 
@@ -1255,7 +1255,7 @@ pub fn wx_f32_max(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_max(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_max({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_max({a}, {b})");
     r
 }
 
@@ -1267,7 +1267,7 @@ pub fn wx_f32_copysign(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_copysign(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_copysign({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_copysign({a}, {b})");
     r
 }
 
@@ -1279,7 +1279,7 @@ pub fn wx_f64_abs(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_abs(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_abs({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_abs({a})");
     r
 }
 
@@ -1291,7 +1291,7 @@ pub fn wx_f64_neg(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_neg(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_neg({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_neg({a})");
     r
 }
 
@@ -1303,7 +1303,7 @@ pub fn wx_f64_ceil(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_ceil(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_ceil({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_ceil({a})");
     r
 }
 
@@ -1315,7 +1315,7 @@ pub fn wx_f64_floor(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_floor(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_floor({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_floor({a})");
     r
 }
 
@@ -1327,7 +1327,7 @@ pub fn wx_f64_trunc(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_trunc(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_trunc({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_trunc({a})");
     r
 }
 
@@ -1339,7 +1339,7 @@ pub fn wx_f64_nearest(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_nearest(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_nearest({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_nearest({a})");
     r
 }
 
@@ -1351,7 +1351,7 @@ pub fn wx_f64_sqrt(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_sqrt(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_sqrt({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_sqrt({a})");
     r
 }
 
@@ -1363,7 +1363,7 @@ pub fn wx_f64_add(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_add(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_add({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_add({a}, {b})");
     r
 }
 
@@ -1375,7 +1375,7 @@ pub fn wx_f64_sub(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_sub(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_sub({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_sub({a}, {b})");
     r
 }
 
@@ -1387,7 +1387,7 @@ pub fn wx_f64_mul(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_mul(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_mul({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_mul({a}, {b})");
     r
 }
 
@@ -1399,7 +1399,7 @@ pub fn wx_f64_div(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_div(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_div({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_div({a}, {b})");
     r
 }
 
@@ -1411,7 +1411,7 @@ pub fn wx_f64_min(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_min(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_min({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_min({a}, {b})");
     r
 }
 
@@ -1423,7 +1423,7 @@ pub fn wx_f64_max(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_max(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_max({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_max({a}, {b})");
     r
 }
 
@@ -1435,7 +1435,7 @@ pub fn wx_f64_copysign(a: double, b: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_copysign(a: double, b: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_copysign({a}, {b})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_copysign({a}, {b})");
     r
 }
 
@@ -1447,7 +1447,7 @@ pub fn wx_i32_wrap_i64(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_wrap_i64(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_wrap_i64({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_wrap_i64({a})");
     r
 }
 
@@ -1459,7 +1459,7 @@ pub fn wx_i32_trunc_f32_s(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_trunc_f32_s(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_trunc_f32_s({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_trunc_f32_s({a})");
     r
 }
 
@@ -1471,7 +1471,7 @@ pub fn wx_i32_trunc_f32_u(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_trunc_f32_u(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_trunc_f32_u({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_trunc_f32_u({a})");
     r
 }
 
@@ -1483,7 +1483,7 @@ pub fn wx_i32_trunc_f64_s(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_trunc_f64_s(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_trunc_f64_s({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_trunc_f64_s({a})");
     r
 }
 
@@ -1495,7 +1495,7 @@ pub fn wx_i32_trunc_f64_u(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_trunc_f64_u(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_trunc_f64_u({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_trunc_f64_u({a})");
     r
 }
 
@@ -1507,7 +1507,7 @@ pub fn wx_i64_extend_i32_s(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_extend_i32_s(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_extend_i32_s({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_extend_i32_s({a})");
     r
 }
 
@@ -1519,7 +1519,7 @@ pub fn wx_i64_extend_i32_u(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_extend_i32_u(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_extend_i32_u({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_extend_i32_u({a})");
     r
 }
 
@@ -1531,7 +1531,7 @@ pub fn wx_i64_trunc_f32_s(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_trunc_f32_s(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_trunc_f32_s({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_trunc_f32_s({a})");
     r
 }
 
@@ -1543,7 +1543,7 @@ pub fn wx_i64_trunc_f32_u(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_trunc_f32_u(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_trunc_f32_u({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_trunc_f32_u({a})");
     r
 }
 
@@ -1555,7 +1555,7 @@ pub fn wx_i64_trunc_f64_s(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_trunc_f64_s(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_trunc_f64_s({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_trunc_f64_s({a})");
     r
 }
 
@@ -1567,7 +1567,7 @@ pub fn wx_i64_trunc_f64_u(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_trunc_f64_u(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_trunc_f64_u({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_trunc_f64_u({a})");
     r
 }
 
@@ -1579,7 +1579,7 @@ pub fn wx_f32_convert_i32_s(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_convert_i32_s(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_convert_i32_s({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_convert_i32_s({a})");
     r
 }
 
@@ -1591,7 +1591,7 @@ pub fn wx_f32_convert_i32_u(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_convert_i32_u(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_convert_i32_u({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_convert_i32_u({a})");
     r
 }
 
@@ -1603,7 +1603,7 @@ pub fn wx_f32_convert_i64_s(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_convert_i64_s(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_convert_i64_s({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_convert_i64_s({a})");
     r
 }
 
@@ -1615,7 +1615,7 @@ pub fn wx_f32_convert_i64_u(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_convert_i64_u(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_convert_i64_u({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_convert_i64_u({a})");
     r
 }
 
@@ -1627,7 +1627,7 @@ pub fn wx_f32_demote_f64(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f32_demote_f64(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f32_demote_f64({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f32_demote_f64({a})");
     r
 }
 
@@ -1639,7 +1639,7 @@ pub fn wx_f64_convert_i32_s(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_convert_i32_s(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_convert_i32_s({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_convert_i32_s({a})");
     r
 }
 
@@ -1651,7 +1651,7 @@ pub fn wx_f64_convert_i32_u(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_convert_i32_u(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_convert_i32_u({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_convert_i32_u({a})");
     r
 }
 
@@ -1663,7 +1663,7 @@ pub fn wx_f64_convert_i64_s(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_convert_i64_s(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_convert_i64_s({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_convert_i64_s({a})");
     r
 }
 
@@ -1675,7 +1675,7 @@ pub fn wx_f64_convert_i64_u(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_convert_i64_u(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_convert_i64_u({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_convert_i64_u({a})");
     r
 }
 
@@ -1687,7 +1687,7 @@ pub fn wx_f64_promote_f32(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_f64_promote_f32(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_f64_promote_f32({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_f64_promote_f32({a})");
     r
 }
 
@@ -1699,7 +1699,7 @@ pub fn wx_i32_extend8_s(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_extend8_s(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_extend8_s({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_extend8_s({a})");
     r
 }
 
@@ -1711,7 +1711,7 @@ pub fn wx_i32_extend16_s(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_extend16_s(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_extend16_s({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_extend16_s({a})");
     r
 }
 
@@ -1723,7 +1723,7 @@ pub fn wx_i64_extend8_s(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_extend8_s(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_extend8_s({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_extend8_s({a})");
     r
 }
 
@@ -1735,7 +1735,7 @@ pub fn wx_i64_extend16_s(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_extend16_s(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_extend16_s({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_extend16_s({a})");
     r
 }
 
@@ -1747,7 +1747,7 @@ pub fn wx_i64_extend32_s(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_extend32_s(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_extend32_s({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_extend32_s({a})");
     r
 }
 
@@ -1759,7 +1759,7 @@ pub fn wx_i32_trunc_sat_f32_s(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_trunc_sat_f32_s(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_trunc_sat_f32_s({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_trunc_sat_f32_s({a})");
     r
 }
 
@@ -1771,7 +1771,7 @@ pub fn wx_i32_trunc_sat_f32_u(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_trunc_sat_f32_u(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_trunc_sat_f32_u({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_trunc_sat_f32_u({a})");
     r
 }
 
@@ -1783,7 +1783,7 @@ pub fn wx_i32_trunc_sat_f64_s(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_trunc_sat_f64_s(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_trunc_sat_f64_s({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_trunc_sat_f64_s({a})");
     r
 }
 
@@ -1795,7 +1795,7 @@ pub fn wx_i32_trunc_sat_f64_u(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i32_trunc_sat_f64_u(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i32_trunc_sat_f64_u({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i32_trunc_sat_f64_u({a})");
     r
 }
 
@@ -1807,7 +1807,7 @@ pub fn wx_i64_trunc_sat_f32_s(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_trunc_sat_f32_s(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_trunc_sat_f32_s({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_trunc_sat_f32_s({a})");
     r
 }
 
@@ -1819,7 +1819,7 @@ pub fn wx_i64_trunc_sat_f32_u(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_trunc_sat_f32_u(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_trunc_sat_f32_u({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_trunc_sat_f32_u({a})");
     r
 }
 
@@ -1831,7 +1831,7 @@ pub fn wx_i64_trunc_sat_f64_s(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_trunc_sat_f64_s(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_trunc_sat_f64_s({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_trunc_sat_f64_s({a})");
     r
 }
 
@@ -1843,7 +1843,7 @@ pub fn wx_i64_trunc_sat_f64_u(a: double) -> double {
 #[ranger::target(cpp)]
 #[inline(always)]
 pub fn wx_i64_trunc_sat_f64_u(a: double) -> double {
-    let r: double = ranger::native!(rust: 0.0, cpp: "wx_i64_trunc_sat_f64_u({a})");
+    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_i64_trunc_sat_f64_u({a})");
     r
 }
 

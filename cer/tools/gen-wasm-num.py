@@ -156,7 +156,7 @@ def main():
     o.write(CPP_RT)
     for (c,n,ar,rs,cc) in OPS:
         args = 'double a' if ar==1 else 'double a, double b'
-        o.write(f'static inline double wx_{n}({args}) {{ return {cc}; }}\n')
+        o.write(f'static inline double wxc_{n}({args}) {{ return {cc}; }}\n')
     o.write('"#\n    );\n    r\n}\n\n')
     # rust primitives
     o.write('''#[ranger::target(rust)]
@@ -250,7 +250,7 @@ fn fmax64(a: f64, b: f64) -> f64 {
         params = 'a: double' if ar==1 else 'a: double, b: double'
         cargs = '{a}' if ar==1 else '{a}, {b}'
         o.write(f'#[ranger::target(rust)]\n#[inline(always)]\npub fn wx_{n}({params}) -> double {{\n    {rs}\n}}\n')
-        o.write(f'#[ranger::target(cpp)]\n#[inline(always)]\npub fn wx_{n}({params}) -> double {{\n    let r: double = ranger::native!(rust: 0.0, cpp: "wx_{n}({cargs})");\n    r\n}}\n\n')
+        o.write(f'#[ranger::target(cpp)]\n#[inline(always)]\npub fn wx_{n}({params}) -> double {{\n    let r: double = ranger::native!(rust: 0.0, cpp: "wxc_{n}({cargs})");\n    r\n}}\n\n')
 
 def arms():
     o = sys.stdout

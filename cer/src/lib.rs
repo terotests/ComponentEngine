@@ -56,13 +56,9 @@ pub mod wasm;
 /// WebAssembly's decoder, compiler and interpreter (wasmx.rs) and its
 /// numeric instructions (wasm_num.rs): Rust and C++
 #[ranger::target(rust, cpp)]
-pub mod wasm_num {
-    include!("wasm_num.rs");
-}
+pub mod wasm_num;
 #[ranger::target(rust, cpp)]
-pub mod wasmx {
-    include!("wasmx.rs");
-}
+pub mod wasmx;
 /// a HashMap with a cheaper hash for the Map / Set index (fxmap.rs):
 /// Rust only, the other targets keep their maps
 #[ranger::target(rust)]

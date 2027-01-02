@@ -124,6 +124,28 @@ fn take_b(v: &mut Vec<u8>) -> Vec<u8> {
     out
 }
 
+/// `v` made `n` long (new slots zero)
+#[ranger::target(rust)]
+fn resize_d(v: &mut Vec<double>, n: int) -> bool {
+    v.resize(n as usize, 0.0);
+    true
+}
+#[ranger::target(cpp)]
+fn resize_d(v: &mut Vec<double>, n: int) -> bool {
+    let r: bool = ranger::native!(rust: true, cpp: "({v}.resize((size_t){n}, 0.0), true)");
+    r
+}
+#[ranger::target(rust)]
+fn resize_b(v: &mut Vec<u8>, n: int) -> bool {
+    v.resize(n as usize, 0);
+    true
+}
+#[ranger::target(cpp)]
+fn resize_b(v: &mut Vec<u8>, n: int) -> bool {
+    let r: bool = ranger::native!(rust: true, cpp: "({v}.resize((size_t){n}, 0), true)");
+    r
+}
+
 /// The C++ runtime of this file (memory reads and writes, LEB128).
 #[ranger::target(cpp)]
 pub fn wxm_rt() -> int {
@@ -2182,10 +2204,10 @@ fn compile_fn(store: &WStore, ii: int, f: int, code: &mut Vec<int>, kpool: &mut 
 
 /// The outcome of a run: 0 returned, 1 trapped (store.trap), 2 a script
 /// exception (vm.throwing), 3 a function did not compile (store.trap)
-const R_OK: int = 0;
-const R_TRAP: int = 1;
-const R_THROW: int = 2;
-const R_COMPILE: int = 3;
+const RUN_OK: int = 0;
+const RUN_TRAP: int = 1;
+const RUN_THROW: int = 2;
+const RUN_COMPILE: int = 3;
 
 /// The ArrayBuffer of memory `mi`.
 fn mem_buf(vm: &mut Vm, mi: int) -> int {
@@ -2298,36 +2320,36 @@ fn call_host(vm: &mut Vm, g: int, at: int) -> int {
     let r = vm.call_value(fv, Val::Undef(), args);
     vm.temp_roots.truncate(nr);
     if vm.throwing {
-        return R_THROW;
+        return RUN_THROW;
     }
     if results.is_empty() {
-        return R_OK;
+        return RUN_OK;
     }
     if results.len() == 1 {
         let b = from_js(vm, &r, results[0]);
         if vm.throwing {
-            return R_THROW;
+            return RUN_THROW;
         }
         vm.wasm.stack[at as usize] = b;
-        return R_OK;
+        return RUN_OK;
     }
     // several results: an iterable
     vm.temp_roots.push(r);
     let list = iter_list(vm, &r);
     vm.temp_roots.pop();
     if vm.throwing {
-        return R_THROW;
+        return RUN_THROW;
     }
     if list.len() != results.len() {
         vm.throw_type("multi-value host function returned the wrong number of values");
-        return R_THROW;
+        return RUN_THROW;
     }
     let mut bits: Vec<double> = Vec::new();
     i = 0;
     while i < results.len() {
         let b = from_js(vm, &list[i], results[i]);
         if vm.throwing {
-            return R_THROW;
+            return RUN_THROW;
         }
         bits.push(b);
         i += 1;
@@ -2337,7 +2359,7 @@ fn call_host(vm: &mut Vm, g: int, at: int) -> int {
         vm.wasm.stack[at as usize + i] = bits[i];
         i += 1;
     }
-    R_OK
+    RUN_OK
 }
 
 /// The values of an iterable (an array's elements; anything else by its
@@ -2372,8 +2394,7 @@ fn grow_stack(st: &mut Vec<double>, n: int) {
     if (st.len() as int) < n {
         let mut k = st.len() as int;
         let want = if n > k * 2 { n } else { k * 2 };
-        let z = zero();
-        st.resize(want as usize, z);
+        resize_d(st, want);
         k = want;
         let _ = k;
     }
@@ -2392,7 +2413,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
     let mut gv = take_d(&mut vm.wasm.gvals);
     let mut mem = mem_take(vm, mi);
     let mut grown = false;
-    let mut status = R_OK;
+    let mut status = RUN_OK;
     let fr_base = fr.len();
     let mut budget: int = 100000;
     let mut cerr: Vec<String> = Vec::new();
@@ -2402,7 +2423,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
     if e < 0 {
         e = compile_fn(&vm.wasm, ii, f, &mut code, &mut kp, &mut cerr);
         if e < 0 {
-            status = R_COMPILE;
+            status = RUN_COMPILE;
         } else {
             fe[f as usize] = e;
         }
@@ -2410,7 +2431,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
     let mut fp: usize = at as usize;
     let mut pc: usize = 0;
     let mut cur = e;
-    if status == R_OK {
+    if status == RUN_OK {
         let nslots = code[(e + 2) as usize];
         grow_stack(&mut st, at + nslots + 16);
         let mut k = code[e as usize];
@@ -2421,12 +2442,12 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
         }
         pc = (e + 4) as usize;
         if (fr.len() as int) > MAX_FRAMES * 3 || (st.len() as int) > MAX_SLOTS {
-            status = R_TRAP;
+            status = RUN_TRAP;
             vm.wasm.trap = "Maximum call stack size exceeded".to_string();
         }
     }
     let mut mlen = mem.len() as int;
-    while status == R_OK {
+    while status == RUN_OK {
         let op = code[pc];
         match op {
             X_MOV => {
@@ -2459,7 +2480,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
                 if budget <= 0 {
                     budget = 100000;
                     if vm.check_expired() {
-                        status = R_THROW;
+                        status = RUN_THROW;
                         if !vm.throwing {
                             vm.throw_range("script terminated");
                         }
@@ -2491,7 +2512,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
                 let a = ea(st[fp + code[pc + 2] as usize], code[pc + 3], size, mlen);
                 if a < 0 {
                     vm.wasm.trap = "memory access out of bounds".to_string();
-                    status = R_TRAP;
+                    status = RUN_TRAP;
                     break;
                 }
                 st[fp + code[pc + 1] as usize] = if op == X_LD32 { ld32(&mem, a) } else if op == X_LD64 { ld64(&mem, a) } else { ld_small(&mem, a, op) };
@@ -2502,7 +2523,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
                 let a = ea(st[fp + code[pc + 1] as usize], code[pc + 3], size, mlen);
                 if a < 0 {
                     vm.wasm.trap = "memory access out of bounds".to_string();
-                    status = R_TRAP;
+                    status = RUN_TRAP;
                     break;
                 }
                 stm(&mut mem, a, st[fp + code[pc + 2] as usize], size);
@@ -2515,7 +2536,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
                 if e2 < 0 {
                     e2 = compile_fn(&vm.wasm, ii, f2, &mut code, &mut kp, &mut cerr);
                     if e2 < 0 {
-                        status = R_COMPILE;
+                        status = RUN_COMPILE;
                         break;
                     }
                     fe[f2 as usize] = e2;
@@ -2523,13 +2544,13 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
                 let nslots = code[(e2 + 2) as usize];
                 if (fr.len() - fr_base) as int > MAX_FRAMES * 3 {
                     vm.wasm.trap = "Maximum call stack size exceeded".to_string();
-                    status = R_TRAP;
+                    status = RUN_TRAP;
                     break;
                 }
                 if base + (nslots as usize) + 16 > st.len() {
                     if (base as int) + nslots > MAX_SLOTS {
                         vm.wasm.trap = "Maximum call stack size exceeded".to_string();
-                        status = R_TRAP;
+                        status = RUN_TRAP;
                         break;
                     }
                     grow_stack(&mut st, (base as int) + nslots + 16);
@@ -2588,18 +2609,18 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
                     let tn = vm.wasm.tables[t].elems.len() as int;
                     if !u32lt(x, tn) {
                         vm.wasm.trap = "table index is out of bounds".to_string();
-                        status = R_TRAP;
+                        status = RUN_TRAP;
                         break;
                     }
                     g = vm.wasm.tables[t].elems[x as usize] - 1;
                     if g < 0 {
                         vm.wasm.trap = "null function or function signature mismatch".to_string();
-                        status = R_TRAP;
+                        status = RUN_TRAP;
                         break;
                     }
                     if vm.wasm.funcs[g as usize].sig != sig {
                         vm.wasm.trap = "null function or function signature mismatch".to_string();
-                        status = R_TRAP;
+                        status = RUN_TRAP;
                         break;
                     }
                 }
@@ -2616,7 +2637,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
                     if e2 < 0 {
                         e2 = compile_fn(&vm.wasm, ii, f2, &mut code, &mut kp, &mut cerr);
                         if e2 < 0 {
-                            status = R_COMPILE;
+                            status = RUN_COMPILE;
                             break;
                         }
                         fe[f2 as usize] = e2;
@@ -2624,7 +2645,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
                     let nslots = code[(e2 + 2) as usize];
                     if (fr.len() - fr_base) as int > MAX_FRAMES * 3 || base + nslots > MAX_SLOTS {
                         vm.wasm.trap = "Maximum call stack size exceeded".to_string();
-                        status = R_TRAP;
+                        status = RUN_TRAP;
                         break;
                     }
                     grow_stack(&mut st, base + nslots + 16);
@@ -2675,7 +2696,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
                 gv = take_d(&mut vm.wasm.gvals);
                 mem = mem_take(vm, mi);
                 mlen = mem.len() as int;
-                if s != R_OK {
+                if s != RUN_OK {
                     status = s;
                     break;
                 }
@@ -2688,7 +2709,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
             }
             X_UNREACH => {
                 vm.wasm.trap = "unreachable".to_string();
-                status = R_TRAP;
+                status = RUN_TRAP;
                 break;
             }
             X_MSIZE => {
@@ -2704,8 +2725,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
                     st[fp + code[pc + 1] as usize] = of_i(-1);
                 } else {
                     if delta > 0 {
-                        let z: u8 = 0;
-                        mem.resize(((old + delta) * PAGE) as usize, z);
+                        resize_b(&mut mem, (old + delta) * PAGE);
                         mlen = mem.len() as int;
                         grown = true;
                     }
@@ -2719,7 +2739,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
                 let n = iv(st[fp + code[pc + 3] as usize]);
                 if !in_range(d, n, mlen) || (op == X_MCOPY && !in_range(s, n, mlen)) {
                     vm.wasm.trap = "memory access out of bounds".to_string();
-                    status = R_TRAP;
+                    status = RUN_TRAP;
                     break;
                 }
                 if n != 0 {
@@ -2740,7 +2760,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
                 let dl = if vm.wasm.insts[i].data_dropped[seg] { 0 } else { vm.wasm.modules[mdx].datas[seg].len };
                 if !in_range(d, n, mlen) || !in_range(s, n, dl) {
                     vm.wasm.trap = "memory access out of bounds".to_string();
-                    status = R_TRAP;
+                    status = RUN_TRAP;
                     break;
                 }
                 if n != 0 {
@@ -2759,7 +2779,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
                 let x = iv(st[fp + code[pc + 3] as usize]);
                 if !u32lt(x, vm.wasm.tables[t].elems.len() as int) {
                     vm.wasm.trap = "table index is out of bounds".to_string();
-                    status = R_TRAP;
+                    status = RUN_TRAP;
                     break;
                 }
                 st[fp + code[pc + 1] as usize] = of_i(vm.wasm.tables[t].elems[x as usize]);
@@ -2770,7 +2790,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
                 let x = iv(st[fp + code[pc + 2] as usize]);
                 if !u32lt(x, vm.wasm.tables[t].elems.len() as int) {
                     vm.wasm.trap = "table index is out of bounds".to_string();
-                    status = R_TRAP;
+                    status = RUN_TRAP;
                     break;
                 }
                 vm.wasm.tables[t].elems[x as usize] = iv(st[fp + code[pc + 3] as usize]);
@@ -2796,7 +2816,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
                 let n = iv(st[fp + code[pc + 4] as usize]);
                 if !in_range(d, n, vm.wasm.tables[t].elems.len() as int) {
                     vm.wasm.trap = "table index is out of bounds".to_string();
-                    status = R_TRAP;
+                    status = RUN_TRAP;
                     break;
                 }
                 let mut k: int = 0;
@@ -2814,7 +2834,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
                 let n = iv(st[fp + code[pc + 5] as usize]);
                 if !in_range(d, n, vm.wasm.tables[t1].elems.len() as int) || !in_range(s, n, vm.wasm.tables[t2].elems.len() as int) {
                     vm.wasm.trap = "table index is out of bounds".to_string();
-                    status = R_TRAP;
+                    status = RUN_TRAP;
                     break;
                 }
                 let mut tmp: Vec<int> = Vec::new();
@@ -2839,7 +2859,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
                 let sl = vm.wasm.insts[i].elems[seg].len() as int;
                 if !in_range(d, n, vm.wasm.tables[t].elems.len() as int) || !in_range(s, n, sl) {
                     vm.wasm.trap = "table index is out of bounds".to_string();
-                    status = R_TRAP;
+                    status = RUN_TRAP;
                     break;
                 }
                 let mut k: int = 0;
@@ -2876,7 +2896,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
                     } else {
                         vm.wasm.trap = "divide result unrepresentable".to_string();
                     }
-                    status = R_TRAP;
+                    status = RUN_TRAP;
                     break;
                 }
                 let r = match w {
@@ -2902,7 +2922,7 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
                     } else {
                         vm.wasm.trap = "integer overflow".to_string();
                     }
-                    status = R_TRAP;
+                    status = RUN_TRAP;
                     break;
                 }
                 let r = match w {
@@ -3500,12 +3520,12 @@ fn run(vm: &mut Vm, ii: int, f: int, at: int) -> int {
                 }
             _ => {
                 vm.wasm.trap = format!("bad instruction {}", op);
-                status = R_TRAP;
+                status = RUN_TRAP;
                 break;
             }
         }
     }
-    if status == R_COMPILE && !cerr.is_empty() {
+    if status == RUN_COMPILE && !cerr.is_empty() {
         vm.wasm.trap = cerr[0].clone();
     }
     // unwind this run's frames
@@ -3660,12 +3680,12 @@ fn call_export(vm: &mut Vm, g: int, args: &Vec<Val>) -> Val {
     vm.wasm.depth = at + (params.len() as int) + (results.len() as int) + 1;
     let s = invoke(vm, g, at);
     vm.wasm.depth = saved;
-    if s == R_THROW {
+    if s == RUN_THROW {
         return Val::Undef();
     }
-    if s != R_OK {
+    if s != RUN_OK {
         let msg = vm.wasm.trap.clone();
-        throw_wasm(vm, if s == R_COMPILE { 0 } else { 2 }, &msg);
+        throw_wasm(vm, if s == RUN_COMPILE { 0 } else { 2 }, &msg);
         return Val::Undef();
     }
     if results.is_empty() {
@@ -3684,7 +3704,8 @@ fn call_export(vm: &mut Vm, g: int, args: &Vec<Val>) -> Val {
         out.push(v);
         i += 1;
     }
-    vm.temp_roots.truncate(vm.temp_roots.len() - out.len());
+    let keep_n = vm.temp_roots.len() - out.len();
+    vm.temp_roots.truncate(keep_n);
     Val::Obj(vm.new_array(out))
 }
 
@@ -4110,7 +4131,8 @@ pub fn native(vm: &mut Vm, id: int, fobj: int, args: &Vec<Val>) -> Val {
                 vm.temp_roots.push(Val::Obj(e));
                 out.push(Val::Obj(e));
             }
-            vm.temp_roots.truncate(vm.temp_roots.len() - out.len());
+            let keep_n = vm.temp_roots.len() - out.len();
+            vm.temp_roots.truncate(keep_n);
             Val::Obj(vm.new_array(out))
         }
         4 => {
@@ -4125,7 +4147,8 @@ pub fn native(vm: &mut Vm, id: int, fobj: int, args: &Vec<Val>) -> Val {
                 vm.temp_roots.push(Val::Obj(x));
                 out.push(Val::Obj(x));
             }
-            vm.temp_roots.truncate(vm.temp_roots.len() - out.len());
+            let keep_n = vm.temp_roots.len() - out.len();
+            vm.temp_roots.truncate(keep_n);
             Val::Obj(vm.new_array(out))
         }
         5 => {
@@ -4147,7 +4170,8 @@ pub fn native(vm: &mut Vm, id: int, fobj: int, args: &Vec<Val>) -> Val {
                 }
                 i += 1;
             }
-            vm.temp_roots.truncate(vm.temp_roots.len() - out.len());
+            let keep_n = vm.temp_roots.len() - out.len();
+            vm.temp_roots.truncate(keep_n);
             Val::Obj(vm.new_array(out))
         }
         6 => {
@@ -4201,8 +4225,7 @@ pub fn native(vm: &mut Vm, id: int, fobj: int, args: &Vec<Val>) -> Val {
                 mem_put(vm, mi, &mut bytes, false);
                 return Val::Num(-1.0);
             }
-            let z: u8 = 0;
-            bytes.resize(((old + delta) * PAGE) as usize, z);
+            resize_b(&mut bytes, (old + delta) * PAGE);
             // grow(0) detaches the buffer too
             mem_put(vm, mi, &mut bytes, true);
             Val::Num(old as double)
