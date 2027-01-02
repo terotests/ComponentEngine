@@ -1156,6 +1156,7 @@ impl Vm {
         self.setup_typed();
         self.setup_proxy();
         self.setup_dynamic();
+        self.setup_dom();
         self.setup_intl();
         self.setup_bigint();
     }
@@ -5688,6 +5689,10 @@ impl Vm {
         }
         self.nat_top = self.nat_ff && self.native_depth == self.gc_free_depth + 1;
         self.nat_ff = false;
+        if id == crate::dom::NF_DOM {
+            let op = self.objs[fobj as usize].pos as int;
+            return self.dom_call(op, this, args);
+        }
         if id >= NF_AP_PUSH && id <= NF_AP_WITH && (this.is_undef() || this.is_null()) {
             self.throw_type("Array.prototype method called on null or undefined");
             return Val::Undef();

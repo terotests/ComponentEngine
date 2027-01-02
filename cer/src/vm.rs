@@ -313,6 +313,8 @@ pub struct Vm {
     /// __hostSync's host (Vm::set_host_sync); NoHostSync by default
     pub(crate) host_sync: Box<dyn HostSync>,
     pub(crate) host_sync_set: bool,
+    /// the DOM's nodes (dom.rs)
+    pub dom: crate::dom::Dom,
     /// __hostSync's host as a function (Vm::set_host_sync_fn), for a host
     /// in another crate: Ranger makes a `dyn HostSync` of the structs of
     /// the trait's own crate only
@@ -1126,6 +1128,7 @@ impl Vm {
             tz: crate::tz::Tz::new(),
             host_sync: Box::new(NoHostSync {}),
             host_sync_set: false,
+            dom: crate::dom::Dom::new(),
             host_sync_fn: None,
         };
         vm.shapes.push(Shape::new());
@@ -2741,7 +2744,7 @@ impl Vm {
 
     /// mark_strs: a heap reference to a string, marked and counted.
     #[inline]
-    fn smark_count(&mut self, v: Val) {
+    pub fn smark_count(&mut self, v: Val) {
         if let Some(h) = v.as_str() {
             self.strs[h as usize].mark = true;
             if h > 0 {
@@ -10638,7 +10641,7 @@ impl Vm {
 
     /// Marks everything reachable from `work` (marked already); with
     /// `count`, every reference followed is counted into JsObj.rc.
-    fn trace_ref(&mut self, x: int, count: bool, work: &mut Vec<int>) {
+    pub fn trace_ref(&mut self, x: int, count: bool, work: &mut Vec<int>) {
         if x >= 0 {
             if count {
                 self.objs[x as usize].rc += 1;
@@ -10669,10 +10672,14 @@ impl Vm {
     fn trace(&mut self, work: &mut Vec<int>, count: bool) {
         while !work.is_empty() {
             let o = work.pop().unwrap();
-            let (proto, env, cold, nv, xe) = {
+            let (proto, env, cold, nv, xe, node) = {
                 let ob = crate::rvm::obj_at(&self.objs, o as usize);
-                (ob.proto, ob.env, ob.cold, ob.nv as usize, ob.elems as usize)
+                (ob.proto, ob.env, ob.cold, ob.nv as usize, ob.elems as usize, if ob.class == C_OBJECT { ob.pos } else { 0 })
             };
+            if node >= crate::dom::NODE_POS {
+                // a DOM node's object: its whole tree lives
+                self.trace_node((node - crate::dom::NODE_POS) as int, count, work);
+            }
             self.trace_ref(proto as int, count, work);
             self.trace_ref(env as int, count, work);
             if cold != 0 {
@@ -10831,6 +10838,9 @@ impl Vm {
                 drop_bufs(&mut self.objs[i2], &mut self.evecs[e].v);
             }
             i2 += 1;
+        }
+        if !self.dom.nodes.is_empty() {
+            self.dom_sweep(true);
         }
         // the free element vectors' buffers go too
         let ne = self.efree.len();
@@ -11120,6 +11130,7 @@ impl Vm {
         for r in roots {
             self.objs[r as usize].marked = true;
         }
+        self.dom_sweep(false);
         out
     }
 
@@ -11143,6 +11154,7 @@ impl Vm {
             }
             i += 1;
         }
+        self.dom_recount(false);
         i = 0;
         while i < total {
             if !self.objs[i].free && self.objs[i].rc == 0 && self.rc_on {
@@ -11197,6 +11209,7 @@ impl Vm {
             }
             i += 1;
         }
+        self.dom_recount(true);
         i = 1;
         while i < ns {
             if self.strs[i].flag != 2 && self.strs[i].up >= 0 {

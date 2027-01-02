@@ -23,7 +23,7 @@ use crate::value::*;
 use crate::vm::*;
 
 /// Bumped when the text or what it holds changes.
-pub const SNAPSHOT_FORMAT: int = 3;
+pub const SNAPSHOT_FORMAT: int = 4;
 
 struct Strings {
     /// by handle: a text many values share (a program's source, which
@@ -471,6 +471,7 @@ pub fn snapshot(vm: &Vm) -> String {
     for h in vm.handlers.iter() {
         put_ints(&mut b, &vec![h.frame, h.catch_pc, h.sp, h.env]);
     }
+    put_dom(&mut b, &mut st, vm);
     let mut out = String::new();
     put_num(&mut out, SNAPSHOT_FORMAT);
     put_num(&mut out, st.list.len() as int);
@@ -924,7 +925,8 @@ fn restore_as(vm: &mut Vm, text: &str, check: bool, keep_tables: bool) -> bool {
         vm.handlers.push(Handler { frame: x[0], catch_pc: x[1], sp: x[2], env: x[3] });
         i += 1;
     }
-    if r.bad || r.pos != r.len || !valid_heap(vm) || !valid_frames(vm) {
+    get_dom(&mut r, &strs, vm);
+    if r.bad || r.pos != r.len || !valid_heap(vm) || !valid_frames(vm) || !valid_dom(vm) {
         return false;
     }
     // the running functions' code unpacked, as a frame push leaves it
@@ -1176,4 +1178,212 @@ fn valid_heap(vm: &Vm) -> bool {
 /// `o` names an object that is not free.
 fn live_obj(vm: &Vm, o: int) -> bool {
     o >= 0 && o < vm.objs.len() as int && !vm.objs[o as usize].free
+}
+
+/// The DOM's table (dom.rs): 0 when no DOM uses it.
+fn put_dom(b: &mut String, st: &mut Strings, vm: &Vm) {
+    let d = &vm.dom;
+    if d.maker < 0 {
+        put_num(b, 0);
+        return;
+    }
+    put_num(b, 1);
+    put_ints(b, &vec![d.maker, d.item, d.none, d.html, d.svg, d.a_style, d.a_disabled, d.a_id, d.slots.len() as int]);
+    put_ints(b, &d.odd);
+    put_num(b, d.tags.len() as int);
+    for t in d.tags.iter() {
+        put_ints(b, &vec![t.q, t.l, t.p, t.up, t.ns, t.bits]);
+    }
+    put_num(b, d.nodes.len() as int);
+    for n in d.nodes.iter() {
+        put_num(b, n.kind as int);
+        if n.kind == 0 {
+            continue;
+        }
+        put_ints(
+            b,
+            &vec![
+                n.obj as int, n.up as int, n.first as int, n.last as int, n.prev as int, n.next as int, n.doc as int, n.host as int, n.shadow as int,
+                n.inner as int, n.n as int, n.ver as int, n.kids as int, n.id as int, n.tag as int, n.told as int, if n.manual { 1 } else { 0 },
+            ],
+        );
+        put_val(b, st, vm, &n.data);
+        put_num(b, n.an.len() as int);
+        let mut i: usize = 0;
+        while i < n.an.len() {
+            put_num(b, n.an[i] as int);
+            put_val(b, st, vm, &n.av[i]);
+            i += 1;
+        }
+    }
+}
+
+fn get_dom(r: &mut Reader, strs: &Vec<Val>, vm: &mut Vm) {
+    vm.dom = crate::dom::Dom::new();
+    if r.num() != 1 {
+        return;
+    }
+    let h = get_ints(r);
+    if h.len() != 9 || h[8] < 1 || h[8] > r.len as int {
+        r.bad = true;
+        return;
+    }
+    vm.dom.maker = h[0];
+    vm.dom.item = h[1];
+    vm.dom.none = h[2];
+    vm.dom.html = h[3];
+    vm.dom.svg = h[4];
+    vm.dom.a_style = h[5];
+    vm.dom.a_disabled = h[6];
+    vm.dom.a_id = h[7];
+    let mut i: int = 0;
+    while i < h[8] {
+        vm.dom.slots.push(-1);
+        i += 1;
+    }
+    vm.dom.odd = get_ints(r);
+    let nt = r.num();
+    i = 0;
+    while i < nt && !r.bad {
+        let x = get_ints(r);
+        if x.len() != 6 {
+            r.bad = true;
+            return;
+        }
+        let key = format!("{} {}", x[4], x[0]);
+        vm.dom.tags.push(crate::dom::DomTag { q: x[0], l: x[1], p: x[2], up: x[3], ns: x[4], bits: x[5] });
+        vm.dom.tag_of.insert(key, i);
+        i += 1;
+    }
+    let nn = r.num();
+    i = 0;
+    while i < nn && !r.bad {
+        let kind = r.num();
+        let mut n = crate::dom::DomNode::new(kind as i32, 0);
+        if kind == 0 {
+            vm.dom.nodes.push(n);
+            vm.dom.free.push(i as i32);
+            i += 1;
+            continue;
+        }
+        let x = get_ints(r);
+        if x.len() != 17 || x[13] < 1 || x[13] >= h[8] {
+            r.bad = true;
+            return;
+        }
+        n.obj = x[0] as i32;
+        n.up = x[1] as i32;
+        n.first = x[2] as i32;
+        n.last = x[3] as i32;
+        n.prev = x[4] as i32;
+        n.next = x[5] as i32;
+        n.doc = x[6] as i32;
+        n.host = x[7] as i32;
+        n.shadow = x[8] as i32;
+        n.inner = x[9] as i32;
+        n.n = x[10] as i32;
+        n.ver = x[11] as i32;
+        n.kids = x[12] as i32;
+        n.id = x[13] as i32;
+        n.tag = x[14] as i32;
+        n.told = x[15] as i32;
+        n.manual = x[16] == 1;
+        n.data = get_val(r, strs);
+        let na = r.num();
+        let mut k: int = 0;
+        while k < na && !r.bad {
+            let a = r.num();
+            let v = get_val(r, strs);
+            n.an.push(a as i32);
+            n.av.push(v);
+            k += 1;
+        }
+        vm.dom.slots[x[13] as usize] = i as i32;
+        vm.dom.nodes.push(n);
+        i += 1;
+    }
+}
+
+/// The DOM's links name nodes that are there and agree with each other (no
+/// walk of them goes in a circle), its objects are nodes' objects.
+fn valid_dom(vm: &Vm) -> bool {
+    let d = &vm.dom;
+    let n = d.nodes.len() as int;
+    let na = vm.atom_names.len() as int;
+    let nt = d.tags.len() as int;
+    for o in vm.objs.iter() {
+        if !o.free && o.class == C_OBJECT && o.pos >= crate::dom::NODE_POS {
+            let s = (o.pos - crate::dom::NODE_POS) as int;
+            if s >= n || d.nodes[s as usize].kind == 0 {
+                return false;
+            }
+        }
+    }
+    if d.maker < 0 {
+        return true;
+    }
+    if !live_obj(vm, d.maker) || !live_obj(vm, d.none) || (d.item >= 0 && !live_obj(vm, d.item)) {
+        return false;
+    }
+    for a in vec![d.html, d.svg, d.a_style, d.a_disabled, d.a_id].iter() {
+        if *a < 0 || *a >= na {
+            return false;
+        }
+    }
+    for a in d.odd.iter() {
+        if *a < 0 || *a >= na {
+            return false;
+        }
+    }
+    for t in d.tags.iter() {
+        if t.q < 0 || t.q >= na || t.l < 0 || t.l >= na || t.up < 0 || t.up >= na || t.p < -1 || t.p >= na || t.ns < -1 || t.ns >= na {
+            return false;
+        }
+    }
+    let mut i: int = 0;
+    while i < n {
+        let x = &d.nodes[i as usize];
+        if x.kind == 0 {
+            i += 1;
+            continue;
+        }
+        for l in vec![x.up, x.first, x.last, x.prev, x.next, x.doc, x.host, x.shadow, x.inner].iter() {
+            if *l < -1 || *l as int >= n || (*l >= 0 && d.nodes[*l as usize].kind == 0) {
+                return false;
+            }
+        }
+        if x.kind == 1 && (x.tag < 0 || x.tag as int >= nt) || x.tag as int >= nt {
+            return false;
+        }
+        if x.obj != -1 && (!live_obj(vm, x.obj as int) || vm.objs[x.obj as usize].pos as int != i + crate::dom::NODE_POS as int) {
+            return false;
+        }
+        if x.kids != -1 && (!live_obj(vm, x.kids as int) || vm.objs[x.kids as usize].class != C_ARRAY) {
+            return false;
+        }
+        let me = i as i32;
+        if x.first >= 0 && (d.nodes[x.first as usize].up != me || d.nodes[x.first as usize].prev != -1) {
+            return false;
+        }
+        if x.next >= 0 && (d.nodes[x.next as usize].prev != me || d.nodes[x.next as usize].up != x.up) {
+            return false;
+        }
+        for a in x.an.iter() {
+            if *a < 0 || *a as int >= na {
+                return false;
+            }
+        }
+        // (up to a node with no parent, in no more steps than nodes)
+        let mut u = x.up;
+        let mut steps: int = 0;
+        while u >= 0 {
+            u = d.nodes[u as usize].up;
+            steps += 1;
+            if steps > n || (u >= 0 && d.nodes[u as usize].kind == 0) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
 }

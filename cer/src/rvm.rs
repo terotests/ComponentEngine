@@ -2050,6 +2050,19 @@ impl Vm {
                 self.rcode[(rb + pc) as usize].c = -3;
                 let g = self.evecs[self.objs[obj_of(&r) as usize].elems as usize].v[0];
                 let go = obj_of(&g);
+                if go >= 0 && self.objs[go as usize].class == C_NATIVE && (self.objs[go as usize].func as int) == crate::dom::NF_DOM {
+                    // a DOM node's own field or link
+                    let recv = if (w0 & 255) == R_GET_PROP { *self.rget(bp, w2) } else { self.frames[fi].this_val };
+                    let s = self.node_of(&recv);
+                    if s >= 0 {
+                        let op = self.objs[go as usize].pos as int;
+                        let q = if op < crate::dom::DF_MAKE { self.dom_quick(op, s) } else { Val::Undef() };
+                        if !q.is_undef() {
+                            self.stack[(bp + w1) as usize] = q;
+                            return false;
+                        }
+                    }
+                }
                 if go >= 0 && self.objs[go as usize].class == C_NATIVE && (self.objs[go as usize].func as int) == crate::typed::NF_TA_LEN {
                     // TypedArray.prototype.length's own getter on a typed array
                     let recv = if (w0 & 255) == R_GET_PROP { *self.rget(bp, w2) } else { self.frames[fi].this_val };
