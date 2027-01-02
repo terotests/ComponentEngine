@@ -22,4 +22,6 @@ try{new WebAssembly.Instance(m,{env:{log:1,g:1}})}catch(x){out.push(x instanceof
 out.push(WebAssembly.validate(B)+" "+WebAssembly.validate(new Uint8Array([1,2])));
 var g=new WebAssembly.Global({value:"i32",mutable:true},7);g.value=9;out.push(g.value);
 var mem=new WebAssembly.Memory({initial:1});out.push(mem.buffer.byteLength+" "+mem.grow(2)+" "+mem.buffer.byteLength);
+var BAD=[[0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,10,12,1,10,0,67,0,0,128,63,65,2,106,11],[0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,4,4,1,112,0,1,10,10,1,8,0,65,0,65,5,38,0,11],[0,97,115,109,1,0,0,0,6,6,1,112,0,65,5,11]];
+out.push(BAD.map(function(a){var u=new Uint8Array(a);try{new WebAssembly.Module(u);return "ok"}catch(x){return (x instanceof WebAssembly.CompileError)+"/"+WebAssembly.validate(u)}}).join(","));
 WebAssembly.instantiate(B,{env:{log:function(){},g:0}}).then(function(r){out.push("async "+r.instance.exports.fib(10));globalThis.done=out.join("|")});
