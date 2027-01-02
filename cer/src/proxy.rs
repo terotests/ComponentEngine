@@ -56,6 +56,7 @@ impl Vm {
         self.method(g, "__isProxy", NF_IS_PROXY, 1);
         self.method(g, "__isRegExp", NF_IS_REGEXP, 1);
         self.method(g, "__isPromise", NF_IS_PROMISE, 1);
+        self.method(g, "__rxPlain", crate::builtins::NF_RX_PLAIN, 1);
         self.method(g, "__promiseOf", NF_PROMISE_OF, 1);
         self.method(g, "__asMethod", NF_AS_METHOD, 1);
         self.method(g, "__isConstructor", NF_IS_CTOR, 1);

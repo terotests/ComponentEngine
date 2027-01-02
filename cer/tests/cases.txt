@@ -1292,3 +1292,62 @@ var s = 'ä--b---€\u{1F600}--\u{100001}-', r = [s.split('--').join('|'), s.spl
 var long = ''; for (var i = 0; i < 20000; i++) long += 'ö' + i + '\u0001'; r.push(long.split('\u0001').length); r.join(';')
 ----
 ä|b|-€😀|􀀁-;2;2;8,5;9;a||;2;20001
+
+==== js built-ins: what core-js's feature tests ask for
+var out_ = []; function out() { out_.push([].map.call(arguments, String).join(' ')); }
+var log = [];
+function t(f) { try { log.push(String(f())); } catch (e) { log.push(e instanceof Error ? e.constructor.name : 'threw ' + e); } }
+t(() => JSON.stringify(Object.values({ get a() { Object.defineProperty(this, 'b', { enumerable: true }); return 1; } })));
+t(() => { var o = Object.defineProperty({ get a() { Object.defineProperty(o, 'b', { enumerable: true }); Object.defineProperty(o, 'c', { enumerable: false }); return 1; }, c: 3 }, 'b', { value: 2, configurable: true }); return [JSON.stringify(Object.entries(o)), JSON.stringify(Object.assign({}, o))].join(); });
+t(() => { var o = Object.defineProperty({ get a() { Object.defineProperty(o, 'b', { enumerable: true }); return 1; } }, 'b', { value: 2, configurable: true }); return Object.keys(Object.assign({}, o)); });
+t(() => [Object('zq').propertyIsEnumerable(0), Object('zq').propertyIsEnumerable(2), new Uint8Array(2).propertyIsEnumerable(1), new Uint8Array(2).propertyIsEnumerable(2)]);
+t(() => [1, 2].flatMap(() => [, 1]).length);
+t(() => { var a = Object.defineProperty([0], 0, { get() { throw 1; } }); return [].sort.call(a).length + [].sort.call(Object.defineProperty({ length: 1 }, 0, { get() { throw 1; } })).length; });
+t(() => { var re = /a/; re[Symbol.match] = false; re[Symbol.replace] = null; return 'x/a/a/a/'.replaceAll(re, '-'); });
+t(() => 'aa'.replaceAll(/a/, 'b'));
+t(() => { var re = /a/g; re[Symbol.replace] = undefined; return 'a/a/g'.replace(re, 'b'); });
+t(() => { var s = /a/y; s.lastIndex = 1; return 'aa'.replace(s, 'b') + s.lastIndex; });
+t(() => { var s = /a/gy; s.lastIndex = 1; return 'aaba'.replace(s, 'x') + s.lastIndex; });
+t(() => { var r = /b/; r.lastIndex = 7; return 'ab'.search(r) + ',' + r.lastIndex; });
+t(() => { var n = 0, r = /a/; r.exec = function (s) { n++; return RegExp.prototype.exec.call(this, s); }; return [r.test('a'), 'ba'.replace(r, 'c'), 'ba'.search(r), n]; });
+t(() => 1 / new Int8Array(1).indexOf(0, -0) + 1 / new Int8Array(1).lastIndexOf(0, -1));
+t(() => DataView.length);
+t(() => [''.trimLeft === ''.trimStart, ''.trimLeft.name]);
+t(() => [Math.hypot(Infinity, NaN), Math.hypot(3e200, 4e200)]);
+t(() => Reflect.apply(Math.max, undefined));
+t(() => (2.5e-323).toExponential(0));
+t(() => { var s = []; JSON.parse('{"a":[1.0,"x"],"b":1e2}', function (k, v, c) { s.push(k + ':' + c.source); return v; }); return s; });
+t(() => { var closed = 0; function it(bad) { return { [Symbol.iterator]() { return { next() { if (bad) throw 'n'; return Object.defineProperty({}, 'value', { get() { throw 'v'; } }); }, return() { closed++; return {}; } }; } }; }
+  [true, false].forEach(b => { try { new Map(it(b)); } catch (e) {} try { Array.from(it(b)); } catch (e) {} try { for (var x of it(b)); } catch (e) {} }); return closed; });
+t(() => { var reads = 0, n = 0; new Set({ [Symbol.iterator]() { return { get next() { reads++; return () => ({ done: n++ > 2, value: n }); } }; } }); return reads; });
+out(log.join('\n'));
+out_.join('|').replace(/\n/g, '|')
+----
+[1]|[["a",1],["b",2]],{"a":1,"b":2}|a,b|true,false,true,false|2|2|x-a-|TypeError|ab|ab2|xxba0|1,7|true,bc,1,3|Infinity|1|true,trimStart|Infinity,4.9999999999999995e+200|TypeError|2e-323|0:1.0,1:"x",a:undefined,b:1e2,:undefined|0|1
+
+==== js JSON.parse: shapes, escapes, numbers
+var out_ = []; function out() { out_.push([].map.call(arguments, String).join(' ')); }
+var rows = JSON.parse('[{"a":1,"b":"x\\n\\u00e4"},{"a":2,"b":"\\ud83d\\ude00"},{"b":3,"a":4},{"a":5,"c":6},{"a":1,"a":7,"1":8,"0":9}]');
+out(JSON.stringify(rows), rows.map(r => Object.keys(r).join('')).join());
+out(JSON.parse('[0,-0,1.5,-2.25e3,1e-7,12345678901234567890,0.1,123456789012345]').map(x => Object.is(x, -0) ? '-0' : String(x)).join());
+out(['01', '1.', '[1,]', '{"a":1,}', '"\\x"', '"a\nb"', '', '1 2', 'nul', '-', '1e+', '{"a" 1}'].map(t => { try { JSON.parse(t); return 'ok'; } catch (e) { return e.name; } }).join());
+out(JSON.parse('"' + 'a\\"b'.repeat(3) + '"'), JSON.parse('{"\\u0061":1}').a, JSON.parse(' \n\t[ ] ').length);
+out_.join('|').replace(/\n/g, '|')
+----
+[{"a":1,"b":"x\nä"},{"a":2,"b":"😀"},{"b":3,"a":4},{"a":5,"c":6},{"0":9,"1":8,"a":7}] ab,ab,ba,ac,01a|0,-0,1.5,-2250,1e-7,12345678901234567000,0.1,123456789012345|SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError|a"ba"ba"b 1 0
+
+==== js JSON.rawJSON
+var out_ = []; function out() { out_.push([].map.call(arguments, String).join(' ')); }
+out(JSON.stringify({ a: JSON.rawJSON('12345678901234567890'), b: [JSON.rawJSON('"x"')] }), JSON.isRawJSON(JSON.rawJSON('1')), JSON.isRawJSON({}));
+out(['{}', '[1]', ' 1', '1 ', '', 'x'].map(t => { try { JSON.rawJSON(t); return 'ok'; } catch (e) { return e.name; } }).join(), Object.isFrozen(JSON.rawJSON('1')), Object.getPrototypeOf(JSON.rawJSON('1')));
+out_.join('|').replace(/\n/g, '|')
+----
+{"a":12345678901234567890,"b":["x"]} true false|SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError true null
+
+==== js __utf8Encode / __utf8Decode: the buffer seen as another kind, a long text
+var b = __utf8Encode('abcd'), r = [new Uint16Array(b.buffer).join(), new DataView(__utf8Encode('abcd').buffer).getUint32(0), Array.from(__utf8Encode('ä€\u{1F600}' + String.fromCharCode(0xd800))).join()];
+var s = 'abc ä€\u{1F600} '.repeat(60000), u = __utf8Encode(s);
+r.push(s.length, u.length, __utf8Decode(u) === s, __utf8Decode(new Uint8Array([97, 226, 130, 98])), String(__utf8Decode(new Uint8Array([255]), true)));
+r.join(' ')
+----
+25185,25699 1633837924 195,164,226,130,172,240,159,152,128,239,191,189 540000 840000 true a�b undefined

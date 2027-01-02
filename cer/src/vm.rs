@@ -289,6 +289,11 @@ pub struct Vm {
     /// the shape a regexp object gets (lastIndex, source and the flags);
     /// -1 until the first one is made
     pub regex_shape: int,
+    /// RegExp.prototype's `exec` slot while it has shape rx_exec_shape
+    /// and shape_epoch is rx_exec_epoch (Vm::rx_plain)
+    pub rx_exec_slot: int,
+    pub rx_exec_shape: int,
+    pub rx_exec_epoch: int,
     /// the marker of a binding in its temporal dead zone
     pub tdz_obj: int,
     /// large BigInt values (objects) by their decimal text (weak), and
@@ -887,6 +892,9 @@ impl Vm {
             callee_pair: -1,
             args_shapes: vec![-1, -1],
             regex_shape: -1,
+            rx_exec_slot: -1,
+            rx_exec_shape: -1,
+            rx_exec_epoch: -1,
             tdz_obj: -1,
             bigints: HashMap::new(),
             bigint_proto: -1,
@@ -6684,6 +6692,61 @@ impl Vm {
         it
     }
 
+    /// iter_values for a loop that steps it with iter_next: `next` of an
+    /// iterator from outside (not one of the engine's, which iter_next
+    /// steps natively) is read once, here, as GetIterator does. Such an
+    /// iterator comes wrapped: a C_ITER of kind ITER_WRAPPED whose source
+    /// is the array [iterator, next].
+    pub fn iter_open(&mut self, v: &Val) -> Val {
+        let it = self.iter_values(v);
+        if self.throwing {
+            return it;
+        }
+        let o = obj_of(&it);
+        if self.objs[o as usize].class == C_ITER || (self.objs[o as usize].class == C_GENERATOR && self.gen_plain_next(o)) {
+            return it;
+        }
+        self.temp_roots.push(it.clone());
+        let next = self.get(&it, A_NEXT);
+        self.temp_roots.pop();
+        if self.throwing {
+            return Val::Undef();
+        }
+        let pair = self.new_array(vec![it, next]);
+        let w = self.alloc(C_ITER, -1);
+        self.put_env(w, pair);
+        self.objs[w as usize].func = 0;
+        self.objs[w as usize].pos = ITER_WRAPPED;
+        Val::Obj(w)
+    }
+
+    /// A step of an iter_open iterator `w` over `pair`. One that is done or
+    /// threw (in next, done or value) is spent: nothing closes it then.
+    fn wrapped_next(&mut self, w: int, pair: int) -> Option<Val> {
+        let it = self.evecs[self.objs[pair as usize].elems as usize].v[0].clone();
+        let next = self.evecs[self.objs[pair as usize].elems as usize].v[1].clone();
+        let r = self.call_fixed(next, it, 0, Val::Undef(), Val::Undef(), Val::Undef());
+        if !self.throwing {
+            if !is_obj(&r) {
+                self.throw_type("Iterator result is not an object");
+            } else {
+                self.temp_roots.push(r.clone());
+                let done = self.get(&r, A_DONE);
+                if !self.throwing && !self.truthy_v(&done) {
+                    let v = self.get(&r, A_VALUE);
+                    self.temp_roots.pop();
+                    if !self.throwing {
+                        return Some(v);
+                    }
+                } else {
+                    self.temp_roots.pop();
+                }
+            }
+        }
+        self.put_env(w, -1);
+        None
+    }
+
     /// An array iterator's step over an object not an array: its length
     /// read again (a typed array out of bounds throws), then element i.
     fn array_like_next(&mut self, o: int, src: int, i: int, kind: int) -> Option<Val> {
@@ -6773,6 +6836,9 @@ impl Vm {
             if kind == 16 {
                 return self.string_iter_next(o, src, i);
             }
+            if kind == (ITER_WRAPPED as int) {
+                return self.wrapped_next(o, src);
+            }
             if (kind & 3) == 3 {
                 return self.for_in_next(o, src, i, kind >> 2);
             }
@@ -6849,7 +6915,7 @@ impl Vm {
                 return self.evecs[self.objs[o as usize].elems as usize].v.clone();
             }
         }
-        let it = self.iter_values(v);
+        let it = self.iter_open(v);
         let mut out: Vec<Val> = Vec::new();
         if self.throwing {
             return out;
@@ -6956,7 +7022,7 @@ impl Vm {
                 return self.evecs[self.objs[o as usize].elems as usize].v.clone();
             }
         }
-        let it = self.iter_values(v);
+        let it = self.iter_open(v);
         let mut out: Vec<Val> = Vec::new();
         if self.throwing {
             return out;
@@ -7963,6 +8029,15 @@ impl Vm {
             return true;
         }
         false
+    }
+
+    /// The source text of the function of proto `pi` ("" for one without
+    /// text), for a profile's report.
+    pub fn proto_text(&mut self, pi: int) -> String {
+        match (&self.protos[pi as usize].src).as_str() {
+            Some(h) => self.src_text(h, self.protos[pi as usize].src_start, self.protos[pi as usize].src_end),
+            None => String::new(),
+        }
     }
 
     /// The profiler's tick (prof_on): the time since the last tick to the
@@ -9560,7 +9635,8 @@ impl Vm {
             }
             OP_ITER_VALUES => {
                 let v = self.pop();
-                let it = self.iter_values(&v);
+                // (yield* reads `next` itself, star_pair)
+                let it = if op.a == 1 { self.iter_values(&v) } else { self.iter_open(&v) };
                 if self.throwing {
                     return false;
                 }
@@ -11863,7 +11939,13 @@ pub fn json_parse_fast(vm: &mut Vm, s: &str, out: &mut Val) -> bool {
     true
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+pub fn json_parse_fast(vm: &mut Vm, s: &str, out: &mut Val) -> bool {
+    *out = vm.jc_parse(s);
+    true
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn json_parse_fast(_vm: &mut Vm, _s: &str, _out: &mut Val) -> bool {
     false
 }

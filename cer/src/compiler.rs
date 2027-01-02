@@ -2434,7 +2434,7 @@ impl Compiler {
         }
         // yield*: [iter, received, mode] around the loop
         self.expr(a);
-        self.op(OP_ITER_VALUES);
+        self.emit(OP_ITER_VALUES, 1, 0);
         self.op(OP_UNDEF);
         self.emit(OP_INT, 0, 0);
         let top = self.pc();

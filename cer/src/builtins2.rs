@@ -780,6 +780,19 @@ impl Vm {
                         NF_AP_MAP => out.push(r),
                         NF_AP_FLATMAP => {
                             if let Some(x) = (&r).as_obj() {
+                                if self.objs[x as usize].class == C_ARRAY && (self.objs[x as usize].pos == 3 || !self.colds[self.objs[x as usize].cold as usize].elems2.is_empty()) {
+                                    // with holes: they are left out
+                                    let n = self.len_of(&r);
+                                    let mut i2: int = 0;
+                                    while i2 < n {
+                                        if self.has_elem_or_prop(x, i2) {
+                                            out.push(self.get_index(&r, i2));
+                                        }
+                                        i2 += 1;
+                                    }
+                                    k += 1;
+                                    continue;
+                                }
                                 if self.objs[x as usize].class == C_ARRAY {
                                     let items = self.evecs[self.objs[x as usize].elems as usize].v.clone();
                                     for it in items {
@@ -901,6 +914,10 @@ impl Vm {
                     self.throw_type("The comparison function must be either a function or undefined");
                     return Val::Undef();
                 }
+                if id == NF_AP_SORT && self.objs[o as usize].class == C_ARRAY && self.evecs[self.objs[o as usize].elems as usize].v.len() < 2 {
+                    // nothing to order (a getter element is not read)
+                    return Val::Obj(o);
+                }
                 let mut items = self.elems_of(o);
                 let nr = self.temp_roots.len();
                 self.temp_roots.push(Val::Obj(o));
@@ -1017,6 +1034,9 @@ impl Vm {
                 let mut items = self.elems_of(o);
                 let len = items.len() as int;
                 let n = to_integer(self.to_number(&a0));
+                if self.throwing {
+                    return Val::Undef();
+                }
                 let i = if n < 0.0 { len + (n as int) } else { n as int };
                 if i < 0 || i >= len {
                     self.throw_range("Invalid index");
@@ -1846,10 +1866,51 @@ impl Vm {
                     let holder = self.new_object();
                     self.add_own(holder, self.atom_lookup(""), v, 0);
                     let sv0 = self.str_val("");
-                    return self.json_revive(&Val::Obj(holder), &sv0, &a1);
+                    self.temp_roots.push(Val::Obj(holder));
+                    let cs = s.chars().collect::<Vec<char>>();
+                    let mut pos: usize = 0;
+                    let rec = self.json_record(&cs, &mut pos, v);
+                    self.temp_roots.push(rec);
+                    let r = if self.throwing { Val::Undef() } else { self.json_revive(&Val::Obj(holder), &sv0, &a1, rec) };
+                    self.temp_roots.pop();
+                    self.temp_roots.pop();
+                    return r;
                 }
                 v
             }
+            NF_JSON_RAWJSON => {
+                let s = self.to_string(&a0);
+                if self.throwing {
+                    return Val::Undef();
+                }
+                let cs = s.chars().collect::<Vec<char>>();
+                let n = cs.len();
+                if n == 0 || is_json_ws(cs[0]) || is_json_ws(cs[n - 1]) {
+                    self.throw_syntax("Invalid value for JSON.rawJSON");
+                    return Val::Undef();
+                }
+                if cs[0] == '{' || cs[0] == '[' {
+                    self.throw_syntax("Invalid value for JSON.rawJSON");
+                    return Val::Undef();
+                }
+                let mut pos: usize = 0;
+                self.json_parse_value(&cs, &mut pos);
+                if self.throwing {
+                    return Val::Undef();
+                }
+                if pos < n {
+                    self.throw_syntax("Unexpected non-whitespace character after JSON");
+                    return Val::Undef();
+                }
+                let o = self.alloc(C_RAWJSON, -1);
+                let a = self.intern("rawJSON");
+                let sv = self.string_val(s);
+                self.add_own(o, a, sv, 0);
+                self.freeze_obj(o);
+                Val::Obj(o)
+            }
+            NF_JSON_ISRAWJSON => Val::Bool(self.class_of(&a0) == C_RAWJSON),
+            NF_RX_PLAIN => Val::Bool(self.rx_plain(obj_of(&a0))),
             // ---- RegExp
             NF_REGEXP => {
                 // IsRegExp: Symbol.match when set, else the internal slot
@@ -1918,6 +1979,16 @@ impl Vm {
             }
             NF_RP_EXEC | NF_RP_TEST => {
                 let ro = obj_of(&this);
+                if id == NF_RP_TEST && ro >= 0 && !self.rx_plain(ro) {
+                    // test goes through the object's own exec
+                    let t = self.to_str(&a0);
+                    if self.throwing {
+                        return Val::Undef();
+                    }
+                    let tv = if a0.is_str() { a0 } else { self.rc_val(t) };
+                    let m = self.rx_test_slow(this, tv);
+                    return if m < 0 { Val::Undef() } else { Val::Bool(m == 1) };
+                }
                 if ro < 0 || self.objs[ro as usize].class != C_REGEXP {
                     self.throw_type("RegExp method called on incompatible receiver");
                     return Val::Undef();
@@ -1964,10 +2035,27 @@ impl Vm {
             }
             NF_RP_FLAGS => {
                 let ro = obj_of(&this);
-                if ro < 0 || self.objs[ro as usize].class != C_REGEXP {
-                    return self.str_val("");
+                if ro < 0 {
+                    self.throw_type("RegExp.prototype.flags getter called on non-object");
+                    return Val::Undef();
                 }
-                self.string_val(self.regexp_flags(ro))
+                // the getters by name, each asked once, in this order
+                let mut fl = String::new();
+                let names: Vec<&str> = vec!["hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"];
+                let marks: Vec<&str> = vec!["d", "g", "i", "m", "s", "u", "v", "y"];
+                let mut k: usize = 0;
+                while k < 8 {
+                    let a = self.intern(names[k]);
+                    let v = self.get(&this, a);
+                    if self.throwing {
+                        return Val::Undef();
+                    }
+                    if self.truthy_v(&v) {
+                        fl.push_str(marks[k]);
+                    }
+                    k += 1;
+                }
+                self.string_val(fl)
             }
             // ---- Date
             NF_DATE => {
@@ -2491,6 +2579,14 @@ pub fn to_precision(x: double, p: int) -> String {
 pub fn to_exponential(x: double, d: int) -> String {
     let neg = x < 0.0;
     let v = if neg { -x } else { x };
+    if d == 0 && v > 0.0 && v < 1e-322 {
+        // the smallest subnormals: k * 2^-1074 (4.94e-324), where a
+        // division by a power of ten has no digits left
+        let k = (v / 5e-324).round();
+        let t = k * 4.94065645841246544;
+        let s0 = if t < 10.0 { format!("{}e-324", t.round() as int) } else { format!("{}e-323", (t / 10.0).round() as int) };
+        return if neg { format!("-{}", s0) } else { s0 };
+    }
     let s: String;
     if d < 0 {
         let t = number_to_string(v);
@@ -2578,4 +2674,9 @@ pub fn ascii_affix(s: &str, p: &str, end: bool) -> int {
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn ascii_affix(_s: &str, _p: &str, _end: bool) -> int {
     -1
+}
+
+/// JSON's white space.
+fn is_json_ws(c: char) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }

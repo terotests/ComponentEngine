@@ -182,6 +182,10 @@ pub const NF_HOST_SYNC: int = 1990;
 // JSON
 pub const NF_JSON_STRINGIFY: int = 250;
 pub const NF_JSON_PARSE: int = 251;
+pub const NF_JSON_RAWJSON: int = 252;
+pub const NF_JSON_ISRAWJSON: int = 253;
+/// __rxPlain(v): whether v is a RegExp whose exec is RegExp.prototype's own
+pub const NF_RX_PLAIN: int = 254;
 // RegExp
 pub const NF_RP_EXEC: int = 260;
 pub const NF_RP_TEST: int = 261;
@@ -801,8 +805,6 @@ impl Vm {
             ("trim", NF_SP_TRIM, 0),
             ("trimStart", NF_SP_TRIMSTART, 0),
             ("trimEnd", NF_SP_TRIMEND, 0),
-            ("trimLeft", NF_SP_TRIMSTART, 0),
-            ("trimRight", NF_SP_TRIMEND, 0),
             ("split", NF_SP_SPLIT, 2),
             ("replace", NF_SP_REPLACE, 2),
             ("replaceAll", NF_SP_REPLACEALL, 2),
@@ -934,6 +936,8 @@ impl Vm {
         self.add_own(g, a_json, Val::Obj(json), P_HIDDEN);
         self.method(json, "stringify", NF_JSON_STRINGIFY, 3);
         self.method(json, "parse", NF_JSON_PARSE, 2);
+        self.method(json, "rawJSON", NF_JSON_RAWJSON, 1);
+        self.method(json, "isRawJSON", NF_JSON_ISRAWJSON, 1);
 
         // Reflect
         let reflect = self.new_object();
@@ -1600,16 +1604,117 @@ impl Vm {
         out
     }
 
+    /// Whether object `o` is a RegExp straight on RegExp.prototype whose
+    /// `exec` is the built-in one (none of its own, the prototype's not
+    /// replaced): String.prototype's methods and RegExp.prototype's may
+    /// match it natively.
+    pub fn rx_plain(&mut self, o: int) -> bool {
+        if o < 0 || self.objs[o as usize].class != C_REGEXP || (self.objs[o as usize].proto as int) != self.regexp_proto {
+            return false;
+        }
+        if (self.objs[o as usize].shape as int) != self.regex_shape {
+            // (anything beside lastIndex could be an exec, a flags or a
+            // Symbol.replace of its own)
+            if self.own_keys(o, true, true).len() != 1 {
+                return false;
+            }
+        }
+        let rp = self.regexp_proto;
+        let sh = self.objs[rp as usize].shape as int;
+        if self.rx_exec_shape != sh || self.rx_exec_epoch != self.shape_epoch {
+            let a = self.intern("exec");
+            let slot = self.find(rp, a);
+            if slot < 0 || (self.attr_at(rp, slot) & P_ACCESSOR) != 0 {
+                return false;
+            }
+            self.rx_exec_slot = slot;
+            self.rx_exec_shape = sh;
+            self.rx_exec_epoch = self.shape_epoch;
+        }
+        let f = obj_of(&self.objs[rp as usize].get_slot(self.rx_exec_slot as usize));
+        f >= 0 && self.objs[f as usize].class == C_NATIVE && (self.objs[f as usize].func as int) == NF_RP_EXEC
+    }
+
+    /// RegExpExec(R, S) as a test, for an R whose `exec` is its own: 1 a
+    /// match, 0 none, -1 threw.
+    pub fn rx_test_slow(&mut self, r: Val, s: Val) -> int {
+        let a = self.intern("exec");
+        let f = self.get(&r, a);
+        if self.throwing {
+            return -1;
+        }
+        if self.is_callable(&f) {
+            let m = self.call_fixed(f, r, 1, s, Val::Undef(), Val::Undef());
+            if self.throwing {
+                return -1;
+            }
+            if m.is_null() {
+                return 0;
+            }
+            if !is_obj(&m) {
+                self.throw_type("exec result must be an object or null");
+                return -1;
+            }
+            return 1;
+        }
+        if self.class_of(&r) != C_REGEXP {
+            self.throw_type("RegExp.prototype.test called on incompatible receiver");
+            return -1;
+        }
+        let t = self.to_str(&s);
+        let m = self.regexp_exec_in(obj_of(&r), &t, s, false);
+        if self.throwing { -1 } else if m.is_null() { 0 } else { 1 }
+    }
+
     /// A __fastWrap method `f` on the stack frame at fpos, for a string
     /// `this` and text (or no) operands: replace / replaceAll of a text by a
     /// text, split by a text. True when done, the result in stack[fpos];
     /// else the prelude's function runs (call_native).
     #[inline(never)]
+    /// Whether a RegExp's lastIndex is a plain +0: search writes nothing.
+    fn at_start(&mut self, ro: int, re: &Val) -> bool {
+        let li = self.get_obj(ro, A_LASTINDEX, re);
+        li.is_num() && li.num() == 0.0 && 1.0 / li.num() > 0.0
+    }
+
+    /// Whether an object has own keys that own_keys(.., false, ..) left out
+    /// (`shown` of them were listed).
+    fn hides_keys(&self, o: int, shown: int) -> bool {
+        let sh = self.objs[o as usize].shape as int;
+        (self.shapes[sh as usize].nkeys as int) != shown
+    }
+
+    /// Whether a plain object has the own property now, enumerable.
+    fn key_shown(&mut self, o: int, k: &Val) -> bool {
+        let (i, a) = self.to_key(k);
+        let atom = if i >= 0 { self.index_atom(i) } else { a };
+        let slot = self.find(o, atom);
+        slot >= 0 && (self.attr_at(o, slot) & P_HIDDEN) == 0
+    }
+
     pub fn fast_wrap(&mut self, f: int, fpos: int, argc: int) -> bool {
         let inner = self.objs[f as usize].pos as int;
         let bp = (fpos + 2) as usize;
         if inner == NF_PR_THEN || inner == NF_PR_CATCH || inner == NF_PR_RESOLVE {
             return self.promise_fast(inner, fpos, argc);
+        }
+        if inner < 0 {
+            // RegExp.prototype's Symbol.match / replace / search / split on
+            // a string: String.prototype's native (-inner) the other way
+            // round
+            let re = self.stack[bp - 1];
+            let text = if argc >= 1 { self.stack[bp] } else { Val::Undef() };
+            let ro = obj_of(&re);
+            if !text.is_str() || ro < 0 || !self.rx_plain(ro) {
+                return false;
+            }
+            if -inner == NF_SP_SEARCH && !self.at_start(ro, &re) {
+                return false;
+            }
+            let x = if argc >= 2 { self.stack[bp + 1] } else { Val::Undef() };
+            let r = self.call_native2(-inner, -1, text, &vec![re, x], false, Val::Undef());
+            self.stack[fpos as usize] = r;
+            return true;
         }
         let h = if let Some(h) = (self.stack[bp - 1]).as_str() { h } else { return false };
         let a0 = if argc >= 1 { self.stack[bp] } else { Val::Undef() };
@@ -1624,9 +1729,17 @@ impl Vm {
         // native itself
         if inner == NF_SP_REPLACE || inner == NF_SP_REPLACEALL {
             let ro = obj_of(&a0);
-            if ro >= 0 && self.objs[ro as usize].class == C_REGEXP && (self.objs[ro as usize].proto as int) == self.regexp_proto {
+            if ro >= 0 && self.rx_plain(ro) {
                 let s = self.sget(h);
                 let r = self.string_replace(&s, &a0, &a1, inner == NF_SP_REPLACEALL);
+                self.stack[fpos as usize] = r;
+                return true;
+            }
+        }
+        if inner == NF_SP_MATCH || inner == NF_SP_SEARCH || inner == NF_SP_SPLIT {
+            let ro = obj_of(&a0);
+            if ro >= 0 && self.rx_plain(ro) && (inner != NF_SP_SEARCH || self.at_start(ro, &a0)) {
+                let r = self.call_native2(inner, -1, self.stack[bp - 1], &vec![a0, a1], false, Val::Undef());
                 self.stack[fpos as usize] = r;
                 return true;
             }
@@ -1675,13 +1788,18 @@ impl Vm {
             let nidx = self.regexes[idx as usize].name_index.clone();
             let ngroups = self.regexes[idx as usize].ngroups;
             let uni = self.regexes[idx as usize].unicode || self.regexes[idx as usize].unicode_sets;
+            let sticky = self.regexes[idx as usize].sticky;
             let mut start: int = 0;
+            let mut stuck = false;
             if !global {
                 // RegExpBuiltinExec's ToLength(lastIndex): its valueOf runs
                 let li = self.get_obj(ro, A_LASTINDEX, pattern);
-                self.to_number(&li);
+                let lin = to_integer(self.to_number(&li));
                 if self.throwing {
                     return Val::Undef();
+                }
+                if sticky && lin > 0.0 {
+                    start = if lin > units.len() as double { units.len() as int + 1 } else { lin as int };
                 }
             } else {
                 // @@replace's Set(rx, "lastIndex", 0, true): a frozen one
@@ -1707,6 +1825,14 @@ impl Vm {
                 self.rx_last_caps = caps.clone();
                 self.rx_last_uo = 0;
                 let (ms, me) = (caps[0], caps[1]);
+                if sticky && !global {
+                    // (before the replacer is called, as its exec does)
+                    stuck = true;
+                    self.set_last_index(ro, me as double);
+                    if self.throwing {
+                        return Val::Undef();
+                    }
+                }
                 jsstr::push_js(&mut out, jsstr::sub_units(s.as_str(), units, last, ms).as_str());
                 if plain_repl {
                     // a text without `$`: itself, no captures made
@@ -1765,6 +1891,11 @@ impl Vm {
             }
             if global {
                 self.set_obj(ro, A_LASTINDEX, Val::Num(0.0));
+            } else if sticky && !stuck {
+                self.set_last_index(ro, 0.0);
+                if self.throwing {
+                    return Val::Undef();
+                }
             }
             jsstr::push_js(&mut out, jsstr::sub_units(s.as_str(), units, last, units.len() as int).as_str());
             return self.string_val(out);
@@ -1861,6 +1992,11 @@ impl Vm {
                 let caps = self.regexes[idx as usize].exec(units, q);
                 self.rx_after();
                 if caps.is_empty() {
+                    if self.regexes[idx as usize].sticky && !self.throwing {
+                        // (a sticky one is tried at every index)
+                        q = adv_index(units, q, uni);
+                        continue;
+                    }
                     break;
                 }
                 self.rx_last_s = s.clone();
@@ -3325,6 +3461,13 @@ impl Vm {
         true
     }
 
+    /// The text of a JSON.rawJSON object.
+    pub fn raw_json_text(&mut self, o: int) -> String {
+        let a = self.intern("rawJSON");
+        let t = self.get(&Val::Obj(o), a);
+        self.to_string(&t)
+    }
+
     /// writes a value json_skip does not leave out; false only when throwing
     pub fn json_write(&mut self, v: Val, replacer: &Val, allow: &Vec<String>, gap: &str, indent: &str, stack: &mut Vec<int>, out: &mut String) -> bool {
         if self.poll(16) {
@@ -3379,6 +3522,11 @@ impl Vm {
                 if self.objs[o as usize].class == C_BIGINT {
                     self.throw_type("Do not know how to serialize a BigInt");
                     return false;
+                }
+                if self.objs[o as usize].class == C_RAWJSON {
+                    let raw = self.raw_json_text(o);
+                    out.push_str(raw.as_str());
+                    return true;
                 }
                 for s in stack.iter() {
                     if *s == o {
@@ -3728,6 +3876,296 @@ impl Vm {
         Val::Undef()
     }
 
+    /// JSON.parse over the text's UTF-8 bytes with no char vector: what
+    /// json_parse_fast (vm.rs) does in Rust, written for C++ (byte reads,
+    /// no slices borrowed). The value, or undefined with throwing set.
+    #[allow(dead_code)]
+    pub fn jc_parse(&mut self, s: &str) -> Val {
+        let mut pos: int = 0;
+        let mut memo: Vec<int> = vec![-1; 128];
+        let v = self.jc_value(s, &mut pos, &mut memo, 0);
+        if self.throwing {
+            return Val::Undef();
+        }
+        jc_ws(s, &mut pos);
+        if pos < (s.as_bytes().len() as int) {
+            self.throw_syntax("Unexpected non-whitespace character after JSON");
+            return Val::Undef();
+        }
+        v
+    }
+
+    /// The string whose opening quote is at `pos`, pos left after it.
+    #[allow(dead_code)]
+    fn jc_string(&mut self, s: &str, pos: &mut int) -> String {
+        let n = s.as_bytes().len() as int;
+        let start = *pos + 1;
+        let mut i = jc_run(s, start, n);
+        if i < n && jsstr::byte_at(s, i) == 34 {
+            *pos = i + 1;
+            return jsstr::byte_slice(s, start, i);
+        }
+        let mut buf = jsstr::byte_slice(s, start, i);
+        while i < n {
+            let c = jsstr::byte_at(s, i);
+            if c == 34 {
+                *pos = i + 1;
+                return buf;
+            }
+            if c < 32 {
+                self.throw_syntax("Bad control character in string literal in JSON");
+                return buf;
+            }
+            // a backslash: jc_run stops at nothing else
+            i += 1;
+            if i >= n {
+                break;
+            }
+            let e = jsstr::byte_at(s, i);
+            i += 1;
+            if e == 117 {
+                let mut v = jc_hex4(s, i, n);
+                if v < 0 {
+                    self.throw_syntax("Bad Unicode escape in JSON");
+                    return buf;
+                }
+                i += 4;
+                // a surrogate pair written as two escapes
+                if v >= 0xd800 && v <= 0xdbff && i + 5 < n && jsstr::byte_at(s, i) == 92 && jsstr::byte_at(s, i + 1) == 117 {
+                    let lo = jc_hex4(s, i + 2, n);
+                    if lo >= 0xdc00 && lo <= 0xdfff {
+                        i += 6;
+                        v = 0x10000 + ((v - 0xd800) << 10) + (lo - 0xdc00);
+                    }
+                }
+                jsstr::push_code(&mut buf, v);
+            } else {
+                let d: int = if e == 110 { 10 } else if e == 116 { 9 } else if e == 114 { 13 } else if e == 98 { 8 } else if e == 102 { 12 } else if e == 47 || e == 92 || e == 34 { e } else { -1 };
+                if d < 0 {
+                    self.throw_syntax("Bad escaped character in JSON");
+                    return buf;
+                }
+                jsstr::push_cp(&mut buf, d);
+            }
+            let j = jc_run(s, i, n);
+            if j > i {
+                buf.push_str(jsstr::byte_slice(s, i, j).as_str());
+                i = j;
+            }
+        }
+        self.throw_syntax("Unterminated string in JSON");
+        buf
+    }
+
+    #[allow(dead_code)]
+    fn jc_value(&mut self, s: &str, pos: &mut int, memo: &mut Vec<int>, depth: int) -> Val {
+        jc_ws(s, pos);
+        let n = s.as_bytes().len() as int;
+        if *pos >= n {
+            self.throw_syntax("Unexpected end of JSON input");
+            return Val::Undef();
+        }
+        let c = jsstr::byte_at(s, *pos);
+        if c == 34 {
+            let t = self.jc_string(s, pos);
+            if self.throwing {
+                return Val::Undef();
+            }
+            return self.string_val(t);
+        }
+        if c == 123 || c == 91 {
+            if self.poll(64) {
+                return Val::Undef();
+            }
+            if (depth & 31) == 31 && self.stack_exhausted() {
+                self.throw_range("Maximum call stack size exceeded");
+                return Val::Undef();
+            }
+            *pos += 1;
+            let r = if c == 123 { self.jc_object(s, pos, memo, depth) } else { self.jc_array(s, pos, memo, depth) };
+            self.temp_roots.pop();
+            return r;
+        }
+        if c == 116 && jc_lit(s, *pos, n, "true") {
+            *pos += 4;
+            return Val::Bool(true);
+        }
+        if c == 102 && jc_lit(s, *pos, n, "false") {
+            *pos += 5;
+            return Val::Bool(false);
+        }
+        if c == 110 && jc_lit(s, *pos, n, "null") {
+            *pos += 4;
+            return Val::Null();
+        }
+        if c == 45 || (c >= 48 && c <= 57) {
+            return self.jc_number(s, pos, c == 45);
+        }
+        let mut e = *pos + 1;
+        while e < n && (jsstr::byte_at(s, e) & 0xc0) == 0x80 {
+            e += 1;
+        }
+        self.throw_syntax(format!("Unexpected token '{}' in JSON", jsstr::byte_slice(s, *pos, e)).as_str());
+        Val::Undef()
+    }
+
+    /// After a `{`: the object, left on temp_roots (the caller pops it).
+    #[allow(dead_code)]
+    fn jc_object(&mut self, s: &str, pos: &mut int, memo: &mut Vec<int>, depth: int) -> Val {
+        let n = s.as_bytes().len() as int;
+        let o = self.new_object();
+        self.temp_roots.push(Val::Obj(o));
+        jc_ws(s, pos);
+        if *pos < n && jsstr::byte_at(s, *pos) == 125 {
+            *pos += 1;
+            return Val::Obj(o);
+        }
+        loop {
+            jc_ws(s, pos);
+            if *pos >= n || jsstr::byte_at(s, *pos) != 34 {
+                self.throw_syntax("Unexpected token in JSON");
+                return Val::Undef();
+            }
+            // the key a shared shape last gained in this text (`memo`,
+            // direct-mapped by shape: shape, atom) is new to o: no string
+            // made for it
+            let sh0 = self.objs[o as usize].shape as int;
+            let mi = ((sh0 & 63) * 2) as usize;
+            let mut atom: int = -1;
+            let mut fresh = false;
+            if memo[mi] == sh0 {
+                let ma = memo[mi + 1];
+                let kl = self.atom_names[ma as usize].as_bytes().len() as int;
+                let p = *pos + 1;
+                if p + kl < n && jsstr::byte_at(s, p + kl) == 34 && jc_lit(s, p, n, self.atom_names[ma as usize].as_str()) {
+                    fresh = true;
+                    atom = ma;
+                    *pos = p + kl + 1;
+                }
+            }
+            if !fresh {
+                let k = self.jc_string(s, pos);
+                if self.throwing {
+                    return Val::Undef();
+                }
+                let ki = jsstr::array_index(k.as_str());
+                atom = if ki >= 0 { self.index_atom(ki) } else { self.intern(k.as_str()) };
+            }
+            jc_ws(s, pos);
+            if *pos >= n || jsstr::byte_at(s, *pos) != 58 {
+                self.throw_syntax("Expected ':' in JSON");
+                return Val::Undef();
+            }
+            *pos += 1;
+            let v = self.jc_value(s, pos, memo, depth + 1);
+            if self.throwing {
+                return Val::Undef();
+            }
+            if fresh {
+                self.add_own(o, atom, v, 0);
+            } else {
+                self.define(o, atom, v, 0);
+                let sh1 = self.objs[o as usize].shape as int;
+                if sh1 != sh0 && !self.shapes[sh0 as usize].owned && !self.shapes[sh1 as usize].owned {
+                    memo[mi] = sh0;
+                    memo[mi + 1] = atom;
+                }
+            }
+            jc_ws(s, pos);
+            let d: int = if *pos < n { jsstr::byte_at(s, *pos) } else { -1 };
+            if d != 44 && d != 125 {
+                self.throw_syntax("Unexpected token in JSON");
+                return Val::Undef();
+            }
+            *pos += 1;
+            if d == 125 {
+                return Val::Obj(o);
+            }
+        }
+    }
+
+    /// After a `[`: the array, left on temp_roots (the caller pops it).
+    #[allow(dead_code)]
+    fn jc_array(&mut self, s: &str, pos: &mut int, memo: &mut Vec<int>, depth: int) -> Val {
+        let n = s.as_bytes().len() as int;
+        let a = self.new_array(Vec::new());
+        self.temp_roots.push(Val::Obj(a));
+        jc_ws(s, pos);
+        if *pos < n && jsstr::byte_at(s, *pos) == 93 {
+            *pos += 1;
+            return Val::Obj(a);
+        }
+        loop {
+            let v = self.jc_value(s, pos, memo, depth + 1);
+            if self.throwing {
+                return Val::Undef();
+            }
+            self.push_elem(a, v);
+            jc_ws(s, pos);
+            let d: int = if *pos < n { jsstr::byte_at(s, *pos) } else { -1 };
+            if d != 44 && d != 93 {
+                self.throw_syntax("Unexpected token in JSON");
+                return Val::Undef();
+            }
+            *pos += 1;
+            if d == 93 {
+                return Val::Obj(a);
+            }
+        }
+    }
+
+    /// -?(0|[1-9]d*)(.d+)?([eE][+-]?d+)?
+    #[allow(dead_code)]
+    fn jc_number(&mut self, s: &str, pos: &mut int, neg: bool) -> Val {
+        let n = s.as_bytes().len() as int;
+        let start = *pos;
+        let d0 = if neg { start + 1 } else { start };
+        // an integer of up to 15 digits is exact as it is summed
+        let mut iv: double = 0.0;
+        let mut i = d0;
+        while i < n && jc_digit(s, i) {
+            iv = iv * 10.0 + ((jsstr::byte_at(s, i) - 48) as double);
+            i += 1;
+        }
+        let nd = i - d0;
+        let mut ok = nd > 0 && (nd == 1 || jsstr::byte_at(s, d0) != 48);
+        let mut whole = true;
+        if ok && i < n && jsstr::byte_at(s, i) == 46 {
+            whole = false;
+            i += 1;
+            let f = i;
+            while i < n && jc_digit(s, i) {
+                i += 1;
+            }
+            ok = i > f;
+        }
+        if ok && i < n && (jsstr::byte_at(s, i) | 32) == 101 {
+            whole = false;
+            i += 1;
+            if i < n && (jsstr::byte_at(s, i) == 43 || jsstr::byte_at(s, i) == 45) {
+                i += 1;
+            }
+            let e = i;
+            while i < n && jc_digit(s, i) {
+                i += 1;
+            }
+            ok = i > e;
+        }
+        if ok && i < n {
+            let c = jsstr::byte_at(s, i);
+            ok = !(c == 46 || c == 43 || c == 45 || (c | 32) == 101);
+        }
+        if !ok {
+            self.throw_syntax("Unexpected number in JSON");
+            return Val::Undef();
+        }
+        *pos = i;
+        if whole && nd <= 15 {
+            return Val::Num(if neg { -iv } else { iv });
+        }
+        Val::Num(string_to_number(jsstr::byte_slice(s, start, i).as_str()))
+    }
+
     pub fn json_ws(&self, cs: &Vec<char>, pos: &mut usize) {
         while *pos < cs.len() && (cs[*pos] == ' ' || cs[*pos] == '\t' || cs[*pos] == '\n' || cs[*pos] == '\r') {
             *pos += 1;
@@ -3829,7 +4267,81 @@ impl Vm {
         s
     }
 
-    pub fn json_revive(&mut self, holder: &Val, key: &Val, reviver: &Val) -> Val {
+    /// JSON.parse's record of value `v` whose text starts at `pos`, for the
+    /// reviver's context: the array [v, its source text (a primitive's),
+    /// the records below it (an array's in an array, an object's in an
+    /// object by key)]. The text has been parsed once: it is valid.
+    pub fn json_record(&mut self, cs: &Vec<char>, pos: &mut usize, v: Val) -> Val {
+        if self.stack_exhausted() {
+            self.throw_range("Maximum call stack size exceeded");
+            return Val::Undef();
+        }
+        self.json_ws(cs, pos);
+        let rec = self.new_array(vec![v, Val::Undef(), Val::Undef()]);
+        self.temp_roots.push(Val::Obj(rec));
+        let c = cs[*pos];
+        if c == '{' || c == '[' {
+            let list = c == '[';
+            let kids = if list { self.new_array(Vec::new()) } else { self.alloc(C_OBJECT, -1) };
+            self.set_index(rec, 2, Val::Obj(kids));
+            *pos += 1;
+            let mut i: int = 0;
+            loop {
+                self.json_ws(cs, pos);
+                if cs[*pos] == '}' || cs[*pos] == ']' {
+                    *pos += 1;
+                    break;
+                }
+                if cs[*pos] == ',' {
+                    *pos += 1;
+                    continue;
+                }
+                if list {
+                    let kv = if is_obj(&v) { self.get_index(&v, i) } else { Val::Undef() };
+                    let r = self.json_record(cs, pos, kv);
+                    self.push_elem(kids, r);
+                    i += 1;
+                } else {
+                    let k = self.json_string(cs, pos);
+                    self.json_ws(cs, pos);
+                    *pos += 1;
+                    let key = self.string_val(k);
+                    self.temp_roots.push(key);
+                    // (a key written twice: the last one's value and record)
+                    let kv = if is_obj(&v) { self.get_elem(&v, &key) } else { Val::Undef() };
+                    let r = self.json_record(cs, pos, kv);
+                    self.define_elem(kids, &key, r, 0);
+                    self.temp_roots.pop();
+                }
+                if self.throwing {
+                    break;
+                }
+            }
+        } else {
+            let start = *pos;
+            if c == '"' {
+                self.json_string(cs, pos);
+            } else {
+                while *pos < cs.len() && !(cs[*pos] == ',' || cs[*pos] == ']' || cs[*pos] == '}' || cs[*pos] == ' ' || cs[*pos] == '\t' || cs[*pos] == '\n' || cs[*pos] == '\r') {
+                    *pos += 1;
+                }
+            }
+            let mut t = String::new();
+            let mut i = start;
+            while i < *pos {
+                t.push(cs[i]);
+                i += 1;
+            }
+            let sv = self.string_val(t);
+            self.set_index(rec, 1, sv);
+        }
+        self.temp_roots.pop();
+        Val::Obj(rec)
+    }
+
+    /// InternalizeJSONProperty: `rec` the record (json_record) of what the
+    /// text had there, or undefined.
+    pub fn json_revive(&mut self, holder: &Val, key: &Val, reviver: &Val, rec: Val) -> Val {
         // a reviver that makes the value cyclic (`this[1] = o`) walks it
         // forever: RangeError before the native stack overflows
         // (ChakraCore #3900)
@@ -3841,11 +4353,27 @@ impl Vm {
         if self.throwing {
             return Val::Undef();
         }
+        let nr = self.temp_roots.len();
+        self.temp_roots.push(v);
+        // the record holds while the value is the one parsed
+        let mut src = Val::Undef();
+        let mut kids: int = -1;
+        if is_obj(&rec) {
+            let was = self.get_index(&rec, 0);
+            if self.same_value(&was, &v) {
+                src = self.get_index(&rec, 1);
+                let kv = self.get_index(&rec, 2);
+                kids = obj_of(&kv);
+            }
+        }
         if let Some(o) = (&v).as_obj() {
             let keys = self.own_keys(o, false, false);
             for k in keys {
-                let nv = self.json_revive(&v, &k, reviver);
+                self.temp_roots.push(k);
+                let kr = if kids >= 0 && self.has_own(kids, &k) { self.get_elem(&Val::Obj(kids), &k) } else { Val::Undef() };
+                let nv = self.json_revive(&v, &k, reviver, kr);
                 if self.throwing {
+                    self.temp_roots.truncate(nr);
                     return Val::Undef();
                 }
                 if nv.is_undef() {
@@ -3853,9 +4381,16 @@ impl Vm {
                 } else {
                     self.define_elem(o, &k, nv, 0);
                 }
+                self.temp_roots.pop();
             }
         }
-        self.call_fixed(reviver.clone(), holder.clone(), 2, key.clone(), v, Val::Undef())
+        let cx = self.new_object();
+        if src.is_str() {
+            self.add_own(cx, A_SOURCE, src, 0);
+        }
+        let r = self.call_fixed(reviver.clone(), holder.clone(), 3, key.clone(), v, Val::Obj(cx));
+        self.temp_roots.truncate(nr);
+        r
     }
 
     // ---- Date
@@ -5072,7 +5607,10 @@ impl Vm {
                 return Val::Undef();
             }
             let f = self.native_fn(name.as_str(), crate::typed::NF_FAST_WRAP, len);
-            self.objs[f as usize].pos = self.objs[nat as usize].func;
+            // (a fifth argument: a method of RegExp.prototype over the
+            // String.prototype native, fast_wrap)
+            let back = args.len() > 4 && self.truthy_v(&args[4]);
+            self.objs[f as usize].pos = if back { -self.objs[nat as usize].func } else { self.objs[nat as usize].func };
             self.put_env(f, slow);
             return Val::Obj(f);
         }
@@ -5085,7 +5623,7 @@ impl Vm {
             }
             return self.call_value(Val::Obj(slow), this, args.clone());
         }
-        if id == crate::typed::NF_TA_LEN || id == crate::typed::NF_TA_SET || (id >= crate::typed::NF_DV_MAKE && id <= crate::typed::NF_DV_METHOD) {
+        if id == crate::typed::NF_TA_LEN || id == crate::typed::NF_TA_SET || id == crate::typed::NF_UTF8_ENC || id == crate::typed::NF_UTF8_DEC || (id >= crate::typed::NF_DV_MAKE && id <= crate::typed::NF_DV_METHOD) {
             return self.call_native_ta(id, &this, args);
         }
         if id == NF_SPECIES_SELF {
@@ -5666,9 +6204,14 @@ impl Vm {
                 if self.throwing {
                     return Val::Undef();
                 }
-                let keys = self.own_keys(o, false, false);
-                let mut out: Vec<Val> = Vec::new();
                 let plain = self.objs[o as usize].class == C_OBJECT;
+                let mut keys = self.own_keys(o, false, false);
+                if plain && id != NF_O_KEYS && self.hides_keys(o, keys.len() as int) {
+                    // a getter may make a hidden one enumerable: all of
+                    // them, each looked at before its Get
+                    keys = self.own_keys(o, true, false);
+                }
+                let mut out: Vec<Val> = Vec::new();
                 for k in keys {
                     if id == NF_O_KEYS {
                         out.push(k);
@@ -5677,12 +6220,8 @@ impl Vm {
                         // made it non-enumerable: it is skipped (the spec
                         // looks at each one again before its Get)
                         if plain {
-                            let (i, a) = self.to_key(&k);
-                            if i < 0 {
-                                let slot = self.find(o, a);
-                                if slot < 0 || (self.attr_at(o, slot) & P_HIDDEN) != 0 {
-                                    continue;
-                                }
+                            if !self.key_shown(o, &k) {
+                                continue;
                             }
                         }
                         let v = self.get_elem(&Val::Obj(o), &k);
@@ -5706,8 +6245,22 @@ impl Vm {
                 while i < args.len() {
                     let src = args[i].clone();
                     if let Some(so) = (&src).as_obj() {
-                        let keys = self.own_keys(so, false, true);
+                        let sh = self.objs[so as usize].shape;
+                        let ep = self.shape_epoch;
+                        let plain = self.objs[so as usize].class == C_OBJECT;
+                        let mut keys = self.own_keys(so, false, true);
+                        let hides = plain && self.hides_keys(so, keys.len() as int);
+                        if hides {
+                            keys = self.own_keys(so, true, true);
+                        }
                         for k in keys {
+                            if plain && (hides || self.objs[so as usize].shape != sh || self.shape_epoch != ep) {
+                                // a getter or setter before changed the
+                                // object: a key deleted or hidden is skipped
+                                if !self.key_shown(so, &k) {
+                                    continue;
+                                }
+                            }
                             let v = self.get_elem(&src, &k);
                             if self.throwing {
                                 return Val::Undef();
@@ -6045,6 +6598,18 @@ impl Vm {
                 if i >= 0 && (class == C_ARRAY || class == C_ARGUMENTS) {
                     return Val::Bool(i < (self.evecs[self.objs[o as usize].elems as usize].v.len() as int));
                 }
+                if i >= 0 && class == C_TYPED {
+                    return Val::Bool(i < self.ta_length(o));
+                }
+                if i >= 0 && class == C_STRING {
+                    let p = self.colds[self.objs[o as usize].cold as usize].prim;
+                    if let Some(s) = (&p).as_str() {
+                        let s = self.sget(s.clone());
+                        if i < jsstr::len(s.as_str()) {
+                            return Val::Bool(true);
+                        }
+                    }
+                }
                 let atom = if i >= 0 { self.index_atom(i) } else { a };
                 let slot = self.find(o, atom);
                 if slot < 0 {
@@ -6118,6 +6683,14 @@ impl Vm {
             // ---- Reflect
             NF_REFLECT_APPLY => {
                 let a2 = arg(&args, 2);
+                if !self.is_callable(&a0) {
+                    self.throw_type("Reflect.apply target is not a function");
+                    return Val::Undef();
+                }
+                if !is_obj(&a2) {
+                    self.throw_type("CreateListFromArrayLike called on non-object");
+                    return Val::Undef();
+                }
                 let items = self.array_like_to_vec(&a2);
                 if self.throwing {
                     return Val::Undef();
@@ -6132,6 +6705,10 @@ impl Vm {
                     return Val::Undef();
                 }
                 let a1 = arg(&args, 1);
+                if !is_obj(&a1) {
+                    self.throw_type("CreateListFromArrayLike called on non-object");
+                    return Val::Undef();
+                }
                 let items = self.array_like_to_vec(&a1);
                 if self.throwing {
                     return Val::Undef();
@@ -6237,21 +6814,35 @@ impl Vm {
             let mut s: double = 0.0;
             let mut inf = false;
             let mut nn = false;
+            let mut big = 0.0;
+            let mut ns: Vec<double> = Vec::new();
             for a in args.iter() {
-                let n = self.to_number(a);
+                let n = self.to_number(a).abs();
                 if !is_finite(n) && !is_nan(n) {
                     inf = true;
                 }
                 if is_nan(n) {
                     nn = true;
                 }
+                if n > big {
+                    big = n;
+                }
                 s += n * n;
+                ns.push(n);
             }
             if inf {
                 return Val::Num(infinity());
             }
             if nn {
                 return Val::Num(nan());
+            }
+            if big > 0.0 && (big > 1e150 || big < 1e-150) {
+                // the squares would overflow or vanish: scaled by the largest
+                let mut t = 0.0;
+                for n in ns.iter() {
+                    t += (*n / big) * (*n / big);
+                }
+                return Val::Num(big * t.sqrt());
             }
             return Val::Num(s.sqrt());
         }
@@ -6905,4 +7496,78 @@ impl JsonTokens {
         self.num.push(n);
         self.arg.push(a);
     }
+}
+
+// ---- JSON.parse over bytes (Vm::jc_parse): byte offsets into the text
+
+#[allow(dead_code)]
+fn jc_ws(s: &str, pos: &mut int) {
+    let n = s.as_bytes().len() as int;
+    let mut i = *pos;
+    while i < n {
+        let c = jsstr::byte_at(s, i);
+        if c != 32 && c != 10 && c != 13 && c != 9 {
+            break;
+        }
+        i += 1;
+    }
+    *pos = i;
+}
+
+/// Where the plain characters from `i` end: a quote, a backslash, a control
+/// character or the end.
+#[allow(dead_code)]
+fn jc_run(s: &str, i: int, n: int) -> int {
+    let mut j = i;
+    while j < n {
+        let c = jsstr::byte_at(s, j);
+        if c == 34 || c == 92 || c < 32 {
+            break;
+        }
+        j += 1;
+    }
+    j
+}
+
+#[allow(dead_code)]
+fn jc_digit(s: &str, i: int) -> bool {
+    let c = jsstr::byte_at(s, i);
+    c >= 48 && c <= 57
+}
+
+/// Whether the bytes at `i` are `w`.
+#[allow(dead_code)]
+fn jc_lit(s: &str, i: int, n: int, w: &str) -> bool {
+    let m = w.as_bytes().len() as int;
+    if i + m > n {
+        return false;
+    }
+    let mut k: int = 0;
+    while k < m {
+        if jsstr::byte_at(s, i + k) != jsstr::byte_at(w, k) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Four hex digits at i, -1 when not.
+#[allow(dead_code)]
+fn jc_hex4(s: &str, i: int, n: int) -> int {
+    if i + 4 > n {
+        return -1;
+    }
+    let mut v: int = 0;
+    let mut k: int = 0;
+    while k < 4 {
+        let h = jsstr::byte_at(s, i + k);
+        let d: int = if h >= 48 && h <= 57 { h - 48 } else if h >= 97 && h <= 102 { h - 87 } else if h >= 65 && h <= 70 { h - 55 } else { -1 };
+        if d < 0 {
+            return -1;
+        }
+        v = v * 16 + d;
+        k += 1;
+    }
+    v
 }
