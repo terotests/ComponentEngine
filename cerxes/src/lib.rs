@@ -27,6 +27,7 @@ pub mod builtins;
 pub mod builtins2;
 pub mod compiler;
 pub mod coroutine;
+pub mod dom;
 pub mod dynamic;
 pub mod esm;
 pub mod emit;
