@@ -1404,3 +1404,13 @@ p(Array.isArray([]));p(Array.isArray({}));p(Array.isArray());p(Array.isArray(new
 return o.join(";")})()
 ----
 3/29/2026, GMT+02:00;3/29/2026, GMT+03:00;3/29/2026, GMT+03:00;3/29/2026, GMT+03:00;3/29/2026, GMT+02:00;3/29/2026, GMT+02:00;02:30;02:30;02:31;01:59;01:58;29.3.2026 klo 0.30.00;29.3.2026 klo 0.30.01;1/4/2026, EST;7/4/2026, EDT;torstai 1. tammikuuta;torstai 1. tammikuuta;perjantai 2. tammikuuta;RangeError;5;Thu Jan 01;7;TypeErrorInvalid hint: x;q;TypeError;A;A;65535;B;ä;0;1;0;true;false;false;true;false;false;true;TypeError
+
+
+==== js >>> of negative int32s and of uint32s over 2^31 (a protobuf varint of five bytes): the bits as a uint32, also where the target int is 32 bits
+var c = [170, 200, 239, 221, 15], d = 0, e = c[d++], f = e & 127;
+if (e & 128 && (e = c[d++], f |= (e & 127) << 7, e & 128 && (e = c[d++], f |= (e & 127) << 14, e & 128 && (e = c[d++], f |= (e & 127) << 21, e & 128)))) { e = c[d++]; f |= e << 28; }
+var r = [f, f >>> 0, f >>> 3, (f >>> 0) >>> 3, f & 7, -1 >>> 0, -1 >>> 31, -2147483648 >>> 0, -2147483648 >>> 1, 4223394858 >>> 0, 4223394858 >>> 3, -8 >>> 28, 5 >>> 1];
+for (var i = 0, x = -123456789; i < 32; i += 5) r.push(x >>> i);
+r.join(',')
+----
+-71572438,4223394858,527924357,527924357,2,4294967295,1,2147483648,1073741824,4223394858,527924357,15,2,4171510507,130359703,4073740,127304,3978,124,3
