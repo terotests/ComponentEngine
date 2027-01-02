@@ -31,7 +31,9 @@ function externalize(src) {
     const flat = JSON.stringify(v);
     // entries are lines, key and value split by a tab, a nested key "outer|inner"
     if (entries.some((e) => /\n/.test(e) || e.split("\t").length !== 2 || e.split("\t")[0].split("|").length > 2)) throw new Error(n + " holds a separator");
-    const text = entries.join("\n");
+    // direction marks as JSON escapes: a C++ compiler warns at each one,
+    // quoting the whole megabyte line (the values are JSON or "=alias")
+    const text = entries.join("\n").replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
     // the var's whole statement, up to the line that closes it
     const start = src.indexOf("var " + n + " = ");
     let end = src.indexOf("\n};\n", start);
@@ -44,7 +46,8 @@ function externalize(src) {
 }
 let js = parts.map((f) => {
   const src = fs.readFileSync(path.join(dir, f), "utf8");
-  return /^1-.*data\.js$/.test(f) ? externalize(src) : src;
+  // the data files' direction marks sit in string literals: escaped, as in the tables
+  return /^1-.*data\.js$/.test(f) ? externalize(src).replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")) : src;
 }).join("\n");
 if (js.includes('"###') || data.some((d) => d.includes('"###'))) throw new Error('the source holds "###');
 let out = `// SPDX-License-Identifier: AGPL-3.0-or-later
