@@ -271,6 +271,10 @@ fn push_int(out: &mut String, n: int) {
 
 impl Vm {
     pub fn setup_dom(&mut self) {
+        // (a ShadowRealm has no page: the nodes are the first realm's)
+        if self.cur_realm > 0 {
+            return;
+        }
         let g = self.global;
         let d = self.new_object();
         let a = self.intern("__dom");

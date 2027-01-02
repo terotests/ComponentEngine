@@ -666,6 +666,10 @@ impl Vm {
     }
 
     pub fn well_known_symbol(&mut self, atom: int, desc: &str) -> int {
+        // one per agent: a second realm (ShadowRealm) shares the first's
+        if let Some(s) = self.symbol_atoms.get(&atom) {
+            return *s;
+        }
         let sp = self.symbol_proto;
         let s = self.alloc(C_SYMBOL, sp);
         self.objs[s as usize].pos = atom as i32;
@@ -715,7 +719,11 @@ impl Vm {
         self.iter_proto = ip;
         let pp = self.alloc(C_OBJECT, op);
         self.promise_proto = pp;
-        self.roots = vec![op, fp, g, ap, sp, np, bp, symp, ep, rp, dp, mp, setp, ip, pp];
+        // (kept: a second realm's setup adds to the first's)
+        let made = vec![op, fp, g, ap, sp, np, bp, symp, ep, rp, dp, mp, setp, ip, pp];
+        for x in made {
+            self.roots.push(x);
+        }
 
         let sv6 = self.str_val("");
         self.add_prop(fp, A_LENGTH, Val::Num(0.0), P_HIDDEN | P_READONLY);
@@ -5827,6 +5835,9 @@ impl Vm {
         }
         if id == crate::dynamic::NF_ESM_COMPILE {
             return self.call_native_esm(args);
+        }
+        if id >= 1960 && id < 1970 {
+            return self.call_native_realm(id, fobj, this, args);
         }
         if id >= 950 && id < 960 {
             return self.call_native_bigint(id, this, args, construct);
