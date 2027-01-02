@@ -12,6 +12,9 @@ function getter(proto, name, fn) {
   defineProperty(fn, 'name', { value: 'get ' + name, writable: false, enumerable: false, configurable: true });
   defineProperty(proto, name, { get: fn, set: undefined, enumerable: false, configurable: true });
 }
+function slotRec(brand) { var s = create(null); s.brand = brand; return s; }
+function toStr(v) { if (typeof v === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string'); return String(v); }
+function dataProp(o, k, v) { defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true }); }
 function coerceOptions(o) {
   if (o === undefined) return create(null);
   if (o === null) throw new TypeError('Cannot convert null to an options object');
@@ -410,7 +413,9 @@ function Locale(tagArg) {
   }
   canonU(u);
   r.u = u;
-  var s = { brand: 'Locale', locale: localeStr(r), rec: r };
+  var s = slotRec('Locale');
+  s.locale = localeStr(r);
+  s.rec = r;
   for (var q = 0; q < u.kw.length; q++) if (LOCALE_KEYS.indexOf(u.kw[q][0]) >= 0) s[u.kw[q][0]] = u.kw[q][1];
   var o = create(proto);
   SLOTS.set(o, s);
@@ -520,7 +525,7 @@ hide(LocaleP, 'getTextInfo', function getTextInfo() {
     sc = lk ? lk.script : '';
   }
   var o = {};
-  o.direction = info().rtl.indexOf(sc) >= 0 ? 'rtl' : info().ltr.indexOf(sc) >= 0 ? 'ltr' : undefined;
+  dataProp(o, 'direction', info().rtl.indexOf(sc) >= 0 ? 'rtl' : info().ltr.indexOf(sc) >= 0 ? 'ltr' : undefined);
   return o;
 });
 hide(LocaleP, 'getWeekInfo', function getWeekInfo() {
@@ -531,8 +536,8 @@ hide(LocaleP, 'getWeekInfo', function getWeekInfo() {
   while (a !== b) { a = a % 7 + 1; we.push(a); }
   we.sort();
   var o = {};
-  o.firstDay = first;
-  o.weekend = listOf(we);
+  dataProp(o, 'firstDay', first);
+  dataProp(o, 'weekend', listOf(we));
   return o;
 });
 
@@ -571,7 +576,8 @@ function resolveLocale(has, locales, options, keys, allowed) {
     var r = parseLocale('und' + m.ext);
     if (r && r.u) for (var i = 0; i < r.u.kw.length; i++) if (kw[r.u.kw[i][0]] === undefined) kw[r.u.kw[i][0]] = r.u.kw[i][1];
   }
-  var result = { dataLocale: m.locale }, supported = [];
+  var result = create(null), supported = [];
+  result.dataLocale = m.locale;
   for (var k = 0; k < keys.length; k++) {
     var key = keys[k], list = allowed(key, m.locale), value = list[0], sup = '';
     if (kw[key] !== undefined) {

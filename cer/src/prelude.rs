@@ -2885,12 +2885,15 @@ if (typeof BigInt === 'function') hide(BigInt.prototype, 'toLocaleString', funct
   var x = typeof this === 'bigint' ? this : BigInt.prototype.valueOf.call(this);
   return intl().numberLocale(x, locales, options);
 });
+// canonically equivalent strings collate equal: non-ASCII ones compare in NFC
+function nfcText(s) { for (var i = 0; i < s.length; i++) if (s.charCodeAt(i) > 127) return s.normalize('NFC'); return s; }
 hide(String.prototype, 'localeCompare', function localeCompare(that, locales, options) {
   'use strict';
   if (locales === undefined && options === undefined) {
-    if (typeof this === 'string' && typeof that === 'string') return intlCollate(this, that, '', 3);
+    if (typeof this === 'string' && typeof that === 'string') return intlCollate(nfcText(this), nfcText(that), '', 3);
     if (this === null || this === undefined) throw new TypeError('String.prototype.localeCompare called on null or undefined');
-    return intlCollate(String(this), String(that), '', 3);
+    var a = String(this), b = String(that);
+    return intlCollate(nfcText(a), nfcText(b), '', 3);
   }
   if (this === null || this === undefined) throw new TypeError('String.prototype.localeCompare called on null or undefined');
   return intl().collate(String(this), String(that), locales, options);

@@ -344,18 +344,11 @@ function wrap(pattern, inner) {
   }
   return out;
 }
-function pluralCategory(tag, digits) {
-  var li = localeIndex(tag);
-  return pluralOf(li < 0 ? 0 : li, false, digits);
-}
 function partsString(parts) { var s = ''; for (var i = 0; i < parts.length; i++) s += parts[i].value; return s; }
 function partsArray(parts, source) {
   var out = [];
   for (var i = 0; i < parts.length; i++) {
-    var o = {};
-    o.type = parts[i].type;
-    o.value = parts[i].value;
-    if (source) o.source = parts[i].source;
+    var o = source ? { type: parts[i].type, value: parts[i].value, source: parts[i].source } : { type: parts[i].type, value: parts[i].value };
     defineProperty(out, i, { value: o, writable: true, enumerable: true, configurable: true });
   }
   return out;
@@ -432,7 +425,7 @@ function NumberFormat() {
   var locales = arguments[0], options = arguments[1], nt = new.target;
   var proto = nt === undefined ? NumberFormatP : nt.prototype;
   if (!isObject(proto)) proto = NumberFormatP;
-  var nf = create(proto), s = { brand: 'NumberFormat' };
+  var nf = create(proto), s = slotRec('NumberFormat');
   initNumberFormat(s, locales, options);
   SLOTS.set(nf, s);
   if (nt === undefined && ordinaryHasInstance(NumberFormat, this)) {
@@ -557,7 +550,7 @@ hide(NumberFormatP, 'formatRangeToParts', function formatRangeToParts(a, b) {
 });
 hide(NumberFormatP, 'resolvedOptions', function resolvedOptions() {
   var s = nfSlots(this, 'resolvedOptions'), r = {};
-  var put = function (k, v) { if (v !== undefined) r[k] = v; };
+  var put = function (k, v) { if (v !== undefined) dataProp(r, k, v); };
   put('locale', s.locale);
   put('numberingSystem', s.nu);
   put('style', s.style);

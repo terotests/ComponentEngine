@@ -1,7 +1,7 @@
 var Intl = {};
 hide(Intl, 'Locale', Locale);
 [['NumberFormat', NumberFormat], ['PluralRules', PluralRules], ['DateTimeFormat', DateTimeFormat], ['Collator', Collator], ['RelativeTimeFormat', RelativeTimeFormat], ['ListFormat', ListFormat]].forEach(function (e) {
-  var supports = e[0] === 'Collator' ? collatorSupports : e[0] === 'NumberFormat' ? numHas : undefined;
+  var supports = { Collator: collatorSupports, NumberFormat: numHas, PluralRules: pluralHas, ListFormat: miscHas(LIST_DATA), RelativeTimeFormat: miscHas(REL_DATA) }[e[0]];
   hide(e[1], 'supportedLocalesOf', function supportedLocalesOf(l) { return filterLocales(supports || function (t) { return localeIndex(t) >= 0; }, l, arguments[1]); });
   tag(e[1].prototype, 'Intl.' + e[0]);
   hide(Intl, e[0], e[1]);
@@ -13,7 +13,7 @@ hide(Intl, 'supportedValuesOf', function supportedValuesOf(k) {
   if (k === 'timeZone') return intlTz(3);
   if (k === 'calendar') return ['buddhist', 'gregory'];
   if (k === 'numberingSystem') return Object.keys(NUM_DIGITS).sort();
-  if (k === 'collation') return ['default'];
+  if (k === 'collation') return allCollations();
   if (k === 'unit') return UNIT_LIST.slice();
   throw new RangeError('Invalid key : ' + k);
 });
