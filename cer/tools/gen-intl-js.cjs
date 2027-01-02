@@ -14,7 +14,7 @@ const vm = require("vm");
 const dir = path.join(__dirname, "..", "src", "intl");
 const parts = fs.readdirSync(dir).filter((f) => f.endsWith(".js")).sort();
 // the tables kept out of the script: flat ones map a locale to a string,
-// nested ones a calendar to such a map
+// nested ones a calendar to such a map; a table is lines of key<TAB>value
 const EXTERNAL = ["NUM_LOCALES", "DATE_LOCALES", "DATE_CALS", "NAMES_DATA", "REL_DATA"];
 const data = [];
 function externalize(src) {
@@ -25,12 +25,13 @@ function externalize(src) {
   for (const n of names) {
     const v = ctx.__v[n], entries = [];
     for (const [k, x] of Object.entries(v)) {
-      if (typeof x === "string") entries.push(k + "\u0001" + x);
-      else for (const [k2, y] of Object.entries(x)) entries.push(k + "\u0003" + k2 + "\u0001" + y);
+      if (typeof x === "string") entries.push(k + "\t" + x);
+      else for (const [k2, y] of Object.entries(x)) entries.push(k + "|" + k2 + "\t" + y);
     }
     const flat = JSON.stringify(v);
-    if (/\\u000[123]/.test(flat) || /[\u0001-\u0003]/.test(flat)) throw new Error(n + " holds a separator");
-    const text = entries.join("\u0002");
+    // entries are lines, key and value split by a tab, a nested key "outer|inner"
+    if (entries.some((e) => /\n/.test(e) || e.split("\t").length !== 2 || e.split("\t")[0].split("|").length > 2)) throw new Error(n + " holds a separator");
+    const text = entries.join("\n");
     // the var's whole statement, up to the line that closes it
     const start = src.indexOf("var " + n + " = ");
     let end = src.indexOf("\n};\n", start);

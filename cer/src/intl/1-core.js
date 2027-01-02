@@ -13,11 +13,11 @@ function getter(proto, name, fn) {
   defineProperty(proto, name, { get: fn, set: undefined, enumerable: false, configurable: true });
 }
 // a locale table that gen-intl-js.cjs kept out of the script, its values
-// read on first use; a nested table's keys are "outer\3inner"
+// read on first use; a nested table's keys are "outer|inner"
 function intlTableOf(i) {
-  var list = intlDataText(i).split('\u0002'), o = {};
+  var list = intlDataText(i).split('\n'), o = {};
   for (var j = 0; j < list.length; j++) {
-    var k = list[j], n = k.indexOf('\u0003');
+    var k = list[j], n = k.indexOf('|');
     if (n >= 0) { var a = k.slice(0, n); if (!o[a]) o[a] = {}; lazyEntry(o[a], k.slice(n + 1), i, k); }
     else lazyEntry(o, k, i, k);
   }

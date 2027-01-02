@@ -912,6 +912,7 @@ hide(Promise, 'withResolvers', function withResolvers() {
 // Array.prototype.toLocaleString (ECMA-402): each element's own
 // toLocaleString with the locales and options
 hide(Array.prototype, 'toLocaleString', function toLocaleString() {
+  'use strict';
   var locales = arguments[0], options = arguments[1];
   if (this === null || this === undefined) throw new TypeError('Array.prototype.toLocaleString called on null or undefined');
   var a = Object(this), n = toIntegerOrInfinity(a.length), r = '';
@@ -2923,11 +2924,13 @@ hide(DP, 'toLocaleTimeString', function toLocaleTimeString() { return intl().dat
 
 var SP_LOWER = String.prototype.toLowerCase, SP_UPPER = String.prototype.toUpperCase;
 hide(String.prototype, 'toLocaleLowerCase', function toLocaleLowerCase() {
+  'use strict';
   if (this === null || this === undefined) throw new TypeError('String.prototype.toLocaleLowerCase called on null or undefined');
   if (arguments[0] === undefined) return SP_LOWER.call(this);
   return intl().caseMap(String(this), arguments[0], false, SP_LOWER, SP_UPPER);
 });
 hide(String.prototype, 'toLocaleUpperCase', function toLocaleUpperCase() {
+  'use strict';
   if (this === null || this === undefined) throw new TypeError('String.prototype.toLocaleUpperCase called on null or undefined');
   if (arguments[0] === undefined) return SP_UPPER.call(this);
   return intl().caseMap(String(this), arguments[0], true, SP_LOWER, SP_UPPER);

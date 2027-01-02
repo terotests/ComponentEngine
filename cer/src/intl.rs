@@ -655,7 +655,7 @@ impl Vm {
     }
 
     /// from intl_js's INTL_DATA_n: the value of key, or with key "" the
-    /// keys joined by \u{2} ("" past the last table or for a missing key)
+    /// keys, one a line ("" past the last table or for a missing key)
     fn intl_data_val(&mut self, n: int, key: &str) -> Val {
         let r = if n == 0 {
             intl_data_pick(crate::intl_js::INTL_DATA_0, key)
@@ -722,19 +722,19 @@ impl Vm {
 }
 
 
-/// a table of gen-intl-js.cjs: "key\u{1}value" entries joined by \u{2};
-/// the value of key, or with key "" every key joined by \u{2}
+/// a table of gen-intl-js.cjs: lines of key, tab, value; the value of
+/// key, or with key "" every key, one a line
 pub fn intl_data_pick(text: &str, key: &str) -> String {
     let mut keys = String::new();
-    for e in text.split('\u{2}') {
-        let c = match e.find('\u{1}') {
+    for e in text.split('\n') {
+        let c = match e.find('\t') {
             Some(i) => i,
             None => e.len(),
         };
         let k = &e[0..c];
         if key.is_empty() {
             if !keys.is_empty() {
-                keys.push('\u{2}');
+                keys.push('\n');
             }
             keys.push_str(k);
         } else if k == key {
