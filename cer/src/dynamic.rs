@@ -27,6 +27,16 @@ pub const NF_FN_HASINSTANCE: int = 949;
 /// __cerxesESMCompile(source, path, async): a module's entries and script
 /// as JSON (esm.rs), for the module loader in prelude.rs
 pub const NF_ESM_COMPILE: int = 955;
+/// ShadowRealm (prelude.rs): a new realm's index; a script run in one;
+/// a wrapped function's [[Call]]; a module's namespace read in one; a
+/// value from one wrapped for the running realm
+pub const NF_REALM_NEW: int = 1960;
+pub const NF_REALM_EVAL: int = 1961;
+pub const NF_WRAPPED: int = 1962;
+pub const NF_REALM_IMPORT: int = 1963;
+pub const NF_REALM_WRAP: int = 1964;
+/// realm_record's index of Function.prototype
+pub const RR_FUNCTION_PROTO: usize = 3;
 
 impl Vm {
     pub fn setup_dynamic(&mut self) {
@@ -45,13 +55,20 @@ impl Vm {
         self.define_accessor(op, crate::vm::A_PROTO, Val::Obj(ps), 1, true);
         let rp = self.regexp_proto;
         self.method(rp, "compile", NF_RE_COMPILE, 2);
+        self.method(g, "__cerxesRealmNew", NF_REALM_NEW, 0);
+        self.method(g, "__cerxesRealmEval", NF_REALM_EVAL, 2);
+        self.method(g, "__cerxesRealmImport", NF_REALM_IMPORT, 2);
+        self.method(g, "__cerxesRealmWrap", NF_REALM_WRAP, 2);
         let th = self.native_fn("", NF_THROWER, 0);
         self.roots.push(th);
         self.thrower = th;
         self.freeze_obj(th);
-        let tz = self.alloc(C_OBJECT, -1);
-        self.roots.push(tz);
-        self.tdz_obj = tz;
+        // the temporal dead zone's marker: one for every realm
+        if self.tdz_obj < 0 {
+            let tz = self.alloc(C_OBJECT, -1);
+            self.roots.push(tz);
+            self.tdz_obj = tz;
+        }
         let fp = self.function_proto;
         let cg = th;
         let hif = self.native_fn("[Symbol.hasInstance]", NF_FN_HASINSTANCE, 1);
@@ -86,6 +103,351 @@ impl Vm {
         if let Some(f) = fc.as_obj() {
             self.put_proto(af, f);
         }
+    }
+
+    /// The running realm's intrinsics (and what the prelude registered),
+    /// in the order realm_put reads them.
+    pub fn realm_record(&self) -> Vec<int> {
+        vec![
+            self.global,
+            self.glex_rec,
+            self.object_proto,
+            self.function_proto,
+            self.array_proto,
+            self.string_proto,
+            self.number_proto,
+            self.boolean_proto,
+            self.symbol_proto,
+            self.error_proto,
+            self.type_error_proto,
+            self.range_error_proto,
+            self.reference_error_proto,
+            self.syntax_error_proto,
+            self.regexp_proto,
+            self.date_proto,
+            self.map_proto,
+            self.set_proto,
+            self.iter_proto,
+            self.promise_proto,
+            self.iterator_proto,
+            self.map_iter_proto,
+            self.set_iter_proto,
+            self.string_iter_proto,
+            self.generator_proto,
+            self.generator_function_proto,
+            self.async_function_proto,
+            self.async_generator_proto,
+            self.async_generator_function_proto,
+            self.async_from_sync,
+            self.array_generic,
+            self.proxy_hooks,
+            self.thrower,
+            self.callee_pair,
+            self.bigint_proto,
+            self.array_values_fn,
+        ]
+    }
+
+    /// Makes `r` (a realm_record) the running realm's intrinsics; the
+    /// caches that remember intrinsics' shapes start over.
+    pub fn realm_put(&mut self, r: &Vec<int>) {
+        self.global = r[0];
+        self.glex_rec = r[1];
+        self.object_proto = r[2];
+        self.function_proto = r[3];
+        self.array_proto = r[4];
+        self.string_proto = r[5];
+        self.number_proto = r[6];
+        self.boolean_proto = r[7];
+        self.symbol_proto = r[8];
+        self.error_proto = r[9];
+        self.type_error_proto = r[10];
+        self.range_error_proto = r[11];
+        self.reference_error_proto = r[12];
+        self.syntax_error_proto = r[13];
+        self.regexp_proto = r[14];
+        self.date_proto = r[15];
+        self.map_proto = r[16];
+        self.set_proto = r[17];
+        self.iter_proto = r[18];
+        self.promise_proto = r[19];
+        self.iterator_proto = r[20];
+        self.map_iter_proto = r[21];
+        self.set_iter_proto = r[22];
+        self.string_iter_proto = r[23];
+        self.generator_proto = r[24];
+        self.generator_function_proto = r[25];
+        self.async_function_proto = r[26];
+        self.async_generator_proto = r[27];
+        self.async_generator_function_proto = r[28];
+        self.async_from_sync = r[29];
+        self.array_generic = r[30];
+        self.proxy_hooks = r[31];
+        self.thrower = r[32];
+        self.callee_pair = r[33];
+        self.bigint_proto = r[34];
+        self.array_values_fn = r[35];
+        self.shape_epoch += 1;
+        self.chain_epoch += 1;
+        self.hi_epoch = -1;
+        self.rx_exec_epoch = -1;
+        self.io_shape = -1;
+        self.js_pshape = -1;
+    }
+
+    /// Runs realm `to` from here on; answers the realm that ran before.
+    pub fn realm_switch(&mut self, to: int) -> int {
+        let from = self.cur_realm;
+        if to == from || to < 0 || (to as usize) >= self.realms.len() {
+            return from;
+        }
+        let rec = self.realm_record();
+        self.realms[from as usize] = rec;
+        let r = self.realms[to as usize].clone();
+        self.realm_put(&r);
+        self.cur_realm = to;
+        from
+    }
+
+    /// A new realm (its own global object and intrinsics, the prelude run
+    /// in it), in this heap; its index, or -1 with the error thrown in the
+    /// running realm.
+    pub fn realm_new(&mut self) -> int {
+        if self.realms.is_empty() {
+            let rec = self.realm_record();
+            self.realms.push(rec);
+        }
+        let from = self.cur_realm;
+        let rec = self.realm_record();
+        self.realms[from as usize] = rec;
+        let idx = self.realms.len() as int;
+        let blank = self.realm_record();
+        self.realms.push(blank);
+        self.cur_realm = idx;
+        self.glex_rec = -1;
+        self.async_from_sync = -1;
+        self.array_generic = -1;
+        self.proxy_hooks = -1;
+        self.callee_pair = -1;
+        self.setup();
+        let _ = self.eval_source(crate::prelude::PRELUDE, false, false);
+        let failed = self.throwing;
+        if failed {
+            self.throwing = false;
+            self.exc = Val::Undef();
+        }
+        self.realm_switch(from);
+        if failed {
+            self.throw_type("ShadowRealm: the new realm did not start");
+            return -1;
+        }
+        idx
+    }
+
+    /// Function.prototype of realm `r`
+    fn realm_function_proto(&self, r: int) -> int {
+        if r == self.cur_realm {
+            return self.function_proto;
+        }
+        self.realms[r as usize][RR_FUNCTION_PROTO]
+    }
+
+    /// GetWrappedValue: `v` of realm `from` for realm `to` (primitives as
+    /// they are, a callable wrapped); a TypeError thrown in the running
+    /// realm for any other object.
+    pub fn realm_wrap(&mut self, v: Val, from: int, to: int) -> Val {
+        let t = if v.is_null() { 0 } else { self.type_index(&v) };
+        if t == 1 {
+            self.throw_type("ShadowRealm: an object cannot cross a realm's boundary");
+            return Val::Undef();
+        }
+        if t != 5 {
+            return v;
+        }
+        let target = obj_of(&v);
+        let fp = self.realm_function_proto(to);
+        let w = self.alloc(C_NATIVE, fp);
+        self.objs[w as usize].func = NF_WRAPPED as i32;
+        self.put_env(w, target);
+        self.put_prim(w, Val::Num((from * 65536 + to) as double));
+        // CopyNameAndLength; any abrupt step a TypeError
+        let mut len = 0.0;
+        let k_len = self.str_val("length");
+        let has_len = if self.objs[target as usize].class == C_PROXY {
+            let k = k_len.clone();
+            let r = self.call_native(crate::builtins::NF_OP_HASOWN, -1, Val::Obj(target), &vec![k], false, Val::Undef());
+            self.truthy_v(&r)
+        } else {
+            self.has_own(target, &k_len)
+        };
+        if !self.throwing && has_len {
+            let l = self.get_obj(target, A_LENGTH, &Val::Obj(target));
+            if !self.throwing {
+                if let Some(n) = l.as_num() {
+                    if n == crate::num::infinity() {
+                        len = n;
+                    } else if n == -crate::num::infinity() || n != n {
+                        len = 0.0;
+                    } else {
+                        let i = n.trunc();
+                        len = if i < 0.0 { 0.0 } else { i };
+                    }
+                }
+            }
+        }
+        let mut name = self.str_val("");
+        if !self.throwing {
+            let n = self.get_obj(target, A_NAME, &Val::Obj(target));
+            if !self.throwing && n.is_str() {
+                name = n;
+            }
+        }
+        if self.throwing {
+            self.throwing = false;
+            self.exc = Val::Undef();
+            self.throw_type("ShadowRealm: the wrapped function's length or name could not be read");
+            return Val::Undef();
+        }
+        self.add_prop(w, A_LENGTH, Val::Num(len), P_HIDDEN | P_READONLY);
+        self.add_prop(w, A_NAME, name, P_HIDDEN | P_READONLY);
+        Val::Obj(w)
+    }
+
+    /// The ShadowRealm natives (NF_REALM_NEW …).
+    pub fn call_native_realm(&mut self, id: int, fobj: int, this: Val, args: &Vec<Val>) -> Val {
+        let a0 = if args.is_empty() { Val::Undef() } else { args[0].clone() };
+        let a1 = if args.len() < 2 { Val::Undef() } else { args[1].clone() };
+        if id == NF_REALM_NEW {
+            let r = self.realm_new();
+            if r < 0 {
+                return Val::Undef();
+            }
+            return Val::Num(r as double);
+        }
+        if id == NF_REALM_WRAP {
+            // (value, its realm) for the running realm
+            let from = self.to_number(&a1) as int;
+            let to = self.cur_realm;
+            return self.realm_wrap(a0, from, to);
+        }
+        if id == NF_REALM_EVAL {
+            // (realm, source): PerformShadowRealmEval
+            let r = self.to_number(&a0) as int;
+            let src = match (&a1).as_str() {
+                Some(s) => self.sget(s.clone()).as_ref().clone(),
+                None => String::new(),
+            };
+            let caller = self.cur_realm;
+            self.realm_switch(r);
+            let mut v = Val::Undef();
+            let mut syntax = String::new();
+            if self.pcomp {
+                let (entry, error) = self.pcomp_program(src.as_str(), false, true);
+                if entry >= 0 {
+                    let fp = self.function_proto;
+                    let f = self.alloc(C_FUNCTION, fp);
+                    self.objs[f as usize].func = entry as i32;
+                    let g = Val::Obj(self.global);
+                    v = self.call_value(Val::Obj(f), g, Vec::new());
+                } else {
+                    syntax = error;
+                }
+            } else {
+                v = self.eval_source(src.as_str(), false, true);
+            }
+            let failed = self.throwing;
+            if failed {
+                self.throwing = false;
+                self.exc = Val::Undef();
+            }
+            self.realm_switch(caller);
+            if !syntax.is_empty() {
+                let m = syntax.replace("SyntaxError: ", "");
+                self.throw_syntax(m.as_str());
+                return Val::Undef();
+            }
+            if failed {
+                self.throw_type("ShadowRealm.prototype.evaluate: the evaluation threw");
+                return Val::Undef();
+            }
+            return self.realm_wrap(v, r, caller);
+        }
+        if id == NF_REALM_IMPORT {
+            // (realm, specifier): the module loaded, linked and run in the
+            // realm; its namespace (for the prelude's importValue), or the
+            // error thrown in the running realm as a TypeError
+            let r = self.to_number(&a0) as int;
+            let caller = self.cur_realm;
+            let a_ref = self.intern("__cerxesRef");
+            let g0 = self.global;
+            let referrer = self.get_obj(g0, a_ref, &Val::Obj(g0));
+            let a_esm0 = self.intern("__cerxesESM");
+            let esm0 = self.get_obj(g0, a_esm0, &Val::Obj(g0));
+            let mut outer = Val::Undef();
+            if let Some(e0) = esm0.as_obj() {
+                let a_st = self.intern("sourceText");
+                outer = self.get_obj(e0, a_st, &esm0);
+            }
+            if self.throwing {
+                return Val::Undef();
+            }
+            self.realm_switch(r);
+            let g = self.global;
+            let a_esm = self.intern("__cerxesESM");
+            let esm = self.get_obj(g, a_esm, &Val::Obj(g));
+            let mut ns = Val::Undef();
+            if let Some(e) = esm.as_obj() {
+                let a_now = self.intern("importNow");
+                let f = self.get_obj(e, a_now, &esm);
+                if !self.throwing {
+                    ns = self.call_value(f, esm.clone(), vec![a1, referrer, outer]);
+                }
+            }
+            let failed = self.throwing;
+            if failed {
+                self.throwing = false;
+                self.exc = Val::Undef();
+            }
+            self.realm_switch(caller);
+            if failed {
+                self.throw_type("ShadowRealm.prototype.importValue: the module could not be loaded");
+                return Val::Undef();
+            }
+            return ns;
+        }
+        // NF_WRAPPED: a wrapped function's [[Call]]
+        let target = self.objs[fobj as usize].env as int;
+        let code = match (&self.colds[self.objs[fobj as usize].cold as usize].prim).as_num() {
+            Some(n) => n as int,
+            None => 0,
+        };
+        let target_realm = code / 65536;
+        let caller = self.cur_realm;
+        let mut wargs: Vec<Val> = Vec::new();
+        for a in args.iter() {
+            let w = self.realm_wrap(a.clone(), caller, target_realm);
+            if self.throwing {
+                return Val::Undef();
+            }
+            wargs.push(w);
+        }
+        let wthis = self.realm_wrap(this, caller, target_realm);
+        if self.throwing {
+            return Val::Undef();
+        }
+        self.realm_switch(target_realm);
+        let v = self.call_value(Val::Obj(target), wthis, wargs);
+        let failed = self.throwing;
+        if failed {
+            self.throwing = false;
+            self.exc = Val::Undef();
+        }
+        self.realm_switch(caller);
+        if failed {
+            self.throw_type("a wrapped function threw");
+            return Val::Undef();
+        }
+        self.realm_wrap(v, target_realm, caller)
     }
 
     /// Compiles `src` as a script and runs it in the global scope; its
