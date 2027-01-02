@@ -33,7 +33,12 @@ const targets = (args.find((a) => a.startsWith("--targets="))?.slice(10) || "js"
 
 function run(cmd, argv, cwd) {
   const r = spawnSync(cmd, argv, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
-  if (r.status !== 0) throw new Error(cmd + " " + argv.join(" ") + "\n" + (r.stdout + r.stderr).slice(-3000));
+  if (r.status !== 0) {
+    // a compiler's first complaint matters most, and its lines can quote
+    // megabytes of source: each line cut to 300 characters
+    const out = (r.stdout + r.stderr).split("\n").map((l) => (l.length > 300 ? l.slice(0, 300) + " …" : l)).join("\n");
+    throw new Error(cmd + " " + argv.join(" ") + "\n" + (out.length > 6000 ? out.slice(0, 3000) + "\n…\n" + out.slice(-3000) : out));
+  }
 }
 
 fs.mkdirSync(BIN, { recursive: true });
