@@ -302,6 +302,10 @@ pub struct Vm {
     pub bigint_proto: int,
     pub array_values_fn: int,
     pub roots: Vec<int>,
+    /// WebAssembly's modules, instances, memories, tables and globals
+    /// (wasm.rs), and ArrayBuffer.prototype for the memories' buffers
+    pub wasm: crate::wasm::WStore,
+    pub wasm_ab_proto: int,
     /// the scripts' let / const / class bindings (the global lexical
     /// environment), an object (in `roots`) of [env, slot, kind] arrays by
     /// name; -1 before the first. Code of the script that declares one
@@ -963,6 +967,8 @@ impl Vm {
             bigint_proto: -1,
             array_values_fn: -1,
             roots: Vec::new(),
+            wasm: crate::wasm::WStore::new(),
+            wasm_ab_proto: -1,
             glex_rec: -1,
             realms: Vec::new(),
             cur_realm: 0,

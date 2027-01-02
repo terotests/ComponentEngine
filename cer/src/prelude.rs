@@ -3638,4 +3638,234 @@ defineProperty(ShadowRealmProto, 'importValue', { value: methods.importValue, wr
 defineProperty(ShadowRealmProto, Symbol.toStringTag, { value: 'ShadowRealm', writable: false, enumerable: false, configurable: true });
 defineProperty(globalThis, 'ShadowRealm', { value: ShadowRealmC, writable: true, enumerable: false, configurable: true });
 })();
+
+// ---- WebAssembly (wasm.rs, wasmx.rs): the JS API over the store's
+// modules, instances, memories, tables and globals; each object of the
+// namespace keeps its store index in SLOT
+(function () {
+var W = globalThis.__wasm;
+delete globalThis.__wasm;
+if (typeof W !== 'function' || !W(99)) return;
+var defineProperty = Object.defineProperty, create = Object.create, freeze = Object.freeze;
+var TypeErrorC = TypeError, RangeErrorC = RangeError, ErrorC = Error, PromiseC = Promise;
+var ArrayBufferC = ArrayBuffer, Uint8ArrayC = Uint8Array, isView = ArrayBuffer.isView;
+var wmGet = WeakMap.prototype.get, wmSet = WeakMap.prototype.set, wmHas = WeakMap.prototype.has;
+var SLOT = new WeakMap();
+function isObject(v) { return (typeof v === 'object' && v !== null) || typeof v === 'function'; }
+function hideV(o, name, v) { defineProperty(o, name, { value: v, writable: true, enumerable: false, configurable: true }); }
+function getterV(o, name, f, set) { defineProperty(o, name, { get: f, set: set, enumerable: false, configurable: true }); }
+function errClass(name) {
+  var C = ({ [name]: function (message, options) {
+    return Reflect.construct(ErrorC, message === undefined && options === undefined ? [] : [message, options], new.target === undefined ? C : new.target);
+  } })[name];
+  C.prototype = create(ErrorC.prototype);
+  hideV(C.prototype, 'constructor', C);
+  hideV(C.prototype, 'name', name);
+  hideV(C.prototype, 'message', '');
+  Object.setPrototypeOf(C, ErrorC);
+  return C;
+}
+var CompileError = errClass('CompileError'), LinkError = errClass('LinkError'), RuntimeError = errClass('RuntimeError');
+W(0, CompileError.prototype, LinkError.prototype, RuntimeError.prototype, ArrayBufferC.prototype);
+function slotOf(o, kind, what) {
+  var s = isObject(o) ? wmGet.call(SLOT, o) : undefined;
+  if (s === undefined || s.kind !== kind) throw new TypeErrorC(what + ': Receiver is not a WebAssembly.' + kind);
+  return s.id;
+}
+function bytesOf(src, what) {
+  if (src instanceof ArrayBufferC || (typeof SharedArrayBuffer === 'function' && src instanceof SharedArrayBuffer)) return new Uint8ArrayC(src);
+  if (isView(src)) return new Uint8ArrayC(src.buffer, src.byteOffset, src.byteLength);
+  throw new TypeErrorC(what + ': Argument 0 must be a buffer source');
+}
+function toIndex(v, what, name) {
+  var n = Number(v);
+  if (n !== n || n < 0 || n > 4294967295 || n === Infinity) throw new TypeErrorC(what + ": Property '" + name + "': value " + v + ' is not a valid integer');
+  return Math.floor(n);
+}
+var CACHE = { Memory: [], Table: [], Global: [] };
+function wrap(kind, id) {
+  var o = CACHE[kind][id];
+  if (o === undefined) {
+    o = create(NS[kind].prototype);
+    wmSet.call(SLOT, o, { kind: kind, id: id });
+    CACHE[kind][id] = o;
+  }
+  return o;
+}
+function make(self, newTarget, kind, id, proto) {
+  var p = newTarget.prototype;
+  var o = create(isObject(p) ? p : proto);
+  wmSet.call(SLOT, o, { kind: kind, id: id });
+  if (kind !== 'Module' && kind !== 'Instance') CACHE[kind][id] = o;
+  return o;
+}
+
+var Module = function Module(bytes) {
+  if (new.target === undefined) throw new TypeErrorC("WebAssembly.Module must be invoked with 'new'");
+  var id = W(1, bytesOf(bytes, 'WebAssembly.Module()'));
+  return make(this, new.target, 'Module', id, Module.prototype);
+};
+hideV(Module, 'exports', function exports(m) {
+  var id = slotOf(m, 'Module', 'WebAssembly.Module.exports()');
+  return W(4, id).map(function (e) { return { name: e[0], kind: e[1] }; });
+});
+hideV(Module, 'imports', function imports(m) {
+  var id = slotOf(m, 'Module', 'WebAssembly.Module.imports()');
+  return W(3, id).map(function (e) { return { module: e[0], name: e[1], kind: e[2] }; });
+});
+hideV(Module, 'customSections', function customSections(m, name) {
+  var id = slotOf(m, 'Module', 'WebAssembly.Module.customSections()');
+  if (name === undefined) throw new TypeErrorC('WebAssembly.Module.customSections(): Argument 1 is required');
+  return W(5, id, String(name));
+});
+
+var Instance = function Instance(module, importObject) {
+  if (new.target === undefined) throw new TypeErrorC("WebAssembly.Instance must be invoked with 'new'");
+  var mid = slotOf(module, 'Module', 'WebAssembly.Instance()');
+  var imps = W(3, mid);
+  if (importObject !== undefined && !isObject(importObject)) throw new TypeErrorC('WebAssembly.Instance(): Argument 1 must be an object');
+  if (imps.length > 0 && importObject === undefined) throw new TypeErrorC('WebAssembly.Instance(): Imports argument must be present and must be an object');
+  var vals = [];
+  for (var i = 0; i < imps.length; i++) {
+    var imp = imps[i];
+    var mod = importObject[imp[0]];
+    if (!isObject(mod)) throw new TypeErrorC('WebAssembly.Instance(): Import #' + i + ' "' + imp[0] + '": module is not an object or function');
+    var v = mod[imp[1]];
+    var what = 'WebAssembly.Instance(): Import #' + i + ' "' + imp[0] + '" "' + imp[1] + '": ';
+    if (imp[2] === 'function') {
+      if (typeof v !== 'function') throw new LinkError(what + 'function import requires a callable');
+      vals.push(v);
+    } else if (imp[2] === 'global') {
+      var s = isObject(v) ? wmGet.call(SLOT, v) : undefined;
+      if (s !== undefined && s.kind === 'Global') vals.push(s.id);
+      else if (typeof v === 'number' || typeof v === 'bigint') {
+        if (imp[4]) throw new LinkError(what + 'imported mutable global must be a WebAssembly.Global object');
+        if ((imp[3] === 'i64') !== (typeof v === 'bigint')) throw new LinkError(what + 'global import must be a number, valid Wasm reference, or WebAssembly.Global object');
+        vals.push(W(30, imp[3], false, v));
+      } else if (imp[3] === 'externref' || imp[3] === 'anyfunc') {
+        if (imp[4]) throw new LinkError(what + 'imported mutable global must be a WebAssembly.Global object');
+        vals.push(W(30, imp[3], false, v));
+      } else throw new LinkError(what + 'global import must be a number, valid Wasm reference, or WebAssembly.Global object');
+    } else {
+      var kind = imp[2] === 'memory' ? 'Memory' : 'Table';
+      var s2 = isObject(v) ? wmGet.call(SLOT, v) : undefined;
+      if (s2 === undefined || s2.kind !== kind) throw new LinkError(what + (kind === 'Memory' ? 'memory import must be a WebAssembly.Memory object' : 'table import requires a WebAssembly.Table'));
+      vals.push(s2.id);
+    }
+  }
+  var iid = W(6, mid, vals);
+  var ex = W(4, mid);
+  var exports = create(null);
+  for (var k = 0; k < ex.length; k++) {
+    var x = W(7, iid, k);
+    var kd = ex[k][1];
+    exports[ex[k][0]] = kd === 'function' ? x : wrap(kd === 'memory' ? 'Memory' : kd === 'table' ? 'Table' : 'Global', x);
+  }
+  freeze(exports);
+  var o = make(this, new.target, 'Instance', iid, Instance.prototype);
+  wmSet.call(SLOT, o, { kind: 'Instance', id: iid, exports: exports });
+  return o;
+};
+getterV(Instance.prototype, 'exports', function () {
+  var s = isObject(this) ? wmGet.call(SLOT, this) : undefined;
+  if (s === undefined || s.kind !== 'Instance') throw new TypeErrorC('WebAssembly.Instance.exports: Receiver is not a WebAssembly.Instance');
+  return s.exports;
+});
+
+var Memory = function Memory(desc) {
+  if (new.target === undefined) throw new TypeErrorC("WebAssembly.Memory must be invoked with 'new'");
+  if (!isObject(desc)) throw new TypeErrorC('WebAssembly.Memory(): Argument 0 must be a memory descriptor');
+  var ini = desc.initial !== undefined ? desc.initial : desc.minimum;
+  if (ini === undefined) throw new TypeErrorC("WebAssembly.Memory(): Property 'initial' is required");
+  var initial = toIndex(ini, 'WebAssembly.Memory()', 'initial');
+  var maximum = desc.maximum === undefined ? -1 : toIndex(desc.maximum, 'WebAssembly.Memory()', 'maximum');
+  if (initial > 65536) throw new RangeErrorC("WebAssembly.Memory(): Property 'initial': value " + initial + ' is above the upper bound 65536');
+  if (maximum > 65536) throw new RangeErrorC("WebAssembly.Memory(): Property 'maximum': value " + maximum + ' is above the upper bound 65536');
+  if (maximum >= 0 && maximum < initial) throw new RangeErrorC("WebAssembly.Memory(): Property 'maximum': value " + maximum + ' is below the lower bound ' + initial);
+  var id = W(10, initial, maximum, !!desc.shared);
+  return make(this, new.target, 'Memory', id, Memory.prototype);
+};
+getterV(Memory.prototype, 'buffer', function () { return W(11, slotOf(this, 'Memory', 'WebAssembly.Memory.buffer')); });
+hideV(Memory.prototype, 'grow', function grow(delta) {
+  var id = slotOf(this, 'Memory', 'WebAssembly.Memory.grow()');
+  var d = toIndex(delta, 'WebAssembly.Memory.grow()', 'delta');
+  var r = W(12, id, d);
+  if (r < 0) throw new RangeErrorC('WebAssembly.Memory.grow(): Maximum memory size exceeded');
+  return r;
+});
+
+var Table = function Table(desc, value) {
+  if (new.target === undefined) throw new TypeErrorC("WebAssembly.Table must be invoked with 'new'");
+  if (!isObject(desc)) throw new TypeErrorC('WebAssembly.Table(): Argument 0 must be a table descriptor');
+  var el = String(desc.element);
+  var ini = desc.initial !== undefined ? desc.initial : desc.minimum;
+  if (ini === undefined) throw new TypeErrorC("WebAssembly.Table(): Property 'initial' is required");
+  var initial = toIndex(ini, 'WebAssembly.Table()', 'initial');
+  var maximum = desc.maximum === undefined ? -1 : toIndex(desc.maximum, 'WebAssembly.Table()', 'maximum');
+  if (maximum >= 0 && maximum < initial) throw new RangeErrorC("WebAssembly.Table(): Property 'maximum': value " + maximum + ' is below the lower bound ' + initial);
+  var id = W(20, el, initial, maximum, arguments.length > 1 ? value : undefined);
+  return make(this, new.target, 'Table', id, Table.prototype);
+};
+getterV(Table.prototype, 'length', function () { return W(23, slotOf(this, 'Table', 'WebAssembly.Table.length')); });
+hideV(Table.prototype, 'get', function get(i) { return W(21, slotOf(this, 'Table', 'WebAssembly.Table.get()'), toIndex(i, 'WebAssembly.Table.get()', 'index')); });
+hideV(Table.prototype, 'set', function set(i, v) { W(22, slotOf(this, 'Table', 'WebAssembly.Table.set()'), toIndex(i, 'WebAssembly.Table.set()', 'index'), arguments.length > 1 ? v : undefined); });
+hideV(Table.prototype, 'grow', function grow(d, v) { return W(24, slotOf(this, 'Table', 'WebAssembly.Table.grow()'), toIndex(d, 'WebAssembly.Table.grow()', 'delta'), arguments.length > 1 ? v : undefined); });
+
+var Global = function Global(desc, v) {
+  if (new.target === undefined) throw new TypeErrorC("WebAssembly.Global must be invoked with 'new'");
+  if (!isObject(desc)) throw new TypeErrorC('WebAssembly.Global(): Argument 0 must be a global descriptor');
+  var mutable = !!desc.mutable;
+  var t = String(desc.value);
+  if (t !== 'i32' && t !== 'i64' && t !== 'f32' && t !== 'f64' && t !== 'anyfunc' && t !== 'funcref' && t !== 'externref') throw new TypeErrorC("WebAssembly.Global(): Descriptor property 'value' must be a WebAssembly type");
+  var id = W(30, t, mutable, v);
+  return make(this, new.target, 'Global', id, Global.prototype);
+};
+getterV(Global.prototype, 'value', function () { return W(31, slotOf(this, 'Global', 'get WebAssembly.Global.value')); }, function (v) { W(32, slotOf(this, 'Global', 'set WebAssembly.Global.value'), v); });
+hideV(Global.prototype, 'valueOf', function valueOf() { return W(31, slotOf(this, 'Global', 'WebAssembly.Global.valueOf()')); });
+
+function validate(bytes) { return W(2, bytesOf(bytes, 'WebAssembly.validate()')); }
+function compile(bytes) {
+  return new PromiseC(function (ok) { ok(new Module(bytes)); });
+}
+function instantiate(src, imports) {
+  var s = isObject(src) ? wmGet.call(SLOT, src) : undefined;
+  if (s !== undefined && s.kind === 'Module') {
+    return new PromiseC(function (ok) { ok(new Instance(src, imports)); });
+  }
+  return new PromiseC(function (ok) {
+    var m = new Module(src);
+    ok({ module: m, instance: new Instance(m, imports) });
+  });
+}
+function bytesFromResponse(source, what) {
+  return PromiseC.resolve(source).then(function (r) {
+    if (!isObject(r) || typeof r.arrayBuffer !== 'function') throw new TypeErrorC(what + ': Argument 0 must be provided and must be a Response');
+    if (r.ok === false) throw new TypeErrorC(what + ': HTTP status code is not ok');
+    return r.arrayBuffer();
+  });
+}
+function compileStreaming(source) {
+  return bytesFromResponse(source, 'WebAssembly.compileStreaming()').then(function (b) { return new Module(b); });
+}
+function instantiateStreaming(source, imports) {
+  return bytesFromResponse(source, 'WebAssembly.instantiateStreaming()').then(function (b) { return instantiate(b, imports); });
+}
+
+var NS = {};
+[['Module', Module], ['Instance', Instance], ['Memory', Memory], ['Table', Table], ['Global', Global]].forEach(function (e) {
+  defineProperty(e[1], 'prototype', { writable: false, enumerable: false, configurable: false });
+  defineProperty(e[1].prototype, Symbol.toStringTag, { value: 'WebAssembly.' + e[0], writable: false, enumerable: false, configurable: true });
+  hideV(NS, e[0], e[1]);
+});
+hideV(NS, 'CompileError', CompileError);
+hideV(NS, 'LinkError', LinkError);
+hideV(NS, 'RuntimeError', RuntimeError);
+hideV(NS, 'validate', validate);
+hideV(NS, 'compile', compile);
+hideV(NS, 'instantiate', instantiate);
+hideV(NS, 'compileStreaming', compileStreaming);
+hideV(NS, 'instantiateStreaming', instantiateStreaming);
+defineProperty(NS, Symbol.toStringTag, { value: 'WebAssembly', writable: false, enumerable: false, configurable: true });
+hideV(globalThis, 'WebAssembly', NS);
+})();
 })();"#;
