@@ -340,11 +340,11 @@ impl Tz {
             i += 1;
         }
         if !zone.has_rule || !zone.has_dst {
-            return f64::NAN;
+            return crate::num::nan();
         }
         let from = if n > 0 && zone.at[n - 1] > s { zone.at[n - 1] } else { s };
         let y0 = year_of_days((from / 86400.0).floor() as int);
-        let mut best = f64::NAN;
+        let mut best = crate::num::nan();
         let mut y = y0 - 1;
         while y <= y0 + 2 {
             let start = when_in(&zone.start, y) - (zone.std_off as double);
@@ -368,7 +368,7 @@ impl Tz {
         let n = zone.at.len();
         if zone.has_rule && zone.has_dst && (n == 0 || s > zone.at[n - 1]) {
             let y0 = year_of_days((s / 86400.0).floor() as int);
-            let mut best = f64::NAN;
+            let mut best = crate::num::nan();
             let mut y = y0 - 2;
             while y <= y0 + 1 {
                 let start = when_in(&zone.start, y) - (zone.std_off as double);
@@ -397,7 +397,7 @@ impl Tz {
                 }
             }
         }
-        f64::NAN
+        crate::num::nan()
     }
 
     /// the en-US long name of zone z's offset at t (Date.prototype.toString)

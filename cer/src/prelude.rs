@@ -707,6 +707,11 @@ function promiseIter(items) {
 // IteratorStepValue: { done } or { value }; a throw marks the record done
 function promiseStep(rec) {
   var r;
+  if (rec.it === null) {
+    var a = rec.items;
+    if (rec.i >= a.length) { rec.done = true; return null; }
+    try { return { value: a[rec.i++] }; } catch (e0) { rec.done = true; throw e0; }
+  }
   try {
     r = rec.next.call(rec.it);
     if (!isObject(r)) throw new TypeError('Iterator result ' + r + ' is not an object');
@@ -716,19 +721,33 @@ function promiseStep(rec) {
 }
 function promiseIterClose(rec) {
   var ret;
+  if (rec.it === null) return;
   try { ret = rec.it['return']; if (ret !== undefined && ret !== null) ret.call(rec.it); } catch (e) { }
 }
+// (Array.of defines its elements, as CreateArrayFromList does)
+var ArrayOfI = Array.of, ArrayI = Array;
 function listToArray(list, n) {
-  var a = [];
-  for (var i = 0; i < n; i++) defineProperty(a, i, { value: list[i], writable: true, enumerable: true, configurable: true });
-  return a;
+  list.length = n;
+  return ArrayOfI.apply(ArrayI, list);
+}
+// an array iterated by the intrinsic array iterator, which has no return
+// method: the same steps by index
+var ArrayIsArrayI = Array.isArray, ArrayValuesI = Array.prototype[SymIterator], ArrayIterProtoI = getPrototypeOf([][SymIterator]()), ArrayIterNextI = ArrayIterProtoI.next;
+function arrayRec(items) {
+  return { it: null, next: null, done: false, items: items, i: 0 };
+}
+function plainArrayIter(items) {
+  return ArrayIsArrayI(items) && items[SymIterator] === ArrayValuesI && ArrayIterProtoI.next === ArrayIterNextI && ArrayIterProtoI['return'] === undefined;
 }
 function promiseCombinator(C, items, perform) {
-  var cap = capability(C), rec;
+  return promiseCombinatorWith(C, capability(C), items, perform);
+}
+function promiseCombinatorWith(C, cap, items, perform, resolveFn) {
+  var rec;
   try {
-    var resolveFn = C.resolve;
+    if (arguments.length < 5) resolveFn = C.resolve;
     if (!isCallable(resolveFn)) throw new TypeError('Promise resolve is not a function');
-    rec = promiseIter(items);
+    rec = plainArrayIter(items) ? arrayRec(items) : promiseIter(items);
   } catch (e) { var rj0 = cap.reject; rj0(e); return cap.promise; }
   try { perform(rec, C, cap, resolveFn); }
   catch (e2) {
@@ -790,7 +809,40 @@ function settledElement(state, list, index, kind, both) {
     return undefined;
   };
 }
-hide(Promise, 'all', function all(iterable) { return promiseCombinator(this, iterable, performAll(0)); });
+// Promise.all(array) on the intrinsic Promise: the same steps without the
+// iterator and step records
+function allElementFast(st, index) {
+  var done = false;
+  return (x) => {
+    if (done) return undefined;
+    done = true;
+    st.list[index] = x;
+    if (--st.left === 0) { var rs = st.cap.resolve; return rs(listToArray(st.list, st.n)); }
+    return undefined;
+  };
+}
+function fastAll(items) {
+  var cap = capability(PromiseI), resolveFn;
+  try { resolveFn = PromiseI.resolve; } catch (e0) { var rj0 = cap.reject; rj0(e0); return cap.promise; }
+  if (resolveFn !== promiseResolveW) return promiseCombinatorWith(PromiseI, cap, items, performAll(0), resolveFn);
+  var st = { cap: cap, list: create(null), left: 1, n: 0 };
+  try {
+    for (var i = 0; i < items.length; i++) {
+      var v = items[i];
+      st.list[i] = undefined;
+      st.n = i + 1;
+      st.left++;
+      var p = isPromise(v) && v.constructor === PromiseI ? v : promiseOf(v);
+      p.then(allElementFast(st, i), cap.reject);
+    }
+    if (--st.left === 0) { var rs = cap.resolve; rs(listToArray(st.list, st.n)); }
+  } catch (e) { var rj = cap.reject; rj(e); }
+  return cap.promise;
+}
+hide(Promise, 'all', function all(iterable) {
+  if (this === PromiseI && plainArrayIter(iterable)) return fastAll(iterable);
+  return promiseCombinator(this, iterable, performAll(0));
+});
 hide(Promise, 'race', function race(iterable) {
   return promiseCombinator(this, iterable, function (rec, C, cap, resolveFn) {
     for (;;) {
