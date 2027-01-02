@@ -39,7 +39,12 @@ pub struct Tok {
 impl Lexer {
     /// Punctuator `ki`'s text (Tok.punct).
     pub fn punct_text(&self, ki: int) -> String {
-        self.puncts[ki as usize].clone()
+        punct_str(ki)
+    }
+
+    /// Where the next token's reading starts.
+    pub fn at_pos(&self) -> int {
+        self.pos
     }
 }
 
@@ -101,17 +106,23 @@ pub struct Lexer {
     /// the open parentheses: whether each follows `if`, `while`, `for` or
     /// `with`, after whose `)` a `/` starts a regular expression
     parens: Vec<bool>,
-    /// the punctuators (puncts)
-    puncts: Vec<String>,
-    /// per ASCII character, the punctuators that start with it: the first's
-    /// index + 1 (0 none), and per punctuator the next one's
-    punct_head: Vec<i32>,
-    punct_next: Vec<i32>,
     /// where a host's compile began (CErXes' lexer checks the stack from
     /// it; this one reads a substitution as text and does not recurse)
     pub sp0: int,
     /// punctuators by index (Tok.punct), without text
     pub lean: bool,
+    /// quick_tok: a line break was passed before the token read next
+    nl: bool,
+    /// quick_tok's token: where it and its text start and end, whether a
+    /// line break is before it, its text's hash (pcomp name_hash_of), a
+    /// punctuator's index and a number's value
+    pub q_start: int,
+    pub q_from: int,
+    pub q_to: int,
+    pub q_nl: bool,
+    pub q_hash: int,
+    pub q_punct: int,
+    pub q_num: double,
 }
 
 /// The next token (pcomp reads them one at a time); after the last, or
@@ -120,12 +131,35 @@ pub fn next_tok(lx: &mut Lexer) -> Tok {
     lx.read_tok()
 }
 
-/// A string's characters as numbers.
+/// A string's characters as numbers (most sources are ASCII: a byte each).
 #[ranger::target(cpp)]
 fn codes_of(s: &str) -> Vec<i32> {
     let v: Vec<i32> = ranger::native!(
         rust: Vec::new(),
-        cpp: "r_to_chars({s})",
+        cpp: "cer_lex_codes({s})",
+        cpp_polyfill: r#"
+static std::vector<int> cer_lex_codes(const std::string& s) {
+    unsigned char any = 0;
+    for (size_t i = 0; i < s.size(); i++) any |= (unsigned char)s[i];
+    if (!(any & 0x80)) return std::vector<int>(s.begin(), s.end());
+    std::vector<int> out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t k = i;
+        while (k < s.size() && !((unsigned char)s[k] & 0x80)) k++;
+        out.insert(out.end(), s.begin() + i, s.begin() + k);
+        i = k;
+        while (k < s.size() && ((unsigned char)s[k] & 0x80)) k++;
+        if (k > i) {
+            std::vector<int> w = r_to_chars(s.substr(i, k - i));
+            out.insert(out.end(), w.begin(), w.end());
+        }
+        i = k;
+    }
+    return out;
+}
+"#,
     );
     v
 }
@@ -185,8 +219,8 @@ fn hex_val(c: int) -> int {
     -1
 }
 
-/// Where the punctuators of one character start in `puncts`.
-const PUNCT_ONE: usize = 33;
+/// Where the punctuators of one character start in PUNCTS.
+const PUNCT_ONE: int = 33;
 
 /// The ASCII characters [from, to) of `v` as text.
 #[ranger::target(cpp)]
@@ -206,19 +240,36 @@ fn ascii_text(v: &Vec<i32>, from: int, to: int) -> String {
     s
 }
 
-/// Punctuators, longest first so the scan takes the longest match.
-fn puncts() -> Vec<String> {
-    let list = vec![
-        ">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==", "!=", "<=", ">=",
-        "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "**", "{", "}",
-        "(", ")", "[", "]", ";", ",", "<", ">", "+", "-", "*", "/", "%", "&", "|", "^", "!", "~", "?", ":", "=", ".",
-        "@", "#",
-    ];
-    let mut out: Vec<String> = Vec::new();
-    for p in list {
-        out.push(String::from(p));
+/// The punctuators, longest first (Lexer.find_punct answers their places).
+const PUNCTS: &str = ">>>= ... === !== **= <<= >>= >>> &&= ||= ??= => == != <= >= && || ?? ?. ++ -- += -= *= /= %= &= |= ^= << >> ** { } ( ) [ ] ; , < > + - * / % & | ^ ! ~ ? : = . @ #";
+
+/// How many characters PUNCTS' `k` has.
+fn punct_size(k: int) -> int {
+    if k < 1 {
+        4
+    } else if k < 11 {
+        3
+    } else if k < PUNCT_ONE {
+        2
+    } else {
+        1
     }
-    out
+}
+
+/// PUNCTS' `k` as text.
+fn punct_str(k: int) -> String {
+    // (each is followed by a space)
+    let a = if k < 1 {
+        0
+    } else if k < 11 {
+        5 + (k - 1) * 4
+    } else if k < PUNCT_ONE {
+        45 + (k - 11) * 3
+    } else {
+        111 + (k - PUNCT_ONE) * 2
+    };
+    let b = a + punct_size(k);
+    String::from(&PUNCTS[(a as usize)..(b as usize)])
 }
 
 /// Keywords after which a `/` starts a regular expression.
@@ -244,10 +295,46 @@ pub fn push_code_point(out: &mut String, cp: int) {
     crate::jsstr::push_code(out, cp);
 }
 
+/// quick_tok's answer when the token needs read_tok.
+pub const Q_SLOW: int = -1;
+
+/// The next token when it is a plain one: a word or a string of ASCII
+/// characters without escapes, a punctuator or a short whole number: its
+/// kind, the rest in `q_*`, with no text made (pcomp finds its name from the
+/// source). Q_SLOW: `next_tok` reads it.
+pub fn quick_tok(lx: &mut Lexer) -> int {
+    lx.read_quick()
+}
+
+/// What a `/` after the word just read may be (read_tok asks it of the
+/// word's text).
+pub fn after_word(lx: &mut Lexer, regex_ok: bool, kw: bool) {
+    lx.regex_ok = regex_ok;
+    lx.kw = kw;
+}
+
+/// The characters [from, to) of the source, ASCII, as text.
+pub fn lex_text(lx: &Lexer, from: int, to: int) -> String {
+    ascii_text(&lx.src, from, to)
+}
+
+/// The characters from `from` of the source are `s` (ASCII, no longer than
+/// the source's rest).
+pub fn lex_same(lx: &Lexer, from: int, s: &str) -> bool {
+    let n = s.as_bytes().len();
+    let mut i: usize = 0;
+    while i < n {
+        if lx.src[from as usize + i] as int != s.as_bytes()[i] as int {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 impl Lexer {
     pub fn new(src: &str) -> Lexer {
-        let mut lx = Lexer { xs: Vec::new(), src: codes_of(src), pos: 0, line: 1, error: String::new(), regex_ok: true, kw: false, parens: Vec::new(), puncts: puncts(), punct_head: Vec::new(), punct_next: Vec::new(), sp0: 0, lean: false };
-        lx.index_puncts();
+        let mut lx = Lexer { xs: Vec::new(), src: codes_of(src), pos: 0, line: 1, error: String::new(), regex_ok: true, kw: false, parens: Vec::new(), sp0: 0, lean: false, nl: false, q_start: 0, q_from: 0, q_to: 0, q_nl: false, q_hash: 0, q_punct: 0, q_num: 0.0 };
         // a hashbang line at the very start is a comment
         if lx.src.len() >= 2 && lx.src[0] as int == b'#' as int && lx.src[1] as int == b'!' as int {
             while (lx.pos as usize) < lx.src.len() && lx.src[lx.pos as usize] as int != b'\n' as int && lx.src[lx.pos as usize] as int != b'\r' as int {
@@ -342,7 +429,8 @@ impl Lexer {
     /// The next token; T_EOF at the end of the source and after an error
     /// (`error`).
     fn read_tok(&mut self) -> Tok {
-        let nl = self.skip_space();
+        let nl = self.skip_space() || self.nl;
+        self.nl = false;
         let start = self.pos;
         if !self.error.is_empty() || self.pos >= self.src.len() as int {
             return Tok::new(T_EOF, self.line, true);
@@ -387,12 +475,12 @@ impl Lexer {
             }
             t.kind = T_PUNCT;
             let c2 = self.at(self.pos + 1);
-            let n = jsstr::size(self.puncts[k as usize].as_str());
+            let n = punct_size(k);
             self.pos += n;
             if self.lean {
                 t.punct = k;
             } else {
-                t.text = self.puncts[k as usize].clone();
+                t.text = punct_str(k);
             }
             // after `)`, `]`, `++` and `--` a `/` divides
             self.regex_ok = !((n == 1 && (c == b')' as int || c == b']' as int)) || (n == 2 && c == c2 && (c == b'+' as int || c == b'-' as int)));
@@ -410,6 +498,164 @@ impl Lexer {
         t
     }
 
+    /// quick_tok.
+    fn read_quick(&mut self) -> int {
+        if self.skip_space() {
+            self.nl = true;
+        }
+        let n = self.src.len() as int;
+        let start = self.pos;
+        if !self.error.is_empty() || start >= n {
+            return Q_SLOW;
+        }
+        let c = self.src[start as usize] as int;
+        if c >= 128 || c == b'\\' as int || c == b'`' as int || c == b'#' as int || (c == b'/' as int && self.regex_ok) {
+            return Q_SLOW;
+        }
+        self.q_start = start;
+        self.q_from = start;
+        self.q_nl = self.nl;
+        let mut to = start + 1;
+        if is_id_start(c) {
+            // its hash as it is read: the first 8 characters, the length
+            // and the last one, as name_hash_of
+            while to < n {
+                let d = self.src[to as usize] as int;
+                if d >= 128 || d == b'\\' as int {
+                    return Q_SLOW;
+                }
+                if !is_id_part(d) {
+                    break;
+                }
+                to += 1;
+            }
+            self.q_to = to;
+            self.q_hash = self.hash_of(start, to);
+            self.pos = to;
+            self.nl = false;
+            return T_IDENT;
+        }
+        if c == b'"' as int || c == b'\'' as int {
+            while to < n {
+                let d = self.src[to as usize] as int;
+                if d == c {
+                    break;
+                }
+                if d >= 128 || d == b'\\' as int || d == b'\n' as int || d == b'\r' as int {
+                    return Q_SLOW;
+                }
+                to += 1;
+            }
+            if to >= n {
+                return Q_SLOW;
+            }
+            self.q_from = start + 1;
+            self.q_to = to;
+            self.q_hash = self.hash_of(start + 1, to);
+            self.pos = to + 1;
+            self.nl = false;
+            self.kw = false;
+            self.regex_ok = false;
+            return T_STR;
+        }
+        if is_digit(c) {
+            let mut v: double = (c - 48) as double;
+            while to < n && is_digit(self.src[to as usize] as int) {
+                v = v * 10.0 + ((self.src[to as usize] as int - 48) as double);
+                to += 1;
+            }
+            let d = self.at(to);
+            if to - start > 15 || (c == b'0' as int && to > start + 1) || d == b'.' as int || d == b'_' as int || d == b'\\' as int || d >= 128 || is_id_start(d) {
+                return Q_SLOW;
+            }
+            self.q_num = v;
+            self.q_to = to;
+            self.pos = to;
+            self.nl = false;
+            self.kw = false;
+            self.regex_ok = false;
+            return T_NUM;
+        }
+        // the brackets and the punctuators that start no longer one; the
+        // others by find_punct
+        let k = if c == b'(' as int {
+            35
+        } else if c == b')' as int {
+            36
+        } else if c == b'{' as int {
+            33
+        } else if c == b'}' as int {
+            34
+        } else if c == b',' as int {
+            40
+        } else if c == b';' as int {
+            39
+        } else if c == b'[' as int {
+            37
+        } else if c == b']' as int {
+            38
+        } else if c == b':' as int {
+            54
+        } else if c == b'.' as int && self.at(to) != b'.' as int && !is_digit(self.at(to)) {
+            56
+        } else {
+            -1
+        };
+        if k < 0 {
+            return self.quick_punct(c);
+        }
+        self.q_punct = k;
+        self.pos = to;
+        self.nl = false;
+        let after_kw = self.kw;
+        self.kw = false;
+        self.regex_ok = !(c == b')' as int || c == b']' as int);
+        if c == b'(' as int {
+            self.parens.push(after_kw);
+        } else if c == b')' as int && !self.parens.is_empty() {
+            if self.parens[self.parens.len() - 1] {
+                self.regex_ok = true;
+            }
+            self.parens.pop();
+        }
+        T_PUNCT
+    }
+
+    /// read_quick at a punctuator that may be a longer one.
+    fn quick_punct(&mut self, c: int) -> int {
+        if c == b'.' as int && is_digit(self.at(self.pos + 1)) {
+            return Q_SLOW;
+        }
+        let k = self.find_punct(c);
+        if k < 0 {
+            return Q_SLOW;
+        }
+        let n = punct_size(k);
+        let c2 = self.at(self.pos + 1);
+        self.q_punct = k;
+        self.pos += n;
+        self.nl = false;
+        self.kw = false;
+        // after `++` and `--` a `/` divides
+        self.regex_ok = !(n == 2 && c == c2 && (c == b'+' as int || c == b'-' as int));
+        T_PUNCT
+    }
+
+    /// pcomp's name_hash_of the characters [from, to).
+    fn hash_of(&self, from: int, to: int) -> int {
+        let n = to - from;
+        let mut h: int = n;
+        let mut i: int = 0;
+        while i < n && i < 8 {
+            h = (h * 131 + (self.src[(from + i) as usize] as int)) & 16777215;
+            i += 1;
+        }
+        if n > 8 {
+            h = (h * 131 + (self.src[(to - 1) as usize] as int)) & 16777215;
+        }
+        h ^ (h >> 11)
+    }
+
     /// A character's text, for a message.
     fn char_text(&self, c: int) -> String {
         let mut s = String::new();
@@ -417,51 +663,100 @@ impl Lexer {
         s
     }
 
-    /// The index in `puncts` of the longest punctuator here, which starts
+    /// The index in PUNCTS of the longest punctuator here, which starts
     /// with c; -1 when there is none.
     fn find_punct(&self, c: int) -> int {
         let c1 = self.at(self.pos + 1);
         let c2 = self.at(self.pos + 2);
-        // most are one character, and the next one is none of these
-        let more = c1 == b'=' as int || c1 == b'>' as int || c1 == b'<' as int || c1 == b'.' as int || c1 == b'*' as int || c1 == b'&' as int || c1 == b'|' as int || c1 == b'?' as int || c1 == b'+' as int || c1 == b'-' as int;
-        if c >= 128 {
-            return -1;
+        let eq = c1 == b'=' as int;
+        let eq2 = c2 == b'=' as int;
+        let twice = c1 == c;
+        if c == b'(' as int {
+            return 35;
         }
-        let mut k = self.punct_head[c as usize] as int - 1;
-        while k >= 0 {
-            if more || k >= PUNCT_ONE as int {
-                let p = self.puncts[k as usize].as_str();
-                let n = jsstr::size(p);
-                // (punctuators are ASCII)
-                let ok = (n < 2 || jsstr::byte_at(p, 1) == c1) && (n < 3 || jsstr::byte_at(p, 2) == c2) && (n < 4 || jsstr::byte_at(p, 3) == self.at(self.pos + 3));
-                // `?.` followed by a digit is `?` and a number
-                if ok && !(n == 2 && c == b'?' as int && c1 == b'.' as int && is_digit(c2)) {
-                    return k;
-                }
+        if c == b')' as int {
+            return 36;
+        }
+        if c == b',' as int {
+            return 40;
+        }
+        if c == b'.' as int {
+            return if twice && c2 == c { 1 } else { 56 };
+        }
+        if c == b';' as int {
+            return 39;
+        }
+        if c == b'{' as int {
+            return 33;
+        }
+        if c == b'}' as int {
+            return 34;
+        }
+        if c == b'[' as int {
+            return 37;
+        }
+        if c == b']' as int {
+            return 38;
+        }
+        if c == b':' as int {
+            return 54;
+        }
+        if c == b'=' as int {
+            return if twice { if eq2 { 2 } else { 12 } } else if c1 == b'>' as int { 11 } else { 55 };
+        }
+        if c == b'&' as int {
+            return if twice { if eq2 { 8 } else { 16 } } else if eq { 27 } else { 48 };
+        }
+        if c == b'|' as int {
+            return if twice { if eq2 { 9 } else { 17 } } else if eq { 28 } else { 49 };
+        }
+        if c == b'!' as int {
+            return if eq { if eq2 { 3 } else { 13 } } else { 51 };
+        }
+        if c == b'?' as int {
+            if twice {
+                return if eq2 { 10 } else { 18 };
             }
-            k = self.punct_next[k as usize] as int - 1;
+            // `?.` followed by a digit is `?` and a number
+            return if c1 == b'.' as int && !is_digit(c2) { 19 } else { 53 };
+        }
+        if c == b'+' as int {
+            return if twice { 20 } else if eq { 22 } else { 43 };
+        }
+        if c == b'-' as int {
+            return if twice { 21 } else if eq { 23 } else { 44 };
+        }
+        if c == b'*' as int {
+            return if twice { if eq2 { 4 } else { 32 } } else if eq { 24 } else { 45 };
+        }
+        if c == b'/' as int {
+            return if eq { 25 } else { 46 };
+        }
+        if c == b'%' as int {
+            return if eq { 26 } else { 47 };
+        }
+        if c == b'<' as int {
+            return if twice { if eq2 { 5 } else { 30 } } else if eq { 14 } else { 41 };
+        }
+        if c == b'>' as int {
+            if twice && c2 == c {
+                return if self.at(self.pos + 3) == b'=' as int { 0 } else { 7 };
+            }
+            return if twice { if eq2 { 6 } else { 31 } } else if eq { 15 } else { 42 };
+        }
+        if c == b'^' as int {
+            return if eq { 29 } else { 50 };
+        }
+        if c == b'~' as int {
+            return 52;
+        }
+        if c == b'@' as int {
+            return 57;
+        }
+        if c == b'#' as int {
+            return 58;
         }
         -1
-    }
-
-    /// punct_head and punct_next from `puncts`, in its order.
-    fn index_puncts(&mut self) {
-        let mut i: usize = 0;
-        while i < 128 {
-            self.punct_head.push(0);
-            i += 1;
-        }
-        i = 0;
-        while i < self.puncts.len() {
-            self.punct_next.push(0);
-            i += 1;
-        }
-        while i > 0 {
-            i -= 1;
-            let c = jsstr::byte_at(self.puncts[i].as_str(), 0) as usize;
-            self.punct_next[i] = self.punct_head[c];
-            self.punct_head[c] = (i + 1) as i32;
-        }
     }
 
     fn read_unicode_escape(&mut self) -> int {

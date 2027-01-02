@@ -129,6 +129,14 @@ pub struct Lexer {
     pub sp0: int,
     /// punctuators given by index only (Tok.punct), without their text
     pub lean: bool,
+    /// CEr's quick_tok's token (this lexer has none: Q_SLOW)
+    pub q_start: int,
+    pub q_from: int,
+    pub q_to: int,
+    pub q_nl: bool,
+    pub q_hash: int,
+    pub q_punct: int,
+    pub q_num: double,
     /// inside a substitution's scan for its `}`: a template read there is
     /// dropped, so its substitutions' text is not copied
     scanning: int,
@@ -372,8 +380,19 @@ impl Lexer {
             of_end: -1,
             sp0: crate::vm::native_sp(),
             lean: false,
+            q_start: 0,
+            q_from: 0,
+            q_to: 0,
+            q_nl: false,
+            q_hash: 0,
+            q_punct: 0,
+            q_num: 0.0,
             scanning: 0,
         }
+    }
+
+    pub fn at_pos(&self) -> int {
+        self.pos
     }
 
     /// Punctuator `ki`'s text.
@@ -1931,3 +1950,21 @@ pub fn grow_toks(v: &mut Vec<Tok>) {
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn grow_toks(_v: &mut Vec<Tok>) {}
+
+/// CEr's lexer reads plain tokens without making their text (its
+/// quick_tok); here every token is next_tok's.
+pub const Q_SLOW: int = -1;
+
+pub fn quick_tok(_lx: &mut Lexer) -> int {
+    Q_SLOW
+}
+
+pub fn after_word(_lx: &mut Lexer, _regex_ok: bool, _kw: bool) {}
+
+pub fn lex_text(_lx: &Lexer, _from: int, _to: int) -> String {
+    String::new()
+}
+
+pub fn lex_same(_lx: &Lexer, _from: int, _s: &str) -> bool {
+    false
+}

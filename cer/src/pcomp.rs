@@ -529,10 +529,104 @@ pub const PT_NL: i32 = 1;
 /// an identifier written with an escape, or a string with an octal escape
 pub const PT_ESCAPED: i32 = 2;
 
-pub struct PComp {
-    /// the native stack where compiling began (stack_deeper_than)
-    pub sp0: int,
-    toks: Vec<PTok>,
+/// Names with fixed ids, in the order of N_*: a token is compared with one
+/// as a number. The words after which a `/` starts a regular expression
+/// (N_RETURN to N_AWAIT), then those whose `)` it may follow (to N_WITH).
+const FIXED_NAMES: &str = ". ?. ( ) { } ; => * function var let const class return typeof instanceof in of new delete void throw case do else yield await if while for with ] [ get set async static : source defer ... , using = ? catch finally default < as satisfies ** ++ -- super ! __cerxesModuleExports this public private protected readonly override apply arguments extends implements type module interface declare enum from assert abstract accessor export namespace require import";
+/// how many there are, and the name "" after them
+const N_FIXED: int = 82;
+const N_DOT: int = 0;
+const N_QDOT: int = 1;
+const N_LPAREN: int = 2;
+const N_RPAREN: int = 3;
+const N_LBRACE: int = 4;
+const N_RBRACE: int = 5;
+const N_SEMI: int = 6;
+const N_ARROW: int = 7;
+const N_STAR: int = 8;
+const N_FUNCTION: int = 9;
+const N_VAR: int = 10;
+const N_LET: int = 11;
+const N_CONST: int = 12;
+const N_CLASS: int = 13;
+const N_RETURN: int = 14;
+const N_INSTANCEOF: int = 16;
+const N_IN: int = 17;
+const N_OF: int = 18;
+const N_NEW: int = 19;
+const N_CASE: int = 23;
+const N_DO: int = 24;
+const N_ELSE: int = 25;
+const N_YIELD: int = 26;
+const N_AWAIT: int = 27;
+const N_IF: int = 28;
+const N_WHILE: int = 29;
+const N_FOR: int = 30;
+const N_WITH: int = 31;
+const N_RBRACK: int = 32;
+const N_LBRACK: int = 33;
+const N_GET: int = 34;
+const N_SET: int = 35;
+const N_ASYNC: int = 36;
+const N_STATIC: int = 37;
+const N_COLON: int = 38;
+const N_SOURCE: int = 39;
+const N_DEFER: int = 40;
+const N_DOTS: int = 41;
+const N_COMMA: int = 42;
+const N_USING: int = 43;
+const N_ASSIGN: int = 44;
+const N_QUEST: int = 45;
+const N_CATCH: int = 46;
+const N_FINALLY: int = 47;
+const N_DEFAULT: int = 48;
+const N_LT: int = 49;
+const N_AS: int = 50;
+const N_SATISFIES: int = 51;
+const N_POW: int = 52;
+const N_INC: int = 53;
+const N_DEC: int = 54;
+const N_SUPER: int = 55;
+const N_BANG: int = 56;
+const N_CERXES_MODULE_EXPORTS: int = 57;
+const N_THIS: int = 58;
+const N_PUBLIC: int = 59;
+const N_PRIVATE: int = 60;
+const N_PROTECTED: int = 61;
+const N_READONLY: int = 62;
+const N_OVERRIDE: int = 63;
+const N_APPLY: int = 64;
+const N_ARGUMENTS: int = 65;
+const N_EXTENDS: int = 66;
+const N_IMPLEMENTS: int = 67;
+const N_TYPE: int = 68;
+const N_MODULE: int = 69;
+const N_INTERFACE: int = 70;
+const N_DECLARE: int = 71;
+const N_ENUM: int = 72;
+const N_FROM: int = 73;
+const N_ASSERT: int = 74;
+const N_ABSTRACT: int = 75;
+const N_ACCESSOR: int = 76;
+const N_EXPORT: int = 77;
+const N_NAMESPACE: int = 78;
+const N_REQUIRE: int = 79;
+const N_IMPORT: int = 80;
+
+/// PComp.lazy_flags: F_*, and a function expression with a name of its own
+const F_NAMED: int = 131072;
+
+/// word_class: a name, a reserved word, one lazy_stub looks at
+const WC_NAME: int = 1;
+const WC_WORD: int = 2;
+const WC_SPECIAL: int = 3;
+
+/// A source's tokens as pcomp reads them, and the tables they index. The
+/// engine keeps a script's (Vm.tok_tabs) while it has functions to
+/// compile at their first call: those start at their own token, with
+/// nothing read again.
+pub struct TokTab {
+    pub toks: Vec<PTok>,
     /// the tokens' texts, each once (`name_find` finds one)
     names: Vec<String>,
     /// names' hashes (name_hash_of), by name id
@@ -545,6 +639,10 @@ pub struct PComp {
     /// lazy_stub: per name id, the stub (lazy_stamp) that has dealt with it
     name_stamp: Vec<int>,
     lazy_stamp: int,
+    /// lazy_stub: per name id, what the word is (WC_*), 0 for not yet
+    word_cls: Vec<i32>,
+    /// the name "" (a plain number's)
+    no_name: int,
     /// lex_tokens: punctuator index to name id, -1 for not yet
     punct_nids: Vec<int>,
     /// the number tokens' values
@@ -553,11 +651,82 @@ pub struct PComp {
     /// one), -1 for others
     mate: Vec<i32>,
     xs: Vec<TokX>,
+    /// the source the tokens come from, shared by the functions' protos
+    src_rc: Rc<String>,
+    /// the program's own tokens (template substitutions' come after), and
+    /// what they have in `xs` and `nums`
+    pub main_toks: int,
+    main_xs: int,
+    main_nums: int,
+}
+
+impl TokTab {
+    pub fn new() -> TokTab {
+        TokTab {
+            toks: Vec::new(),
+            names: Vec::new(),
+            name_hashes: Vec::new(),
+            name_cache: Vec::new(),
+            name_mask: 255,
+            name_stamp: Vec::new(),
+            lazy_stamp: 0,
+            word_cls: Vec::new(),
+            no_name: 0,
+            punct_nids: Vec::new(),
+            nums: Vec::new(),
+            mate: Vec::new(),
+            xs: Vec::new(),
+            src_rc: Rc::new(String::new()),
+            main_toks: 0,
+            main_xs: 0,
+            main_nums: 0,
+        }
+    }
+
+    /// Empty but for the fixed names, whose places are to be set again; a
+    /// short text's (SPARE_TOKS).
+    pub fn reset(&mut self) {
+        self.toks.clear();
+        self.punct_nids.clear();
+        self.names.truncate(N_FIXED as usize);
+        self.name_hashes.truncate(N_FIXED as usize);
+        self.name_stamp.clear();
+        self.word_cls.clear();
+        self.nums.clear();
+        self.mate.clear();
+        self.xs.clear();
+        self.name_cache.clear();
+        self.name_mask = 255;
+        let mut i: int = 0;
+        while i <= self.name_mask {
+            self.name_cache.push(0);
+            i += 1;
+        }
+    }
+
+    /// Whether another compile may use the table (`reset`): it is a small
+    /// one.
+    pub fn spare(&self) -> bool {
+        self.names.len() >= N_FIXED as usize && self.names.len() < 1024 && self.main_toks < 4096
+    }
+
+    /// What a compile added after the program's own tokens dropped.
+    pub fn trim(&mut self) {
+        self.toks.truncate(self.main_toks as usize);
+        self.mate.truncate(self.main_toks as usize);
+        self.xs.truncate(self.main_xs as usize);
+        self.nums.truncate(self.main_nums as usize);
+    }
+}
+
+pub struct PComp {
+    /// the native stack where compiling began (stack_deeper_than)
+    pub sp0: int,
+    /// the source's tokens
+    pub tk: TokTab,
     pos: int,
     /// counts tokens read, re-reads included: what came first
     seq: int,
-    /// the source the tokens come from, shared by the functions' protos
-    src_rc: Rc<String>,
     pub error: String,
 
     pub tab: AtomTab,
@@ -613,6 +782,14 @@ pub struct PComp {
     /// Vm::lazy_compile: the function was in one whose proto is strict (a
     /// method's), and its proto is too
     pub lazy_proto_strict: bool,
+    /// Vm::lazy_compile over the script's own tokens: the function's `(`
+    /// (-1: the tokens are a program), its first token and its flags
+    pub lazy_po: int,
+    pub lazy_first: int,
+    pub lazy_flags: int,
+    /// three numbers a stub, where its Proto.lazy_tk - 1 says: its `(`,
+    /// first token and flags
+    pub lazy_rows: Vec<int>,
     /// the scopes of direct eval calls
     eval_sites: Vec<int>,
     /// per binding: some code stores to it after it is declared (a
@@ -736,8 +913,6 @@ pub struct PComp {
     xf: int,
 
     // known functions inlined at calls with a closure argument
-    /// the program's own tokens (template substitutions' come after)
-    main_toks: int,
     /// 0 not looked at, 1 may inline, -1 not (`with`, a direct eval)
     kstate: int,
     kcache: HashMap<String, int>,
@@ -753,23 +928,61 @@ impl PComp {
 
     /// `new`, its JSX read as the factory's calls (crate::lexer::lexer_for).
     pub fn new_syntax(src: &str, tab: AtomTab, proto_base: int, jsx: bool, factory: &str, fragment: &str) -> PComp {
-        let mut lx = lexer_for(src, jsx, factory, fragment);
-        let mut c = PComp {
+        let lx = lexer_for(src, jsx, factory, fragment);
+        let mut tk = TokTab::new();
+        tk.name_mask = cache_mask(src);
+        let mut c = PComp::over(tk, tab, proto_base, jsx, factory, fragment);
+        c.fixed_names();
+        c.read_tokens(src, lx);
+        c
+    }
+
+    /// `new` for a short text, with a table another such compile is done
+    /// with (Vm.spare_tk): its fixed names are in their places.
+    pub fn new_reusing(src: &str, tk: TokTab, tab: AtomTab, proto_base: int) -> PComp {
+        let lx = lexer_for(src, false, "", "");
+        let mut c = PComp::over(tk, tab, proto_base, false, "", "");
+        c.tk.reset();
+        let mut i: int = 0;
+        while i < N_FIXED {
+            c.name_place(i);
+            i += 1;
+        }
+        c.read_tokens(src, lx);
+        c
+    }
+
+    fn read_tokens(&mut self, src: &str, lexer: Lexer) {
+        let mut lx = lexer;
+        self.tk.src_rc = Rc::new(String::from(src));
+        toks_room(&mut self.tk.toks, src.as_bytes().len() as int);
+        self.lex_tokens(&mut lx, 0);
+        trim_toks(&mut self.tk.toks);
+        if !lx.error.is_empty() {
+            self.error = lx.error.clone();
+        }
+        self.tk.xs = lx.xs;
+        self.pos = 0;
+        self.tk.main_toks = self.tk.toks.len() as int;
+        self.tk.main_xs = self.tk.xs.len() as int;
+        self.tk.main_nums = self.tk.nums.len() as int;
+    }
+
+    /// The names of FIXED_NAMES: their ids are their places there (N_*).
+    fn fixed_names(&mut self) {
+        for w in FIXED_NAMES.split(' ') {
+            self.name_id(w);
+        }
+        self.tk.no_name = self.name_id("");
+    }
+
+    /// A compiler over tokens read already (an engine's, TokTab).
+    pub fn over(tk: TokTab, tab: AtomTab, proto_base: int, jsx: bool, factory: &str, fragment: &str) -> PComp {
+        PComp {
             sp0: crate::vm::native_sp(),
-            toks: Vec::new(),
-            names: Vec::new(),
-            name_hashes: Vec::new(),
-            name_cache: Vec::new(),
-            name_mask: cache_mask(src),
-            name_stamp: Vec::new(),
-            lazy_stamp: 0,
-            punct_nids: Vec::new(),
-            nums: Vec::new(),
-            mate: Vec::new(),
-            xs: Vec::new(),
+            tk: tk,
             pos: 0,
             seq: 0,
-            src_rc: Rc::new(String::from(src)),
             error: String::new(),
             tab: tab,
             protos: Vec::new(),
@@ -796,6 +1009,10 @@ impl PComp {
             first_fn: -1,
             lazy_body: false,
             lazy_proto_strict: false,
+            lazy_po: -1,
+            lazy_first: -1,
+            lazy_flags: 0,
+            lazy_rows: Vec::new(),
             eval_sites: Vec::new(),
             bind_stored: Vec::new(),
             eval_privs: HashMap::new(),
@@ -868,77 +1085,119 @@ impl PComp {
             xlabel: -1,
             xpi: 0,
             xf: 0,
-            main_toks: 0,
             kstate: 0,
             kcache: HashMap::new(),
             kfns: Vec::new(),
             ksites: Vec::new(),
             ksubs: Vec::new(),
-        };
-        c.lex_tokens(&mut lx, 0);
-        trim_toks(&mut c.toks);
-        if !lx.error.is_empty() {
-            c.error = lx.error.clone();
         }
-        c.xs = lx.xs;
-        c.pos = 0;
-        c.main_toks = c.toks.len() as int;
-        c
     }
 
     /// The lexer's tokens after the ones there are, each kept small (PTok)
     /// as it is read, with their brackets matched; `xbase` is where their
     /// extras start in `xs`.
     fn lex_tokens(&mut self, lx: &mut Lexer, xbase: int) {
-        let base = self.toks.len();
+        let base = self.tk.toks.len();
         // punctuators come by index (no text made for each): punct_nids
         // keeps their name ids
         lx.lean = true;
         loop {
+            let q = quick_tok(lx);
+            if q != Q_SLOW {
+                let mut v: int = -1;
+                let mut x: int = 0;
+                if q == T_PUNCT {
+                    let pi = lx.q_punct as usize;
+                    if pi < self.tk.punct_nids.len() {
+                        v = self.tk.punct_nids[pi];
+                    }
+                    if v < 0 {
+                        v = self.punct_name(lx, lx.q_punct);
+                    }
+                } else if q == T_NUM {
+                    v = self.tk.no_name;
+                    self.tk.nums.push(lx.q_num);
+                    x = self.tk.nums.len() as int;
+                } else {
+                    v = self.name_id_src(lx);
+                    if q == T_IDENT {
+                        after_word(lx, v >= N_RETURN && v <= N_AWAIT, v >= N_IF && v <= N_WITH);
+                    }
+                }
+                let fl: i32 = if lx.q_nl { PT_NL } else { 0 };
+                self.tk.toks.push(PTok { start: lx.q_start as i32, end: lx.at_pos() as i32, v: v as i32, kfx: (q as i32) | (fl << 3) | ((x as i32) << 5) });
+                continue;
+            }
             let t = next_tok(lx);
             let k = t.kind;
             if t.punct >= 0 && t.text.is_empty() {
-                while (self.punct_nids.len() as int) <= t.punct {
-                    self.punct_nids.push(-1);
-                }
-                let pk = t.punct as usize;
-                if self.punct_nids[pk] < 0 {
-                    let pt0 = lx.punct_text(t.punct);
-                    self.punct_nids[pk] = self.name_id(pt0.as_str());
-                }
+                self.punct_name(lx, t.punct);
             }
             let pt = self.small_tok(&t, xbase);
-            self.toks.push(pt);
+            self.tk.toks.push(pt);
             if k == T_EOF {
                 break;
             }
         }
-        let n = self.toks.len();
+        let n = self.tk.toks.len();
         let mut stack: Vec<int> = Vec::new();
         // the brackets' name ids (compared as numbers, not as text)
-        let o1 = self.name_id("(") as i32;
-        let o2 = self.name_id("[") as i32;
-        let o3 = self.name_id("{") as i32;
-        let c1 = self.name_id(")") as i32;
-        let c2 = self.name_id("]") as i32;
-        let c3 = self.name_id("}") as i32;
+        let o1 = N_LPAREN as i32;
+        let o2 = N_LBRACK as i32;
+        let o3 = N_LBRACE as i32;
+        let c1 = N_RPAREN as i32;
+        let c2 = N_RBRACK as i32;
+        let c3 = N_RBRACE as i32;
         let mut i: usize = base;
         while i < n {
-            self.mate.push(-1);
-            if (self.toks[i].kind() as int) as int == T_PUNCT {
-                let s = self.toks[i].v;
+            self.tk.mate.push(-1);
+            if (self.tk.toks[i].kind() as int) as int == T_PUNCT {
+                let s = self.tk.toks[i].v;
                 if s == o1 || s == o2 || s == o3 {
                     stack.push(i as int);
                 } else if s == c1 || s == c2 || s == c3 {
                     if !stack.is_empty() {
                         let o = stack.pop().unwrap();
-                        self.mate[o as usize] = i as i32;
-                        self.mate[i] = o as i32;
+                        self.tk.mate[o as usize] = i as i32;
+                        self.tk.mate[i] = o as i32;
                     }
                 }
             }
             i += 1;
         }
+    }
+
+    /// The name id of punctuator `p`.
+    fn punct_name(&mut self, lx: &Lexer, p: int) -> int {
+        while (self.tk.punct_nids.len() as int) <= p {
+            self.tk.punct_nids.push(-1);
+        }
+        let pk = p as usize;
+        if self.tk.punct_nids[pk] < 0 {
+            let t = lx.punct_text(p);
+            self.tk.punct_nids[pk] = self.name_id(t.as_str());
+        }
+        self.tk.punct_nids[pk]
+    }
+
+    /// name_id of the text of quick_tok's token, compared in the source.
+    fn name_id_src(&mut self, lx: &Lexer) -> int {
+        let h = lx.q_hash;
+        let n = lx.q_to - lx.q_from;
+        let mut slot = h & self.tk.name_mask;
+        loop {
+            let c = self.tk.name_cache[slot as usize];
+            if c == 0 {
+                break;
+            }
+            let id = (c - 1) as usize;
+            if self.tk.name_hashes[id] == h && (self.tk.names[id].as_bytes().len() as int) == n && lex_same(lx, lx.q_from, self.tk.names[id].as_str()) {
+                return c - 1;
+            }
+            slot = (slot + 1) & self.tk.name_mask;
+        }
+        let s = lex_text(lx, lx.q_from, lx.q_to);
+        self.name_add(s, h)
     }
 
     fn small_tok(&mut self, t: &Tok, xbase: int) -> PTok {
@@ -949,11 +1208,11 @@ impl PComp {
         if t.escaped {
             flags = flags | PT_ESCAPED;
         }
-        let v = if t.punct >= 0 && t.text.is_empty() { self.punct_nids[t.punct as usize] } else { self.name_id(t.text.as_str()) };
+        let v = if t.punct >= 0 && t.text.is_empty() { self.tk.punct_nids[t.punct as usize] } else { self.name_id(t.text.as_str()) };
         // a number's value is in `nums`, at its `x`
         let x = if t.kind == T_NUM {
-            self.nums.push(t.num);
-            (self.nums.len() - 1) as int
+            self.tk.nums.push(t.num);
+            (self.tk.nums.len() - 1) as int
         } else if t.x >= 0 {
             t.x + xbase
         } else {
@@ -968,10 +1227,14 @@ impl PComp {
         if f >= 0 {
             return f;
         }
-        let id = self.names.len() as int;
-        self.names.push(String::from(s));
-        self.name_hashes.push(h);
-        if (id + 1) * 2 > self.name_mask {
+        self.name_add(String::from(s), h)
+    }
+
+    fn name_add(&mut self, s: String, h: int) -> int {
+        let id = self.tk.names.len() as int;
+        self.tk.names.push(s);
+        self.tk.name_hashes.push(h);
+        if (id + 1) * 2 > self.tk.name_mask {
             self.name_grow();
         } else {
             self.name_place(id);
@@ -986,45 +1249,45 @@ impl PComp {
     }
 
     fn name_find_h(&mut self, s: &str, h: int) -> int {
-        if self.name_cache.is_empty() {
+        if self.tk.name_cache.is_empty() {
             let mut k = 0;
-            while k <= self.name_mask {
-                self.name_cache.push(0);
+            while k <= self.tk.name_mask {
+                self.tk.name_cache.push(0);
                 k += 1;
             }
         }
-        let mut slot = h & self.name_mask;
+        let mut slot = h & self.tk.name_mask;
         loop {
-            let c = self.name_cache[slot as usize];
+            let c = self.tk.name_cache[slot as usize];
             if c == 0 {
                 return -1;
             }
             let id = c - 1;
-            if self.name_hashes[id as usize] == h && self.names[id as usize].as_str() == s {
+            if self.tk.name_hashes[id as usize] == h && self.tk.names[id as usize].as_str() == s {
                 return id;
             }
-            slot = (slot + 1) & self.name_mask;
+            slot = (slot + 1) & self.tk.name_mask;
         }
     }
 
     fn name_place(&mut self, id: int) {
-        let mut slot = self.name_hashes[id as usize] & self.name_mask;
-        while self.name_cache[slot as usize] != 0 {
-            slot = (slot + 1) & self.name_mask;
+        let mut slot = self.tk.name_hashes[id as usize] & self.tk.name_mask;
+        while self.tk.name_cache[slot as usize] != 0 {
+            slot = (slot + 1) & self.tk.name_mask;
         }
-        self.name_cache[slot as usize] = id + 1;
+        self.tk.name_cache[slot as usize] = id + 1;
     }
 
     /// Twice the slots, the names placed again.
     fn name_grow(&mut self) {
-        self.name_mask = self.name_mask * 2 + 1;
-        self.name_cache = Vec::new();
+        self.tk.name_mask = self.tk.name_mask * 2 + 1;
+        self.tk.name_cache = Vec::new();
         let mut k = 0;
-        while k <= self.name_mask {
-            self.name_cache.push(0);
+        while k <= self.tk.name_mask {
+            self.tk.name_cache.push(0);
             k += 1;
         }
-        let n = self.names.len() as int;
+        let n = self.tk.names.len() as int;
         let mut i: int = 0;
         while i < n {
             self.name_place(i);
@@ -1034,24 +1297,24 @@ impl PComp {
 
     /// Token `i`'s text.
     fn tok_text(&self, i: int) -> String {
-        self.names[self.toks[i as usize].v as usize].clone()
+        self.tk.names[self.tk.toks[i as usize].v as usize].clone()
     }
 
     /// Token `i`'s text is `s`.
     fn text_is(&self, i: int, s: &str) -> bool {
-        self.names[self.toks[i as usize].v as usize].as_str() == s
+        self.tk.names[self.tk.toks[i as usize].v as usize].as_str() == s
     }
 
     fn tok_num(&self, i: int) -> double {
-        self.nums[self.toks[i as usize].x() as usize]
+        self.tk.nums[self.tk.toks[i as usize].x() as usize]
     }
 
     fn nl_at(&self, i: int) -> bool {
-        (self.toks[i as usize].flags() & PT_NL) != 0
+        (self.tk.toks[i as usize].flags() & PT_NL) != 0
     }
 
     fn tok_escaped(&self, i: int) -> bool {
-        (self.toks[i as usize].flags() & PT_ESCAPED) != 0
+        (self.tk.toks[i as usize].flags() & PT_ESCAPED) != 0
     }
 
     pub fn atom(&mut self, s: &str) -> int {
@@ -1062,7 +1325,7 @@ impl PComp {
     // tokens
 
     fn kind(&self) -> int {
-        self.toks[self.pos as usize].kind() as int
+        self.tk.toks[self.pos as usize].kind() as int
     }
 
     fn text(&self) -> String {
@@ -1072,23 +1335,30 @@ impl PComp {
     /// The current token's line (for an error: counted from the source,
     /// so tokens need not carry it).
     fn line(&self) -> int {
-        let start = if (self.pos as usize) < self.toks.len() { self.toks[self.pos as usize].start as int } else { 0 };
+        let start = if (self.pos as usize) < self.tk.toks.len() { self.tk.toks[self.pos as usize].start as int } else { 0 };
         let mut l: int = 1;
+        // (by bytes: a character starts at each that is no continuation)
+        let n = self.tk.src_rc.as_bytes().len();
         let mut i: int = 0;
-        for c in self.src_rc.chars() {
-            if i >= start {
-                break;
+        let mut k: usize = 0;
+        while k < n {
+            let c = self.tk.src_rc.as_bytes()[k] as int;
+            if (c & 192) != 128 {
+                if i >= start {
+                    break;
+                }
+                i += 1;
             }
-            if c == '\n' {
+            if c == 10 {
                 l += 1;
             }
-            i += 1;
+            k += 1;
         }
         l
     }
 
     fn tok_count(&self) -> int {
-        self.toks.len() as int
+        self.tk.toks.len() as int
     }
 
     fn peek_kind(&self, k: int) -> int {
@@ -1096,30 +1366,72 @@ impl PComp {
         if i >= self.tok_count() {
             return T_EOF;
         }
-        self.toks[i as usize].kind() as int
+        self.tk.toks[i as usize].kind() as int
     }
 
     /// `of` at `k` follows a punctuator other than ) ] }, so it is a name.
     fn of_is_name(&self, k: int) -> bool {
-        if !self.tok_is(k, "of") {
+        if !self.tok_is_w(k, N_OF) {
             return false;
         }
         let p = k - 1;
-        if (self.toks[p as usize].kind() as int) != T_PUNCT {
+        if (self.tk.toks[p as usize].kind() as int) != T_PUNCT {
             return false;
         }
-        if self.tok_is(p, ")") || self.tok_is(p, "]") {
+        if self.tok_is_w(p, N_RPAREN) || self.tok_is_w(p, N_RBRACK) {
             return false;
         }
-        !self.tok_is(p, "}")
+        !self.tok_is_w(p, N_RBRACE)
     }
 
     fn tok_is(&self, i: int, s: &str) -> bool {
         if i < 0 || i >= self.tok_count() {
             return false;
         }
-        let t = &self.toks[i as usize];
-        ((t.kind() as int) == T_PUNCT || ((t.kind() as int) == T_IDENT && (t.flags() & PT_ESCAPED) == 0)) && self.names[t.v as usize].as_str() == s
+        let t = &self.tk.toks[i as usize];
+        ((t.kind() as int) == T_PUNCT || ((t.kind() as int) == T_IDENT && (t.flags() & PT_ESCAPED) == 0)) && self.tk.names[t.v as usize].as_str() == s
+    }
+
+    /// tok_is, the word by its fixed id (N_*).
+    #[inline(always)]
+    fn tok_is_w(&self, i: int, w: int) -> bool {
+        if i < 0 || i >= self.tok_count() {
+            return false;
+        }
+        let t = &self.tk.toks[i as usize];
+        if (t.v as int) != w {
+            return false;
+        }
+        let k = t.kind() as int;
+        k == T_PUNCT || (k == T_IDENT && (t.flags() & PT_ESCAPED) == 0)
+    }
+
+    #[inline(always)]
+    fn peek_is_w(&self, k: int, w: int) -> bool {
+        self.tok_is_w(self.pos + k, w)
+    }
+
+    #[inline(always)]
+    fn is_w(&self, w: int) -> bool {
+        self.tok_is_w(self.pos, w)
+    }
+
+    fn eat_w(&mut self, w: int) -> bool {
+        if self.is_w(w) {
+            self.next();
+            return true;
+        }
+        false
+    }
+
+    fn expect_w(&mut self, w: int) {
+        if self.is_w(w) {
+            self.next();
+        } else {
+            let t = self.text();
+            let s = self.tk.names[w as usize].clone();
+            self.fail(format!("expected '{}' but found '{}'", s, t).as_str());
+        }
     }
 
     fn peek_is(&self, k: int, s: &str) -> bool {
@@ -1189,10 +1501,10 @@ impl PComp {
     }
 
     fn semicolon(&mut self) {
-        if self.eat(";") {
+        if self.eat_w(N_SEMI) {
             return;
         }
-        if self.is("}") || self.kind() == T_EOF || self.nl_before() {
+        if self.is_w(N_RBRACE) || self.kind() == T_EOF || self.nl_before() {
             return;
         }
         let t = self.text();
@@ -1242,7 +1554,7 @@ impl PComp {
         if i < 0 || i >= self.tok_count() {
             return -1;
         }
-        let m = self.mate[i as usize] as int;
+        let m = self.tk.mate[i as usize] as int;
         if m < 0 {
             return -1;
         }
@@ -1251,7 +1563,7 @@ impl PComp {
 
     /// The token closing the bracket at `i`, or the last token.
     fn mate_of(&self, i: int) -> int {
-        let m = if i >= 0 && i < self.tok_count() { self.mate[i as usize] as int } else { -1 };
+        let m = if i >= 0 && i < self.tok_count() { self.tk.mate[i as usize] as int } else { -1 };
         if m < 0 {
             return self.tok_count() - 1;
         }
@@ -1265,14 +1577,14 @@ impl PComp {
         let n = self.tok_count();
         let mut k = i;
         while k < n {
-            let t = &self.toks[k as usize];
+            let t = &self.tk.toks[k as usize];
             if (t.kind() as int) == T_EOF {
                 return k;
             }
             if (t.kind() as int) == T_PUNCT {
-                let s = self.names[t.v as usize].as_str();
+                let s = self.tk.names[t.v as usize].as_str();
                 if s == "(" || s == "[" || s == "{" {
-                    let m = self.mate[k as usize] as int;
+                    let m = self.tk.mate[k as usize] as int;
                     if m < 0 {
                         return n - 1;
                     }
@@ -1294,7 +1606,7 @@ impl PComp {
                 if hit {
                     return k;
                 }
-            } else if words && (t.kind() as int) == T_IDENT && (t.flags() & PT_ESCAPED) == 0 && (self.names[t.v as usize].as_str() == "in" || self.names[t.v as usize].as_str() == "of") {
+            } else if words && (t.kind() as int) == T_IDENT && (t.flags() & PT_ESCAPED) == 0 && (self.tk.names[t.v as usize].as_str() == "in" || self.tk.names[t.v as usize].as_str() == "of") {
                 return k;
             }
             k += 1;
@@ -1418,7 +1730,7 @@ impl PComp {
         let close = self.mate_of(open);
         let mut k = open + 1;
         while k < close {
-            if self.tok_is(k, "(") || self.tok_is(k, "[") || self.tok_is(k, "{") {
+            if self.tok_is_w(k, N_LPAREN) || self.tok_is_w(k, N_LBRACK) || self.tok_is_w(k, N_LBRACE) {
                 let m = self.mate_of(k);
                 if m <= k {
                     break;
@@ -1428,18 +1740,18 @@ impl PComp {
             }
             let before = k - 1;
             let after = k + 1;
-            let member = self.tok_is(before, ".") || self.tok_is(before, "?.");
-            let in_test = self.tok_is(after, "in");
-            if (self.toks[k as usize].kind() as int) == T_PRIVATE && !member && !in_test {
-                let mut kind = if self.tok_is(k + 1, "(") { PK_METHOD } else { PK_FIELD };
+            let member = self.tok_is_w(before, N_DOT) || self.tok_is_w(before, N_QDOT);
+            let in_test = self.tok_is_w(after, N_IN);
+            if (self.tk.toks[k as usize].kind() as int) == T_PRIVATE && !member && !in_test {
+                let mut kind = if self.tok_is_w(k + 1, N_LPAREN) { PK_METHOD } else { PK_FIELD };
                 let mut j = k - 1;
-                while self.tok_is(j, "get") || self.tok_is(j, "set") || self.tok_is(j, "async") || self.tok_is(j, "*") {
-                    if self.tok_is(j, "get") || self.tok_is(j, "set") {
+                while self.tok_is_w(j, N_GET) || self.tok_is_w(j, N_SET) || self.tok_is_w(j, N_ASYNC) || self.tok_is_w(j, N_STAR) {
+                    if self.tok_is_w(j, N_GET) || self.tok_is_w(j, N_SET) {
                         kind = PK_ACCESSOR;
                     }
                     j -= 1;
                 }
-                if self.tok_is(j, "static") {
+                if self.tok_is_w(j, N_STATIC) {
                     kind += PK_STATIC;
                 }
                 names.push(format!("\u{1}#{}", self.tok_text(k)));
@@ -1694,9 +2006,14 @@ impl PComp {
     }
 
     fn new_ref(&mut self, name: &str, decl: bool, direct: int) -> int {
-        let nid = self.name_id(name) as i32;
+        let nid = self.name_id(name);
+        self.new_ref_id(nid, direct, decl)
+    }
+
+    /// new_ref, its name by id.
+    fn new_ref_id(&mut self, nid: int, direct: int, decl: bool) -> int {
         self.refs.push(PRef {
-            nid: nid,
+            nid: nid as i32,
             scope: self.cur_scope as i32,
             seq: self.seq as i32,
             decl: decl,
@@ -1711,7 +2028,7 @@ impl PComp {
 
     /// The name reference r is to.
     fn ref_name(&self, r: usize) -> String {
-        self.names[self.refs[r].nid as usize].clone()
+        self.tk.names[self.refs[r].nid as usize].clone()
     }
 
     /// A placeholder for the name: its op's index.
@@ -2946,7 +3263,7 @@ impl PComp {
         let pi = self.fns[f as usize].proto as usize;
         self.xpi = pi;
         self.xf = f;
-        let code = self.protos[pi].code.clone();
+        let code = take_ops(&mut self.protos[pi].code);
         let n = code.len();
         let mut target: Vec<bool> = Vec::new();
         let mut i: usize = 0;
@@ -3134,8 +3451,7 @@ impl PComp {
             }
             k += 1;
         }
-        self.protos[pi].code = self.xo.clone();
-        self.xo = Vec::new();
+        self.protos[pi].code = take_ops(&mut self.xo);
         self.xfixed = Vec::new();
     }
 
@@ -3423,15 +3739,15 @@ impl PComp {
         if first < 0 || self.pos < 1 || first >= self.pos {
             return;
         }
-        let st = self.toks[first as usize].start as int;
-        let en = self.toks[(self.pos - 1) as usize].end as int;
+        let st = self.tk.toks[first as usize].start as int;
+        let en = self.tk.toks[(self.pos - 1) as usize].end as int;
         if st < 0 || en < st {
             return;
         }
         let pi = (p - self.proto_base) as usize;
         let pr = &mut self.protos[pi];
         pr.src = Val::Str(pr.cstrs.len() as int);
-        pr.cstrs.push(self.src_rc.clone());
+        pr.cstrs.push(self.tk.src_rc.clone());
         pr.src_start = st;
         pr.src_end = en;
     }
@@ -3444,8 +3760,8 @@ impl PComp {
         let mut lx = lexer_for(src, self.jsx, self.jsx_factory.as_str(), self.jsx_fragment.as_str());
         // the stack budget counts from where compiling began
         lx.sp0 = self.sp0;
-        let base = self.toks.len() as int;
-        let xbase = self.xs.len() as int;
+        let base = self.tk.toks.len() as int;
+        let xbase = self.tk.xs.len() as int;
         let mut saved: Vec<int> = Vec::new();
         saved.push(base);
         saved.push(xbase);
@@ -3456,7 +3772,7 @@ impl PComp {
             self.fail(e.as_str());
         }
         for x in lx.xs {
-            self.xs.push(x);
+            self.tk.xs.push(x);
         }
         if self.error.is_empty() {
             self.pos = base;
@@ -3467,9 +3783,9 @@ impl PComp {
     fn pop_tokens(&mut self, saved: &Vec<int>) {
         let base = saved[0] as usize;
         let xbase = saved[1] as usize;
-        self.toks.truncate(base);
-        self.mate.truncate(base);
-        self.xs.truncate(xbase);
+        self.tk.toks.truncate(base);
+        self.tk.mate.truncate(base);
+        self.tk.xs.truncate(xbase);
         if self.error.is_empty() {
             self.pos = saved[2];
         } else {
@@ -3485,13 +3801,13 @@ impl PComp {
         let mut found = false;
         let mut k = self.pos;
         let n = self.tok_count();
-        while k < n && (self.toks[k as usize].kind() as int) == T_STR {
+        while k < n && (self.tk.toks[k as usize].kind() as int) == T_STR {
             if self.text_is(k, "use strict") && !self.tok_escaped(k) {
                 found = true;
                 self.strict = true;
             }
             k += 1;
-            if k < n && (self.toks[k as usize].kind() as int) == T_PUNCT && self.text_is(k, ";") {
+            if k < n && (self.tk.toks[k as usize].kind() as int) == T_PUNCT && self.text_is(k, ";") {
                 k += 1;
             } else if !(k < n && self.tok_nl(k)) {
                 break;
@@ -3505,7 +3821,7 @@ impl PComp {
         if !self.error.is_empty() {
             return -1;
         }
-        let mut strict = self.directives();
+        let mut strict = self.lazy_po < 0 && self.directives();
         if self.force_strict {
             strict = true;
             self.strict = true;
@@ -3532,7 +3848,19 @@ impl PComp {
         self.op(OP_UNDEF);
         self.emit(OP_SET_LOCAL, 0, 0);
         self.op(OP_POP);
-        while self.kind() != T_EOF && self.error.is_empty() {
+        if self.lazy_po >= 0 {
+            // one function of the script: at its `(`, its name (a function
+            // expression's own) before that
+            let mut name = String::new();
+            if (self.lazy_flags & F_NAMED) != 0 {
+                name = self.tok_text(self.lazy_po - 1);
+            }
+            self.goto(self.lazy_po);
+            let p = self.function_rest(self.lazy_flags & (F_NAMED - 1), name.as_str(), self.lazy_first);
+            self.emit(OP_CLOSURE, p, 0);
+            self.op(OP_POP);
+        }
+        while self.lazy_po < 0 && self.kind() != T_EOF && self.error.is_empty() {
             self.list_stmt = true;
             self.statement();
         }
@@ -3548,7 +3876,10 @@ impl PComp {
         }
         // the parse is over: its tokens are not read again (finish works
         // on the code, the references and the scopes)
-        self.toks = Vec::new();
+        // (a script with lazy functions: the engine keeps them, TokTab)
+        if self.lazy_stubs.is_empty() && self.lazy_po < 0 {
+            self.tk.toks = Vec::new();
+        }
         self.finish();
         if !self.error.is_empty() {
             return -1;
@@ -3851,7 +4182,7 @@ impl PComp {
     }
 
     fn is_let_decl(&self) -> bool {
-        self.is("let") && (self.peek_kind(1) == T_IDENT || self.peek_is(1, "[") || self.peek_is(1, "{"))
+        self.is_w(N_LET) && (self.peek_kind(1) == T_IDENT || self.peek_is_w(1, N_LBRACK) || self.peek_is_w(1, N_LBRACE))
     }
 
     /// Whether the nesting has used the native stack up: a SyntaxError.
@@ -3877,22 +4208,22 @@ impl PComp {
             return;
         }
         let word = self.kind() == T_IDENT && !self.escaped();
-        let label = word && self.peek_is(1, ":") && !is_reserved(self.text().as_str());
-        if self.kind() == T_IDENT && self.peek_is(1, ":") && (self.bad_ident(self.text().as_str()) || (self.escaped() && is_reserved(self.text().as_str()))) {
+        let label = word && self.peek_is_w(1, N_COLON) && !is_reserved(self.text().as_str());
+        if self.kind() == T_IDENT && self.peek_is_w(1, N_COLON) && (self.bad_ident(self.text().as_str()) || (self.escaped() && is_reserved(self.text().as_str()))) {
             let t = self.text();
             self.fail(format!("unexpected reserved word '{}'", t).as_str());
             return;
         }
-        let looping = word && (self.is("for") || self.is("while") || self.is("do"));
+        let looping = word && (self.is_w(N_FOR) || self.is_w(N_WHILE) || self.is_w(N_DO));
         if !label && !looping {
             self.f().pending_labels.clear();
         }
         if self.kind() == T_PUNCT {
-            if self.is("{") {
+            if self.is_w(N_LBRACE) {
                 self.block_statement();
                 return;
             }
-            if self.is(";") {
+            if self.is_w(N_SEMI) {
                 self.next();
                 return;
             }
@@ -3915,7 +4246,7 @@ impl PComp {
                     return;
                 }
             }
-            if ws == "var" || ws == "const" || (ws == "let" && self.is_let_decl() && (in_list || !self.tok_nl(self.pos + 1) || !(self.peek_kind(1) == T_IDENT || self.peek_is(1, "{")))) {
+            if ws == "var" || ws == "const" || (ws == "let" && self.is_let_decl() && (in_list || !self.tok_nl(self.pos + 1) || !(self.peek_kind(1) == T_IDENT || self.peek_is_w(1, N_LBRACE)))) {
                 self.var_decl();
                 self.semicolon();
                 return;
@@ -3924,7 +4255,7 @@ impl PComp {
                 self.function_decl(in_list, 0);
                 return;
             }
-            if ws == "async" && self.peek_is(1, "function") && !self.tok_nl(self.pos + 1) {
+            if ws == "async" && self.peek_is_w(1, N_FUNCTION) && !self.tok_nl(self.pos + 1) {
                 self.next();
                 self.function_decl(in_list, F_ASYNC);
                 return;
@@ -3960,7 +4291,7 @@ impl PComp {
                 }
                 self.next();
                 let mut bare = false;
-                if !self.is(";") && !self.is("}") && self.kind() != T_EOF && !self.nl_before() {
+                if !self.is_w(N_SEMI) && !self.is_w(N_RBRACE) && self.kind() != T_EOF && !self.nl_before() {
                     self.f().proto.void_ret = false;
                     self.expression();
                 } else {
@@ -4034,7 +4365,7 @@ impl PComp {
                 self.with_statement();
                 return;
             }
-            if ws == "import" && !self.peek_is(1, "(") && !self.peek_is(1, ".") {
+            if ws == "import" && !self.peek_is_w(1, N_LPAREN) && !self.peek_is_w(1, N_DOT) {
                 if !self.module_path.is_empty() || self.script_imports {
                     self.script_import();
                     return;
@@ -4061,7 +4392,7 @@ impl PComp {
                 }
                 self.next();
                 self.next();
-                if (self.is("function") && (self.strict || sub || self.peek_is(1, "*"))) || (self.is("async") && self.peek_is(1, "function") && !self.tok_nl(self.pos + 1)) {
+                if (self.is_w(N_FUNCTION) && (self.strict || sub || self.peek_is_w(1, N_STAR))) || (self.is_w(N_ASYNC) && self.peek_is_w(1, N_FUNCTION) && !self.tok_nl(self.pos + 1)) {
                     self.fail("A labelled function must be a plain function in sloppy mode code");
                     return;
                 }
@@ -4072,7 +4403,7 @@ impl PComp {
                 self.sub_label = sub;
                 let body_loop = self.kind() == T_IDENT
                     && !self.escaped()
-                    && (self.is("for") || self.is("while") || self.is("do") || (self.peek_is(1, ":") && !is_reserved(self.text().as_str())));
+                    && (self.is_w(N_FOR) || self.is_w(N_WHILE) || self.is_w(N_DO) || (self.peek_is_w(1, N_COLON) && !is_reserved(self.text().as_str())));
                 if body_loop {
                     self.f().pending_labels.push(w.clone());
                     self.statement();
@@ -4100,8 +4431,8 @@ impl PComp {
     fn sub_statement(&mut self, if_body: bool) {
         if self.kind() == T_IDENT && !self.escaped() {
             let w = self.text();
-            let func = (w.as_str() == "function" && (!if_body || self.strict || self.peek_is(1, "*")))
-                || (w.as_str() == "async" && self.peek_is(1, "function") && !self.tok_nl(self.pos + 1));
+            let func = (w.as_str() == "function" && (!if_body || self.strict || self.peek_is_w(1, N_STAR)))
+                || (w.as_str() == "async" && self.peek_is_w(1, N_FUNCTION) && !self.tok_nl(self.pos + 1));
             if func {
                 self.fail("In strict mode code or a single-statement context, functions can only be declared at top level or inside a block");
                 return;
@@ -4133,7 +4464,7 @@ impl PComp {
         let w = self.text();
         w.as_str() == "const"
             || w.as_str() == "class"
-            || (w.as_str() == "let" && (self.peek_is(1, "[") || (self.peek_is(1, "{") && !self.tok_nl(self.pos + 1)) || (self.peek_kind(1) == T_IDENT && !self.tok_nl(self.pos + 1))))
+            || (w.as_str() == "let" && (self.peek_is_w(1, N_LBRACK) || (self.peek_is_w(1, N_LBRACE) && !self.tok_nl(self.pos + 1)) || (self.peek_kind(1) == T_IDENT && !self.tok_nl(self.pos + 1))))
     }
 
     /// An expression statement's end: its value dropped, or kept as the
@@ -4187,15 +4518,15 @@ impl PComp {
         self.enter_block(s);
         self.emit(PH_HOIST, s, 0);
         let end = self.mate_of(self.pos);
-        self.expect("{");
+        self.expect_w(N_LBRACE);
         let (mark, saved_end) = self.using_open(end);
-        while !self.is("}") && self.kind() != T_EOF && self.error.is_empty() {
+        while !self.is_w(N_RBRACE) && self.kind() != T_EOF && self.error.is_empty() {
             self.list_stmt = true;
             self.using_here = true;
             self.statement();
         }
         self.using_close(mark, saved_end);
-        self.expect("}");
+        self.expect_w(N_RBRACE);
         self.leave_block(s, saved);
     }
 
@@ -4239,31 +4570,31 @@ impl PComp {
     /// (`__cerxesRef`: the importing module, or the script's file).
     fn dyn_import(&mut self) -> Ex {
         let k = self.pos;
-        if k > 0 && self.tok_is(k - 1, "new") {
+        if k > 0 && self.tok_is_w(k - 1, N_NEW) {
             self.fail("Cannot use new with import");
             return ex(E_OTHER);
         }
         let mut method = "dynImport";
-        if self.peek_is(1, ".") && (self.peek_is(2, "source") || self.peek_is(2, "defer")) && self.peek_is(3, "(") {
+        if self.peek_is_w(1, N_DOT) && (self.peek_is_w(2, N_SOURCE) || self.peek_is_w(2, N_DEFER)) && self.peek_is_w(3, N_LPAREN) {
             // import.source(specifier): the module source (a source text
             // module has none: rejected); import.defer(…): as import(…)
-            if self.peek_is(2, "source") {
+            if self.peek_is_w(2, N_SOURCE) {
                 method = "dynImportSource";
             }
             self.next();
             self.next();
-        } else if self.peek_is(1, ".") {
+        } else if self.peek_is_w(1, N_DOT) {
             self.fail("import.meta may only appear in module code");
             return ex(E_OTHER);
         }
         let source_phase = method == "dynImportSource";
         self.next();
-        if !self.is("(") {
+        if !self.is_w(N_LPAREN) {
             self.fail("Unexpected token import");
             return ex(E_OTHER);
         }
         self.next();
-        if self.is(")") || self.is("...") {
+        if self.is_w(N_RPAREN) || self.is_w(N_DOTS) {
             self.fail("import() requires a specifier");
             return ex(E_OTHER);
         }
@@ -4276,19 +4607,19 @@ impl PComp {
         self.assign();
         self.emit_ref("__cerxesRef", M_LOAD, false);
         if source_phase {
-            self.eat(",");
+            self.eat_w(N_COMMA);
             self.op(OP_UNDEF);
-        } else if self.eat(",") && !self.is(")") {
-            if self.is("...") {
+        } else if self.eat_w(N_COMMA) && !self.is_w(N_RPAREN) {
+            if self.is_w(N_DOTS) {
                 self.fail("Unexpected token ...");
             }
             self.assign();
-            self.eat(",");
+            self.eat_w(N_COMMA);
         } else {
             self.op(OP_UNDEF);
         }
         self.no_in = saved;
-        self.expect(")");
+        self.expect_w(N_RPAREN);
         self.emit(OP_CALL, 3, 0);
         ex(E_OTHER)
     }
@@ -4328,11 +4659,11 @@ impl PComp {
             return 0;
         }
         let k = self.pos;
-        if self.is("using") && self.peek_kind(1) == T_IDENT && !self.tok_nl(k + 1) && !self.peek_is(1, "in") && !self.peek_is(1, "instanceof") && !self.peek_is(1, "of") {
+        if self.is_w(N_USING) && self.peek_kind(1) == T_IDENT && !self.tok_nl(k + 1) && !self.peek_is_w(1, N_IN) && !self.peek_is_w(1, N_INSTANCEOF) && !self.peek_is_w(1, N_OF) {
             return 1;
         }
         let k2 = k + 2;
-        if self.is("await") && (self.in_async || !self.module_path.is_empty()) && self.peek_is(1, "using") && !self.tok_nl(k + 1) && self.peek_kind(2) == T_IDENT && !self.tok_nl(k2) && !self.peek_is(2, "in") && !self.peek_is(2, "instanceof") {
+        if self.is_w(N_AWAIT) && (self.in_async || !self.module_path.is_empty()) && self.peek_is_w(1, N_USING) && !self.tok_nl(k + 1) && self.peek_kind(2) == T_IDENT && !self.tok_nl(k2) && !self.peek_is_w(2, N_IN) && !self.peek_is_w(2, N_INSTANCEOF) {
             return 2;
         }
         0
@@ -4348,7 +4679,7 @@ impl PComp {
         let n = self.usings.len() - 1;
         let list = self.usings[n].list.clone();
         loop {
-            if self.kind() != T_IDENT || self.is("let") {
+            if self.kind() != T_IDENT || self.is_w(N_LET) {
                 self.fail("using declarations bind identifiers");
                 return;
             }
@@ -4356,7 +4687,7 @@ impl PComp {
             let name = self.text();
             self.next();
             self.skip_annotation();
-            if !self.is("=") {
+            if !self.is_w(N_ASSIGN) {
                 self.fail("Missing initializer in using declaration");
                 return;
             }
@@ -4372,7 +4703,7 @@ impl PComp {
             self.pattern_target(K_CONST);
             self.goto(after);
             self.mark_pending();
-            if !self.eat(",") {
+            if !self.eat_w(N_COMMA) {
                 break;
             }
         }
@@ -4388,7 +4719,7 @@ impl PComp {
         let mut awaits = is_async;
         let mut k = self.pos;
         while !awaits && k < self.using_end {
-            if self.tok_is(k, "{") || self.tok_is(k, "(") || self.tok_is(k, "[") {
+            if self.tok_is_w(k, N_LBRACE) || self.tok_is_w(k, N_LPAREN) || self.tok_is_w(k, N_LBRACK) {
                 let m = self.mate_of(k);
                 if m <= k {
                     break;
@@ -4396,7 +4727,7 @@ impl PComp {
                 k = m + 1;
                 continue;
             }
-            if self.tok_is(k, "await") && self.tok_is(k + 1, "using") && (self.toks[(k + 2) as usize].kind() as int) == T_IDENT {
+            if self.tok_is_w(k, N_AWAIT) && self.tok_is_w(k + 1, N_USING) && (self.tk.toks[(k + 2) as usize].kind() as int) == T_IDENT {
                 awaits = true;
             }
             k += 1;
@@ -4437,7 +4768,7 @@ impl PComp {
             let single = self.kind() == T_IDENT;
             self.skip_binding_target();
             self.skip_annotation();
-            if self.is("=") {
+            if self.is_w(N_ASSIGN) {
                 let name = if single { self.tok_text(ts) } else { String::new() };
                 self.next();
                 let e = self.assign();
@@ -4476,14 +4807,14 @@ impl PComp {
                 return;
             }
             self.mark_pending();
-            if !self.eat(",") {
+            if !self.eat_w(N_COMMA) {
                 break;
             }
         }
     }
 
     fn skip_binding_target(&mut self) {
-        if self.is("[") || self.is("{") {
+        if self.is_w(N_LBRACK) || self.is_w(N_LBRACE) {
             let a = self.after_mate(self.pos);
             if a < 0 {
                 self.fail("unbalanced brackets");
@@ -4503,13 +4834,13 @@ impl PComp {
     fn if_statement(&mut self) {
         self.next();
         self.cpl_clear();
-        self.expect("(");
+        self.expect_w(N_LPAREN);
         let e = self.expression();
-        self.expect(")");
+        self.expect_w(N_RPAREN);
         self.cond_jump_false(e);
         let jf = self.pc() - 1;
         self.sub_statement(true);
-        if self.is("else") {
+        if self.is_w(N_ELSE) {
             self.next();
             let j = self.emit(OP_JUMP, 0, 0);
             self.patch(jf);
@@ -4524,10 +4855,10 @@ impl PComp {
         self.next();
         self.cpl_clear();
         let labels = self.take_labels();
-        self.expect("(");
+        self.expect_w(N_LPAREN);
         let top = self.pc();
         let e = self.expression();
-        self.expect(")");
+        self.expect_w(N_RPAREN);
         self.cond_jump_false(e);
         let jf = self.pc() - 1;
         self.push_loop(labels);
@@ -4554,15 +4885,15 @@ impl PComp {
         for x in ctl.conts.iter() {
             self.patch(*x);
         }
-        if !self.is("while") {
+        if !self.is_w(N_WHILE) {
             self.fail("expected 'while'");
             return;
         }
         self.next();
-        self.expect("(");
+        self.expect_w(N_LPAREN);
         self.expression();
-        self.expect(")");
-        self.eat(";");
+        self.expect_w(N_RPAREN);
+        self.eat_w(N_SEMI);
         self.emit(OP_JT, top, 0);
         for x in ctl.breaks.iter() {
             self.patch(*x);
@@ -4575,7 +4906,7 @@ impl PComp {
         let mut open: int = 0;
         let mut i = from;
         while i < k {
-            if self.tok_is(i, "(") || self.tok_is(i, "[") || self.tok_is(i, "{") {
+            if self.tok_is_w(i, N_LPAREN) || self.tok_is_w(i, N_LBRACK) || self.tok_is_w(i, N_LBRACE) {
                 let a = self.after_mate(i);
                 if a < 0 || a > k {
                     return false;
@@ -4583,9 +4914,9 @@ impl PComp {
                 i = a;
                 continue;
             }
-            if self.tok_is(i, "?") {
+            if self.tok_is_w(i, N_QUEST) {
                 open += 1;
-            } else if self.tok_is(i, ":") && open > 0 {
+            } else if self.tok_is_w(i, N_COLON) && open > 0 {
                 open -= 1;
             }
             i += 1;
@@ -4597,7 +4928,7 @@ impl PComp {
         self.next();
         self.cpl_clear();
         let mut is_await = false;
-        if self.is("await") {
+        if self.is_w(N_AWAIT) {
             if !self.in_async {
                 self.fail("for await is only valid in async functions");
                 return;
@@ -4605,8 +4936,8 @@ impl PComp {
             self.next();
             is_await = true;
         }
-        if !self.is("(") {
-            self.expect("(");
+        if !self.is_w(N_LPAREN) {
+            self.expect_w(N_LPAREN);
             return;
         }
         let open = self.pos;
@@ -4616,7 +4947,7 @@ impl PComp {
         // a for-in / for-of: `in` or `of` before any `;` (not a declared
         // name `of`)
         let mut k = self.scan_to(head, ";", true);
-        if self.tok_is(k, "of") && k == head + 1 && (self.tok_is(head, "var") || self.tok_is(head, "let") || self.tok_is(head, "const") || (self.tok_is(head, "async") && self.tok_is(k + 1, "=>"))) {
+        if self.tok_is_w(k, N_OF) && k == head + 1 && (self.tok_is_w(head, N_VAR) || self.tok_is_w(head, N_LET) || self.tok_is_w(head, N_CONST) || (self.tok_is_w(head, N_ASYNC) && self.tok_is_w(k + 1, N_ARROW))) {
             k = self.scan_to(k + 1, ";", true);
         }
         // `of` after a punctuator other than ) ] } is a name, as in
@@ -4624,7 +4955,7 @@ impl PComp {
         while k < close && k > head && self.of_is_name(k) {
             k = self.scan_to(k + 1, ";", true);
         }
-        if k < close && (self.tok_is(k, "in") || self.tok_is(k, "of")) && !self.in_cond_middle(head, k) {
+        if k < close && (self.tok_is_w(k, N_IN) || self.tok_is_w(k, N_OF)) && !self.in_cond_middle(head, k) {
             self.forin_statement(head, k, close, is_await);
             return;
         }
@@ -4637,8 +4968,8 @@ impl PComp {
         let s = self.new_scope(saved, false, false);
         self.enter_block(s);
         let (umark, uend) = self.using_open(-1);
-        if !self.is(";") {
-            let decl = self.is("var") || self.is("const") || self.is_let_decl();
+        if !self.is_w(N_SEMI) {
+            let decl = self.is_w(N_VAR) || self.is_w(N_CONST) || self.is_let_decl();
             let u = self.using_kind();
             self.no_in = true;
             if u > 0 {
@@ -4654,18 +4985,18 @@ impl PComp {
             }
             self.no_in = false;
         }
-        self.expect(";");
+        self.expect_w(N_SEMI);
         let top = self.pc();
         let mut jf: int = -1;
-        if !self.is(";") {
+        if !self.is_w(N_SEMI) {
             let e = self.expression();
             self.cond_jump_false(e);
             jf = self.pc() - 1;
         }
-        self.expect(";");
+        self.expect_w(N_SEMI);
         let upd = self.pos;
         self.goto(close);
-        self.expect(")");
+        self.expect_w(N_RPAREN);
         self.push_loop(labels);
         self.sub_statement(false);
         let ctl = self.f().ctl.pop().unwrap();
@@ -4678,7 +5009,7 @@ impl PComp {
             self.goto(upd);
             let e = self.expression();
             if self.pos != close {
-                self.expect(")");
+                self.expect_w(N_RPAREN);
             }
             self.cpl_off += 1;
             self.expr_statement_tail(e);
@@ -4699,39 +5030,39 @@ impl PComp {
     /// `for (head in|of obj) body`: `kw` the `in` / `of` token, `close`
     /// the `)`.
     fn forin_statement(&mut self, head: int, kw: int, close: int, is_await: bool) {
-        let of = self.tok_is(kw, "of");
+        let of = self.tok_is_w(kw, N_OF);
         let labels = self.take_labels();
         // `for (using x of …)` / `for (await using x of …)`
-        let using_sync = of && self.tok_is(head, "using") && kw == head + 2 && (self.toks[(head + 1) as usize].kind() as int) == T_IDENT;
-        let using_async = of && self.tok_is(head, "await") && (self.in_async || !self.module_path.is_empty()) && self.tok_is(head + 1, "using") && kw == head + 3 && (self.toks[(head + 2) as usize].kind() as int) == T_IDENT;
+        let using_sync = of && self.tok_is_w(head, N_USING) && kw == head + 2 && (self.tk.toks[(head + 1) as usize].kind() as int) == T_IDENT;
+        let using_async = of && self.tok_is_w(head, N_AWAIT) && (self.in_async || !self.module_path.is_empty()) && self.tok_is_w(head + 1, N_USING) && kw == head + 3 && (self.tk.toks[(head + 2) as usize].kind() as int) == T_IDENT;
         let using = if using_async { 2 } else if using_sync { 1 } else { 0 };
-        let decl = using > 0 || self.tok_is(head, "var") || self.tok_is(head, "const") || (self.tok_is(head, "let") && head + 1 < kw);
-        if of && !decl && !is_await && kw == head + 1 && self.tok_is(head, "async") && !self.tok_escaped(head) {
+        let decl = using > 0 || self.tok_is_w(head, N_VAR) || self.tok_is_w(head, N_CONST) || (self.tok_is_w(head, N_LET) && head + 1 < kw);
+        if of && !decl && !is_await && kw == head + 1 && self.tok_is_w(head, N_ASYNC) && !self.tok_escaped(head) {
             self.fail("The left-hand side of a for-of loop may not be 'async'");
             return;
         }
         let mut kind = K_VAR;
         if using > 0 {
             kind = K_CONST;
-            if self.tok_is(kw - 1, "let") {
+            if self.tok_is_w(kw - 1, N_LET) {
                 self.fail("let is disallowed as a lexically bound name");
                 return;
             }
         } else if decl {
-            if self.tok_is(head, "const") {
+            if self.tok_is_w(head, N_CONST) {
                 kind = K_CONST;
-            } else if self.tok_is(head, "let") {
+            } else if self.tok_is_w(head, N_LET) {
                 kind = K_LET;
             }
             // one binding, an initializer only for `for (var x = … in …)`
             let comma = self.scan_to(head + 1, ",", false);
-            if comma < kw && self.tok_is(comma, ",") {
+            if comma < kw && self.tok_is_w(comma, N_COMMA) {
                 self.fail("Invalid left-hand side in for-in or for-of loop: must have a single binding");
                 return;
             }
             let eq = self.scan_to(head + 1, "=", false);
-            if eq < kw && self.tok_is(eq, "=") {
-                let ident = eq == head + 2 && (self.toks[(head + 1) as usize].kind() as int) == T_IDENT;
+            if eq < kw && self.tok_is_w(eq, N_ASSIGN) {
+                let ident = eq == head + 2 && (self.tk.toks[(head + 1) as usize].kind() as int) == T_IDENT;
                 if of || kind != K_VAR || self.strict || !ident {
                     self.fail("for-in or for-of loop variable declaration may not have an initializer");
                     return;
@@ -4755,7 +5086,7 @@ impl PComp {
             self.expression();
         }
         if self.pos != close {
-            self.expect(")");
+            self.expect_w(N_RPAREN);
             return;
         }
         self.next();
@@ -4787,7 +5118,7 @@ impl PComp {
         self.enter_block(s);
         self.for_target(head, kw, decl, kind);
         let (umark, uend) = self.using_open(-1);
-        if decl && (self.tok_is(head, "using") || self.tok_is(head, "await")) {
+        if decl && (self.tok_is_w(head, N_USING) || self.tok_is_w(head, N_AWAIT)) {
             self.for_using(head, kw);
         }
         self.goto(body);
@@ -4830,7 +5161,7 @@ impl PComp {
     /// `for (using x of …)`: each step's x is a resource of the step's own
     /// `using` region.
     fn for_using(&mut self, head: int, kw: int) {
-        let is_async = self.tok_is(head, "await");
+        let is_async = self.tok_is_w(head, N_AWAIT);
         self.using_begin(is_async);
         let n = self.usings.len() - 1;
         let list = self.usings[n].list.clone();
@@ -4849,11 +5180,11 @@ impl PComp {
         self.goto(head);
         if decl {
             self.next();
-            if self.tok_is(head, "await") {
+            if self.tok_is_w(head, N_AWAIT) {
                 self.next();
             }
             self.pattern_target(kind);
-            if self.is("=") {
+            if self.is_w(N_ASSIGN) {
                 self.goto(kw);
             }
             self.mark_pending();
@@ -4890,7 +5221,7 @@ impl PComp {
         self.enter_block(s);
         self.for_target(head, kw, decl, kind);
         let (umark, uend) = self.using_open(-1);
-        if decl && (self.tok_is(head, "using") || self.tok_is(head, "await")) {
+        if decl && (self.tok_is_w(head, N_USING) || self.tok_is_w(head, N_AWAIT)) {
             self.for_using(head, kw);
         }
         self.goto(body);
@@ -4914,25 +5245,25 @@ impl PComp {
 
     fn try_statement(&mut self) {
         self.next();
-        if !self.is("{") {
-            self.expect("{");
+        if !self.is_w(N_LBRACE) {
+            self.expect_w(N_LBRACE);
             return;
         }
         // where the catch and finally blocks are
         let mut p = self.after_mate(self.pos);
         let mut has_catch = false;
         let mut fin: int = -1;
-        if self.tok_is(p, "catch") {
+        if self.tok_is_w(p, N_CATCH) {
             has_catch = true;
             p += 1;
-            if self.tok_is(p, "(") {
+            if self.tok_is_w(p, N_LPAREN) {
                 p = self.after_mate(p);
             }
-            if self.tok_is(p, "{") {
+            if self.tok_is_w(p, N_LBRACE) {
                 p = self.after_mate(p);
             }
         }
-        if p >= 0 && self.tok_is(p, "finally") && self.tok_is(p + 1, "{") {
+        if p >= 0 && self.tok_is_w(p, N_FINALLY) && self.tok_is_w(p + 1, N_LBRACE) {
             fin = p + 1;
         }
         if !has_catch && fin < 0 {
@@ -4971,8 +5302,8 @@ impl PComp {
             let saved = self.cur_scope;
             let s = self.new_scope(saved, false, false);
             self.enter_block(s);
-            if self.eat("(") {
-                if !(self.kind() == T_IDENT && self.peek_is(1, ")")) {
+            if self.eat_w(N_LPAREN) {
+                if !(self.kind() == T_IDENT && self.peek_is_w(1, N_RPAREN)) {
                     self.catch_patterns.push(s);
                 }
                 if fin >= 0 {
@@ -4980,22 +5311,22 @@ impl PComp {
                 }
                 self.pattern_target(K_CATCH);
                 self.skip_annotation();
-                self.expect(")");
+                self.expect_w(N_RPAREN);
             } else if fin < 0 {
                 self.op(OP_POP);
             }
             self.emit(PH_HOIST, s, 0);
             self.cpl_clear();
             let cend = self.mate_of(self.pos);
-            self.expect("{");
+            self.expect_w(N_LBRACE);
             let (cmark, csaved) = self.using_open(cend);
-            while !self.is("}") && self.kind() != T_EOF && self.error.is_empty() {
+            while !self.is_w(N_RBRACE) && self.kind() != T_EOF && self.error.is_empty() {
                 self.list_stmt = true;
                 self.using_here = true;
                 self.statement();
             }
             self.using_close(cmark, csaved);
-            self.expect("}");
+            self.expect_w(N_RBRACE);
             self.leave_block(s, saved);
             if fin >= 0 {
                 self.f().ctl.pop();
@@ -5038,19 +5369,19 @@ impl PComp {
     fn next_clause(&self, i: int, end: int) -> int {
         let mut k = i;
         while k < end {
-            let t = &self.toks[k as usize];
+            let t = &self.tk.toks[k as usize];
             if (t.kind() as int) == T_PUNCT {
-                let s = self.names[t.v as usize].as_str();
+                let s = self.tk.names[t.v as usize].as_str();
                 if s == "(" || s == "[" || s == "{" {
-                    let m = self.mate[k as usize] as int;
+                    let m = self.tk.mate[k as usize] as int;
                     if m < 0 {
                         return end;
                     }
                     k = m + 1;
                     continue;
                 }
-            } else if (t.kind() as int) == T_IDENT && (t.flags() & PT_ESCAPED) == 0 && (self.names[t.v as usize].as_str() == "case" || self.names[t.v as usize].as_str() == "default") {
-                if !(self.tok_is(k - 1, ".") || self.tok_is(k - 1, "?.")) {
+            } else if (t.kind() as int) == T_IDENT && (t.flags() & PT_ESCAPED) == 0 && (self.tk.names[t.v as usize].as_str() == "case" || self.tk.names[t.v as usize].as_str() == "default") {
+                if !(self.tok_is_w(k - 1, N_DOT) || self.tok_is_w(k - 1, N_QDOT)) {
                     return k;
                 }
             }
@@ -5062,11 +5393,11 @@ impl PComp {
     fn switch_statement(&mut self) {
         self.next();
         self.cpl_clear();
-        self.expect("(");
+        self.expect_w(N_LPAREN);
         self.expression();
-        self.expect(")");
-        if !self.is("{") {
-            self.expect("{");
+        self.expect_w(N_RPAREN);
+        if !self.is_w(N_LBRACE) {
+            self.expect_w(N_LBRACE);
             return;
         }
         let end = self.mate_of(self.pos);
@@ -5090,12 +5421,12 @@ impl PComp {
         let mut default_case: int = -1;
         let mut idx: int = 0;
         while self.pos < end && self.error.is_empty() {
-            if self.is("case") {
+            if self.is_w(N_CASE) {
                 self.next();
                 self.expression();
                 let j = self.emit(OP_CASE_JT, 0, 0);
                 jumps.push(j);
-            } else if self.is("default") {
+            } else if self.is_w(N_DEFAULT) {
                 self.next();
                 if default_case >= 0 {
                     self.fail("More than one default clause in switch statement");
@@ -5107,7 +5438,7 @@ impl PComp {
                 self.fail("expected case or default");
                 return;
             }
-            self.expect(":");
+            self.expect_w(N_COLON);
             bodies.push(self.pos);
             let nx = self.next_clause(self.pos, end);
             self.goto(nx);
@@ -5138,7 +5469,7 @@ impl PComp {
             self.patch(j_default);
         }
         self.goto(end);
-        self.expect("}");
+        self.expect_w(N_RBRACE);
         let ctl = self.f().ctl.pop().unwrap();
         for x in ctl.breaks.iter() {
             self.patch(*x);
@@ -5155,9 +5486,9 @@ impl PComp {
         }
         self.next();
         self.cpl_clear();
-        self.expect("(");
+        self.expect_w(N_LPAREN);
         self.expression();
-        self.expect(")");
+        self.expect_w(N_RPAREN);
         let saved = self.cur_scope;
         let s = self.new_scope(saved, false, false);
         self.with_count += 1;
@@ -5177,10 +5508,10 @@ impl PComp {
         let decl_scope = self.cur_scope;
         let at_body_top = in_list && decl_scope == self.f().var_scope;
         let mut flags = extra;
-        if self.peek_is(1, "*") {
+        if self.peek_is_w(1, N_STAR) {
             flags |= F_GENERATOR;
         }
-        let name = if self.peek_is(1, "*") { self.tok_text(self.pos + 2) } else { self.tok_text(self.pos + 1) };
+        let name = if self.peek_is_w(1, N_STAR) { self.tok_text(self.pos + 2) } else { self.tok_text(self.pos + 1) };
         let p = self.function_expr(true, extra);
         if !self.error.is_empty() {
             return;
@@ -5248,11 +5579,11 @@ impl PComp {
     fn pattern_elem(&mut self, pk: int) {
         let ts = self.pos;
         self.skip_target(pk);
-        let single = self.pos - ts == 1 && (self.toks[ts as usize].kind() as int) == T_IDENT;
+        let single = self.pos - ts == 1 && (self.tk.toks[ts as usize].kind() as int) == T_IDENT;
         if pk == K_PARAM {
             self.skip_annotation();
         }
-        if self.is("=") {
+        if self.is_w(N_ASSIGN) {
             self.next();
             self.op(OP_DUP);
             let j = self.emit(OP_JNOT_UNDEF, 0, 0);
@@ -5271,7 +5602,7 @@ impl PComp {
     }
 
     fn skip_target(&mut self, pk: int) {
-        if (self.is("[") || self.is("{")) && (pk >= 0 || self.nested_pattern()) {
+        if (self.is_w(N_LBRACK) || self.is_w(N_LBRACE)) && (pk >= 0 || self.nested_pattern()) {
             let a = self.after_mate(self.pos);
             if a < 0 {
                 self.fail("unbalanced brackets");
@@ -5300,16 +5631,16 @@ impl PComp {
         if a < 0 {
             return false;
         }
-        self.tok_is(a, ",") || self.tok_is(a, "=") || self.tok_is(a, "]") || self.tok_is(a, "}") || self.tok_is(a, ")") || self.tok_is(a, "of") || self.tok_is(a, "in")
+        self.tok_is_w(a, N_COMMA) || self.tok_is_w(a, N_ASSIGN) || self.tok_is_w(a, N_RBRACK) || self.tok_is_w(a, N_RBRACE) || self.tok_is_w(a, N_RPAREN) || self.tok_is_w(a, N_OF) || self.tok_is_w(a, N_IN)
     }
 
     /// A target without its default.
     fn pattern_target(&mut self, pk: int) {
-        if self.is("[") && (pk >= 0 || self.nested_pattern()) {
+        if self.is_w(N_LBRACK) && (pk >= 0 || self.nested_pattern()) {
             self.pattern_array(pk);
             return;
         }
-        if self.is("{") && (pk >= 0 || self.nested_pattern()) {
+        if self.is_w(N_LBRACE) && (pk >= 0 || self.nested_pattern()) {
             self.pattern_object(pk);
             return;
         }
@@ -5398,12 +5729,12 @@ impl PComp {
         let mut has_rest = false;
         let mut k = open + 1;
         while k < close {
-            if self.tok_is(k, ",") {
+            if self.tok_is_w(k, N_COMMA) {
                 items += 1;
                 k += 1;
                 continue;
             }
-            if self.tok_is(k, "...") {
+            if self.tok_is_w(k, N_DOTS) {
                 has_rest = true;
             }
             items += 1;
@@ -5415,17 +5746,17 @@ impl PComp {
         self.emit(OP_TO_ARRAY, if has_rest { 0 } else { items + 1 }, 0);
         self.next();
         let mut i: int = 0;
-        while !self.is("]") && self.kind() != T_EOF && self.error.is_empty() {
-            if self.is(",") {
+        while !self.is_w(N_RBRACK) && self.kind() != T_EOF && self.error.is_empty() {
+            if self.is_w(N_COMMA) {
                 self.next();
                 i += 1;
                 continue;
             }
-            if self.eat("...") {
+            if self.eat_w(N_DOTS) {
                 self.emit(OP_ARRAY_REST, i, 0);
                 self.pattern_target(pk);
                 i += 1;
-                if !self.is("]") {
+                if !self.is_w(N_RBRACK) {
                     self.fail("Rest element must be last element");
                     return;
                 }
@@ -5436,11 +5767,11 @@ impl PComp {
             self.op(OP_GET_ELEM);
             self.pattern_elem(pk);
             i += 1;
-            if !self.is("]") {
-                self.expect(",");
+            if !self.is_w(N_RBRACK) {
+                self.expect_w(N_COMMA);
             }
         }
-        self.expect("]");
+        self.expect_w(N_RBRACK);
         self.op(OP_POP);
     }
 
@@ -5449,10 +5780,10 @@ impl PComp {
         let end = self.mate_of(open);
         let mut k = open + 1;
         while k < end && k >= 0 {
-            if self.tok_is(k, "...") {
+            if self.tok_is_w(k, N_DOTS) {
                 return true;
             }
-            if self.tok_is(k, "[") || self.tok_is(k, "{") || self.tok_is(k, "(") {
+            if self.tok_is_w(k, N_LBRACK) || self.tok_is_w(k, N_LBRACE) || self.tok_is_w(k, N_LPAREN) {
                 k = self.after_mate(k);
             } else {
                 k += 1;
@@ -5467,8 +5798,8 @@ impl PComp {
         self.next();
         let mut seen: Vec<String> = Vec::new();
         let mut computed: int = 0;
-        while !self.is("}") && self.kind() != T_EOF && self.error.is_empty() {
-            if self.eat("...") {
+        while !self.is_w(N_RBRACE) && self.kind() != T_EOF && self.error.is_empty() {
+            if self.eat_w(N_DOTS) {
                 let cnt = seen.len() as int;
                 for s in seen.clone() {
                     self.push_str(s.as_str());
@@ -5478,7 +5809,7 @@ impl PComp {
                 if !self.error.is_empty() {
                     return;
                 }
-                if !self.is("}") {
+                if !self.is_w(N_RBRACE) {
                     self.fail("Rest element must be last element");
                     return;
                 }
@@ -5487,9 +5818,9 @@ impl PComp {
             let key_pos = self.pos;
             let key_ident = self.kind() == T_IDENT;
             self.op(OP_DUP);
-            if self.eat("[") {
+            if self.eat_w(N_LBRACK) {
                 self.assign();
-                self.expect("]");
+                self.expect_w(N_RBRACK);
                 if has_rest {
                     // the key stays below the source for the rest
                     self.op(OP_TO_KEY);
@@ -5521,7 +5852,7 @@ impl PComp {
                     self.emit(OP_GET_PROP, at, 0);
                 }
             }
-            if self.eat(":") {
+            if self.eat_w(N_COLON) {
                 self.pattern_elem(pk);
             } else if key_ident {
                 let nm = self.tok_text(key_pos);
@@ -5530,7 +5861,7 @@ impl PComp {
                     return;
                 }
                 // a shorthand property, not a method or accessor
-                if !(self.tok_is(key_pos + 1, ",") || self.tok_is(key_pos + 1, "}") || self.tok_is(key_pos + 1, "=")) {
+                if !(self.tok_is_w(key_pos + 1, N_COMMA) || self.tok_is_w(key_pos + 1, N_RBRACE) || self.tok_is_w(key_pos + 1, N_ASSIGN)) {
                     self.fail("invalid destructuring target");
                     return;
                 }
@@ -5540,11 +5871,11 @@ impl PComp {
                 self.fail("expected ':' in a pattern");
                 return;
             }
-            if !self.is("}") {
-                self.expect(",");
+            if !self.is_w(N_RBRACE) {
+                self.expect_w(N_COMMA);
             }
         }
-        self.expect("}");
+        self.expect_w(N_RBRACE);
         self.op(OP_POP);
     }
 
@@ -5588,10 +5919,10 @@ impl PComp {
 
     pub fn expression(&mut self) -> Ex {
         let first = self.assign();
-        if !self.is(",") {
+        if !self.is_w(N_COMMA) {
             return first;
         }
-        while self.eat(",") {
+        while self.eat_w(N_COMMA) {
             self.op(OP_POP);
             self.assign();
         }
@@ -5611,14 +5942,14 @@ impl PComp {
     /// `a?: T`) and nothing more.
     fn plain_typed_param(&mut self) -> bool {
         let mut k = self.pos + 1;
-        if self.tok_is(k, "?") {
+        if self.tok_is_w(k, N_QUEST) {
             k += 1;
         }
-        if !self.tok_is(k, ":") {
-            return self.tok_is(k, ",") || self.tok_is(k, ")");
+        if !self.tok_is_w(k, N_COLON) {
+            return self.tok_is_w(k, N_COMMA) || self.tok_is_w(k, N_RPAREN);
         }
         let e = self.type_end(k + 1);
-        e >= 0 && (self.tok_is(e, ",") || self.tok_is(e, ")"))
+        e >= 0 && (self.tok_is_w(e, N_COMMA) || self.tok_is_w(e, N_RPAREN))
     }
 
     fn arrow_ahead(&mut self) -> bool {
@@ -5626,23 +5957,23 @@ impl PComp {
             return self.ts_arrow_ahead();
         }
         let mut k: int = 0;
-        if self.peek_is(0, "async") && !self.tok_nl(self.pos + 1) && (self.peek_kind(1) == T_IDENT || self.peek_is(1, "(")) {
+        if self.peek_is_w(0, N_ASYNC) && !self.tok_nl(self.pos + 1) && (self.peek_kind(1) == T_IDENT || self.peek_is_w(1, N_LPAREN)) {
             if self.peek_kind(1) == T_IDENT {
-                return self.peek_is(2, "=>");
+                return self.peek_is_w(2, N_ARROW);
             }
             k = 1;
         }
-        if self.peek_kind(k) == T_IDENT && !self.peek_is(k, "(") {
-            return self.peek_is(k + 1, "=>") && k == 0 && !self.tok_nl(self.pos + 1);
+        if self.peek_kind(k) == T_IDENT && !self.peek_is_w(k, N_LPAREN) {
+            return self.peek_is_w(k + 1, N_ARROW) && k == 0 && !self.tok_nl(self.pos + 1);
         }
-        if !self.peek_is(k, "(") {
+        if !self.peek_is_w(k, N_LPAREN) {
             return false;
         }
         let a = self.after_mate(self.pos + k);
         if a < 0 {
             return false;
         }
-        self.tok_is(a, "=>") && !self.tok_nl(a)
+        self.tok_is_w(a, N_ARROW) && !self.tok_nl(a)
     }
 
     /// arrow_ahead in TypeScript: type parameters before the list, a
@@ -5650,34 +5981,34 @@ impl PComp {
     /// `c ? (a) : b => d` is the conditional).
     fn ts_arrow_ahead(&mut self) -> bool {
         let mut k: int = self.pos;
-        if self.is("async") && !self.tok_nl(self.pos + 1) && (self.peek_kind(1) == T_IDENT || self.peek_is(1, "(") || self.peek_is(1, "<")) {
-            if self.peek_kind(1) == T_IDENT && !self.peek_is(1, "(") {
-                return self.peek_is(2, "=>");
+        if self.is_w(N_ASYNC) && !self.tok_nl(self.pos + 1) && (self.peek_kind(1) == T_IDENT || self.peek_is_w(1, N_LPAREN) || self.peek_is_w(1, N_LT)) {
+            if self.peek_kind(1) == T_IDENT && !self.peek_is_w(1, N_LPAREN) {
+                return self.peek_is_w(2, N_ARROW);
             }
             k += 1;
         }
-        if self.tok_is(k, "<") {
+        if self.tok_is_w(k, N_LT) {
             let e = self.type_params_end(k);
-            if e < 0 || !self.tok_is(e, "(") {
+            if e < 0 || !self.tok_is_w(e, N_LPAREN) {
                 return false;
             }
             k = e;
-        } else if (self.toks[k as usize].kind() as int) == T_IDENT && !self.tok_is(k, "(") {
-            return k == self.pos && self.tok_is(k + 1, "=>") && !self.tok_nl(k + 1);
+        } else if (self.tk.toks[k as usize].kind() as int) == T_IDENT && !self.tok_is_w(k, N_LPAREN) {
+            return k == self.pos && self.tok_is_w(k + 1, N_ARROW) && !self.tok_nl(k + 1);
         }
-        if !self.tok_is(k, "(") {
+        if !self.tok_is_w(k, N_LPAREN) {
             return false;
         }
         let a = self.after_mate(k);
         if a < 0 {
             return false;
         }
-        if self.tok_is(a, "=>") {
+        if self.tok_is_w(a, N_ARROW) {
             return !self.tok_nl(a);
         }
-        if self.tok_is(a, ":") && !(self.pos > 0 && self.tok_is(self.pos - 1, "?")) {
+        if self.tok_is_w(a, N_COLON) && !(self.pos > 0 && self.tok_is_w(self.pos - 1, N_QUEST)) {
             let e = self.return_type_end(a + 1);
-            return e >= 0 && self.tok_is(e, "=>") && !self.tok_nl(e);
+            return e >= 0 && self.tok_is_w(e, N_ARROW) && !self.tok_nl(e);
         }
         false
     }
@@ -5698,11 +6029,11 @@ impl PComp {
         self.next();
         let mut delegate = false;
         let mut has = false;
-        if !self.nl_before() && self.eat("*") {
+        if !self.nl_before() && self.eat_w(N_STAR) {
             delegate = true;
             self.assign();
             has = true;
-        } else if !self.nl_before() && !self.is(")") && !self.is("]") && !self.is("}") && !self.is(",") && !self.is(";") && !self.is(":") && self.kind() != T_EOF && !(self.kind() == T_IDENT && self.is("in")) {
+        } else if !self.nl_before() && !self.is_w(N_RPAREN) && !self.is_w(N_RBRACK) && !self.is_w(N_RBRACE) && !self.is_w(N_COMMA) && !self.is_w(N_SEMI) && !self.is_w(N_COLON) && self.kind() != T_EOF && !(self.kind() == T_IDENT && self.is_w(N_IN)) {
             self.assign();
             has = true;
         }
@@ -5765,13 +6096,13 @@ impl PComp {
         if self.arrow_ahead() {
             return self.arrow();
         }
-        if self.is("yield") && self.in_generator && !self.escaped() {
+        if self.is_w(N_YIELD) && self.in_generator && !self.escaped() {
             return self.yield_expr();
         }
         // `[a, b] = v`, `({a} = v)`: a pattern
-        if self.is("[") || self.is("{") {
+        if self.is_w(N_LBRACK) || self.is_w(N_LBRACE) {
             let a = self.after_mate(self.pos);
-            if a >= 0 && self.tok_is(a, "=") {
+            if a >= 0 && self.tok_is_w(a, N_ASSIGN) {
                 let ts = self.pos;
                 self.goto(a);
                 self.next();
@@ -5780,7 +6111,7 @@ impl PComp {
                 self.op(OP_DUP);
                 let after = self.pos;
                 self.goto(ts);
-                if self.is("[") {
+                if self.is_w(N_LBRACK) {
                     self.pattern_array(-1);
                 } else {
                     self.pattern_object(-1);
@@ -5979,7 +6310,7 @@ impl PComp {
 
     fn conditional(&mut self) -> Ex {
         let t = self.binary(0);
-        if !self.is("?") {
+        if !self.is_w(N_QUEST) {
             return t;
         }
         self.next();
@@ -5991,7 +6322,7 @@ impl PComp {
         self.no_in = saved;
         let j = self.emit(OP_JUMP, 0, 0);
         self.patch(jf);
-        self.expect(":");
+        self.expect_w(N_COLON);
         self.assign();
         self.patch(j);
         ex(E_OTHER)
@@ -6011,17 +6342,17 @@ impl PComp {
             if !self.error.is_empty() {
                 break;
             }
-            if self.ts && (self.is("as") || self.is("satisfies")) && !self.nl_before() && 8 >= min {
+            if self.ts && (self.is_w(N_AS) || self.is_w(N_SATISFIES)) && !self.nl_before() && 8 >= min {
                 // `x as T`: the value of x
                 self.next();
-                if self.is("const") {
+                if self.is_w(N_CONST) {
                     self.next();
                 } else {
                     self.skip_type_here();
                 }
                 continue;
             }
-            if !(self.kind() == T_PUNCT || (self.kind() == T_IDENT && !self.escaped() && (self.is("instanceof") || self.is("in")))) {
+            if !(self.kind() == T_PUNCT || (self.kind() == T_IDENT && !self.escaped() && (self.is_w(N_INSTANCEOF) || self.is_w(N_IN)))) {
                 break;
             }
             let op = self.text();
@@ -6168,7 +6499,7 @@ impl PComp {
         if self.too_nested() {
             return ex(E_OTHER);
         }
-        if self.ts && !self.jsx && self.is("<") {
+        if self.ts && !self.jsx && self.is_w(N_LT) {
             // TypeScript's `<T>x` (not in TSX, where it opens an element)
             let e = self.type_args_end(self.pos);
             if e < 0 {
@@ -6184,7 +6515,7 @@ impl PComp {
             if s == "!" || s == "-" || s == "+" || s == "~" {
                 self.next();
                 let a = self.unary();
-                if self.is("**") {
+                if self.is_w(N_POW) {
                     self.fail("unary operator before **");
                     return ex(E_OTHER);
                 }
@@ -6230,7 +6561,7 @@ impl PComp {
                 if !self.error.is_empty() {
                     return ex(E_OTHER);
                 }
-                if self.is("**") && s != "await" {
+                if self.is_w(N_POW) && s != "await" {
                     self.fail("unary operator before **");
                     return ex(E_OTHER);
                 }
@@ -6277,8 +6608,8 @@ impl PComp {
             }
         }
         let e = self.lhs();
-        if self.kind() == T_PUNCT && !self.nl_before() && (self.is("++") || self.is("--")) {
-            let inc = self.is("++");
+        if self.kind() == T_PUNCT && !self.nl_before() && (self.is_w(N_INC) || self.is_w(N_DEC)) {
+            let inc = self.is_w(N_INC);
             self.next();
             return self.update(e, false, inc);
         }
@@ -6288,13 +6619,13 @@ impl PComp {
     /// Arguments of a call to the stack: their count, or -1 when there is
     /// a spread (then an array of them).
     fn call_args(&mut self) -> int {
-        self.expect("(");
+        self.expect_w(N_LPAREN);
         let saved = self.no_in;
         self.no_in = false;
         let mut cnt: int = 0;
         let mut spread = false;
-        while !self.is(")") && self.kind() != T_EOF && self.error.is_empty() {
-            if self.eat("...") {
+        while !self.is_w(N_RPAREN) && self.kind() != T_EOF && self.error.is_empty() {
+            if self.eat_w(N_DOTS) {
                 if !spread {
                     self.emit(OP_NEW_ARRAY, cnt, 0);
                     spread = true;
@@ -6309,12 +6640,12 @@ impl PComp {
                     cnt += 1;
                 }
             }
-            if !self.eat(",") {
+            if !self.eat_w(N_COMMA) {
                 break;
             }
         }
         self.no_in = saved;
-        self.expect(")");
+        self.expect_w(N_RPAREN);
         if spread {
             -1
         } else {
@@ -6397,9 +6728,9 @@ impl PComp {
     fn lhs(&mut self) -> Ex {
         self.f().chain.push(Vec::new());
         let mut e: Ex;
-        if self.is("new") && !self.escaped() {
+        if self.is_w(N_NEW) && !self.escaped() {
             self.next();
-            if self.eat(".") {
+            if self.eat_w(N_DOT) {
                 let esc = self.escaped();
                 let t = self.ident_name();
                 if t.as_str() != "target" || esc {
@@ -6413,7 +6744,7 @@ impl PComp {
                 e = ex(E_OTHER);
             } else {
                 self.member_only();
-                if self.ts && self.is("<") {
+                if self.ts && self.is_w(N_LT) {
                     let a = self.type_args_end(self.pos);
                     if a < 0 {
                         self.ts_fail();
@@ -6422,7 +6753,7 @@ impl PComp {
                     }
                 }
                 let mut n: int = 0;
-                if self.is("(") {
+                if self.is_w(N_LPAREN) {
                     n = self.call_args();
                 }
                 if n < 0 {
@@ -6432,17 +6763,17 @@ impl PComp {
                 }
                 e = ex(E_OTHER);
             }
-        } else if self.is("super") && !self.escaped() {
+        } else if self.is_w(N_SUPER) && !self.escaped() {
             self.next();
-            if self.is("(") && (self.ctx & CX_SUPER_CALL) == 0 {
+            if self.is_w(N_LPAREN) && (self.ctx & CX_SUPER_CALL) == 0 {
                 self.fail("'super' keyword unexpected here");
                 return ex(E_OTHER);
             }
-            if !self.is("(") && (self.ctx & CX_SUPER_PROP) == 0 {
+            if !self.is_w(N_LPAREN) && (self.ctx & CX_SUPER_PROP) == 0 {
                 self.fail("'super' keyword unexpected here");
                 return ex(E_OTHER);
             }
-            if self.is("(") {
+            if self.is_w(N_LPAREN) {
                 self.mark_lexical_ctor();
                 let n = self.call_args();
                 if n < 0 {
@@ -6460,14 +6791,14 @@ impl PComp {
                     self.emit3(PH_REF, r2, M_INIT, 0);
                 }
                 e = ex(E_OTHER);
-            } else if self.eat(".") {
+            } else if self.eat_w(N_DOT) {
                 let name = self.ident_name();
                 let at = self.atom(name.as_str());
                 self.emit(OP_GET_SUPER, at, 0);
                 e = ex(E_SUPER_MEMBER);
-            } else if self.eat("[") {
+            } else if self.eat_w(N_LBRACK) {
                 self.expression();
-                self.expect("]");
+                self.expect_w(N_RBRACK);
                 self.op(OP_GET_SUPER_ELEM);
                 e = ex(E_SUPER_MEMBER);
             } else {
@@ -6488,7 +6819,7 @@ impl PComp {
             if !self.error.is_empty() {
                 break;
             }
-            if self.is(".") {
+            if self.is_w(N_DOT) {
                 self.next();
                 if self.kind() == T_PRIVATE {
                     let s = format!("\u{1}#{}", self.text());
@@ -6500,7 +6831,7 @@ impl PComp {
                     self.emit(OP_GET_PROP, at, 0);
                     e = Ex { k: E_MEMBER, a: at, b: -1, c: -1 };
                 }
-            } else if self.is("?.") {
+            } else if self.is_w(N_QDOT) {
                 self.next();
                 chain = true;
                 if self.kind() == T_PRIVATE {
@@ -6508,13 +6839,13 @@ impl PComp {
                     self.next();
                     self.chain_check();
                     e = self.emit_priv_get(s.as_str());
-                } else if self.is("(") {
+                } else if self.is_w(N_LPAREN) {
                     self.call(e, true);
                     e = ex(E_OTHER);
-                } else if self.eat("[") {
+                } else if self.eat_w(N_LBRACK) {
                     self.chain_check();
                     self.expression();
-                    self.expect("]");
+                    self.expect_w(N_RBRACK);
                     self.op(OP_GET_ELEM);
                     e = ex(E_INDEX);
                 } else {
@@ -6524,16 +6855,16 @@ impl PComp {
                     self.emit(OP_GET_PROP, at, 0);
                     e = Ex { k: E_MEMBER, a: at, b: -1, c: -1 };
                 }
-            } else if self.is("[") {
+            } else if self.is_w(N_LBRACK) {
                 self.next();
                 let saved = self.no_in;
                 self.no_in = false;
                 self.expression();
                 self.no_in = saved;
-                self.expect("]");
+                self.expect_w(N_RBRACK);
                 self.op(OP_GET_ELEM);
                 e = ex(E_INDEX);
-            } else if self.is("(") {
+            } else if self.is_w(N_LPAREN) {
                 self.call(e, false);
                 e = ex(E_OTHER);
             } else if self.kind() == T_TEMPLATE {
@@ -6543,13 +6874,13 @@ impl PComp {
                 }
                 self.tagged(e);
                 e = ex(E_OTHER);
-            } else if self.ts && self.is("!") && !self.nl_before() {
+            } else if self.ts && self.is_w(N_BANG) && !self.nl_before() {
                 // `x!`: not null, for the types only
                 self.next();
-            } else if self.ts && self.is("<") {
+            } else if self.ts && self.is_w(N_LT) {
                 // `f<T>(…)`; else a comparison
                 let a = self.type_args_end(self.pos);
-                if a >= 0 && (self.tok_is(a, "(") || (a < self.tok_count() && (self.toks[a as usize].kind() as int) == T_TEMPLATE)) {
+                if a >= 0 && (self.tok_is_w(a, N_LPAREN) || (a < self.tok_count() && (self.tk.toks[a as usize].kind() as int) == T_TEMPLATE)) {
                     self.goto(a);
                 } else {
                     break;
@@ -6573,11 +6904,11 @@ impl PComp {
 
     /// The callee of `new`: member accesses without calls.
     fn member_only(&mut self) {
-        if self.is("new") && !self.escaped() {
+        if self.is_w(N_NEW) && !self.escaped() {
             self.next();
             self.member_only();
             let mut n: int = 0;
-            if self.is("(") {
+            if self.is_w(N_LPAREN) {
                 n = self.call_args();
             }
             if n < 0 {
@@ -6592,13 +6923,13 @@ impl PComp {
             if !self.error.is_empty() {
                 break;
             }
-            if self.eat(".") {
+            if self.eat_w(N_DOT) {
                 let name = self.ident_name();
                 let at = self.atom(name.as_str());
                 self.emit(OP_GET_PROP, at, 0);
-            } else if self.eat("[") {
+            } else if self.eat_w(N_LBRACK) {
                 self.expression();
-                self.expect("]");
+                self.expect_w(N_RBRACK);
                 self.op(OP_GET_ELEM);
             } else {
                 break;
@@ -6608,8 +6939,8 @@ impl PComp {
 
     /// A template substitution's source, read and written here.
     fn sub_expression(&mut self, src: &str) {
-        let saved_src = self.src_rc.clone();
-        self.src_rc = Rc::new(String::from(src));
+        let saved_src = self.tk.src_rc.clone();
+        self.tk.src_rc = Rc::new(String::from(src));
         let saved = self.push_tokens(src);
         if self.error.is_empty() {
             self.expression();
@@ -6618,14 +6949,14 @@ impl PComp {
             }
         }
         self.pop_tokens(&saved);
-        self.src_rc = saved_src;
+        self.tk.src_rc = saved_src;
     }
 
     fn template(&mut self) -> Ex {
-        let xi = (self.toks[self.pos as usize].x() as int) as usize;
-        let parts = self.xs[xi].parts.clone();
-        let exprs = self.xs[xi].exprs.clone();
-        let oks = self.xs[xi].cooked_ok.clone();
+        let xi = (self.tk.toks[self.pos as usize].x() as int) as usize;
+        let parts = self.tk.xs[xi].parts.clone();
+        let exprs = self.tk.xs[xi].exprs.clone();
+        let oks = self.tk.xs[xi].cooked_ok.clone();
         self.next();
         for ok in oks.iter() {
             if !*ok {
@@ -6687,11 +7018,11 @@ impl PComp {
         } else {
             self.op(OP_UNDEF);
         }
-        let xi = (self.toks[self.pos as usize].x() as int) as usize;
-        let parts = self.xs[xi].parts.clone();
-        let exprs = self.xs[xi].exprs.clone();
-        let raws = self.xs[xi].raws.clone();
-        let oks = self.xs[xi].cooked_ok.clone();
+        let xi = (self.tk.toks[self.pos as usize].x() as int) as usize;
+        let parts = self.tk.xs[xi].parts.clone();
+        let exprs = self.tk.xs[xi].exprs.clone();
+        let raws = self.tk.xs[xi].raws.clone();
+        let oks = self.tk.xs[xi].cooked_ok.clone();
         self.next();
         let fi = self.fs.len() - 1;
         let slot = self.fs[fi].proto.consts.len() as int;
@@ -6724,7 +7055,7 @@ impl PComp {
 
     fn primary(&mut self) -> Ex {
         let k = self.kind();
-        if k == T_IDENT && !self.module_path.is_empty() && self.is("__cerxesModuleExports") {
+        if k == T_IDENT && !self.module_path.is_empty() && self.is_w(N_CERXES_MODULE_EXPORTS) {
             // what a module returns (`compile_module`)
             self.next();
             let src = self.module_exports_src();
@@ -6763,8 +7094,8 @@ impl PComp {
         }
         if k == T_REGEX {
             let s = self.text();
-            let fx = self.toks[self.pos as usize].x() as int;
-            let f = if fx >= 0 { self.xs[fx as usize].flags.clone() } else { String::new() };
+            let fx = self.tk.toks[self.pos as usize].x() as int;
+            let f = if fx >= 0 { self.tk.xs[fx as usize].flags.clone() } else { String::new() };
             // a literal that is not a regular expression is an early error
             let rerr = crate::regex::check(s.as_str(), f.as_str());
             if !rerr.is_empty() {
@@ -6782,7 +7113,7 @@ impl PComp {
             let s = format!("\u{1}#{}", self.text());
             self.priv_ref(s.as_str());
             self.next();
-            if !self.is("in") {
+            if !self.is_w(N_IN) {
                 self.fail("Unexpected private name");
                 return ex(E_OTHER);
             }
@@ -6802,7 +7133,7 @@ impl PComp {
                     self.emit(OP_CLOSURE, p, 0);
                     return ex(if self.last_fn_name.is_empty() { E_ANON } else { E_OTHER });
                 }
-                if ws == "async" && self.peek_is(1, "function") && !self.tok_nl(self.pos + 1) {
+                if ws == "async" && self.peek_is_w(1, N_FUNCTION) && !self.tok_nl(self.pos + 1) {
                     self.next();
                     let p = self.function_expr(false, F_ASYNC);
                     self.emit(OP_CLOSURE, p, 0);
@@ -6855,20 +7186,20 @@ impl PComp {
             let r = self.fs[self.fs.len() - 1].proto.code[at as usize].a;
             return Ex { k: E_IDENT, a: (r as int), b: at, c: -1 };
         }
-        if self.is("(") {
+        if self.is_w(N_LPAREN) {
             self.next();
             let saved = self.no_in;
             self.no_in = false;
             let e = self.expression();
             self.no_in = saved;
-            self.expect(")");
+            self.expect_w(N_RPAREN);
             return e;
         }
-        if self.is("[") {
+        if self.is_w(N_LBRACK) {
             self.array_literal();
             return ex(E_LITERAL);
         }
-        if self.is("{") {
+        if self.is_w(N_LBRACE) {
             self.object_literal();
             return ex(E_LITERAL);
         }
@@ -6883,8 +7214,8 @@ impl PComp {
         self.no_in = false;
         let mut cnt: int = 0;
         let mut open = false;
-        while !self.is("]") && self.kind() != T_EOF && self.error.is_empty() {
-            if self.is(",") {
+        while !self.is_w(N_RBRACK) && self.kind() != T_EOF && self.error.is_empty() {
+            if self.is_w(N_COMMA) {
                 self.next();
                 if !open {
                     self.emit(OP_NEW_ARRAY, cnt, 0);
@@ -6893,7 +7224,7 @@ impl PComp {
                 self.op(OP_ARRAY_HOLE);
                 continue;
             }
-            if self.eat("...") {
+            if self.eat_w(N_DOTS) {
                 if !open {
                     self.emit(OP_NEW_ARRAY, cnt, 0);
                     open = true;
@@ -6908,12 +7239,12 @@ impl PComp {
                     cnt += 1;
                 }
             }
-            if !self.is("]") {
-                self.expect(",");
+            if !self.is_w(N_RBRACK) {
+                self.expect_w(N_COMMA);
             }
         }
         self.no_in = saved;
-        self.expect("]");
+        self.expect_w(N_RBRACK);
         if !open {
             self.emit(OP_NEW_ARRAY, cnt, 0);
         }
@@ -6923,10 +7254,10 @@ impl PComp {
     /// name ("" when computed) and sets key_flags (1 computed, 2 private).
     fn prop_key(&mut self, key_flags: &mut int) -> String {
         *key_flags = 0;
-        if self.eat("[") {
+        if self.eat_w(N_LBRACK) {
             *key_flags = 1;
             self.assign();
-            self.expect("]");
+            self.expect_w(N_RBRACK);
             return String::new();
         }
         if self.kind() == T_PRIVATE {
@@ -6955,27 +7286,27 @@ impl PComp {
         let saved = self.no_in;
         self.no_in = false;
         let mut protos = 0;
-        while !self.is("}") && self.kind() != T_EOF && self.error.is_empty() {
-            if self.eat("...") {
+        while !self.is_w(N_RBRACE) && self.kind() != T_EOF && self.error.is_empty() {
+            if self.eat_w(N_DOTS) {
                 self.assign();
                 self.op(OP_INIT_SPREAD);
-                if !self.is("}") {
-                    self.expect(",");
+                if !self.is_w(N_RBRACE) {
+                    self.expect_w(N_COMMA);
                 }
                 continue;
             }
             let mut flags = 0;
             let mut fflags = 0;
             let ms = self.pos;
-            if self.is("async") && !self.peek_is(1, "(") && !self.peek_is(1, ":") && !self.peek_is(1, ",") && !self.peek_is(1, "}") && !self.peek_is(1, "=") && !self.tok_nl(self.pos + 1) {
+            if self.is_w(N_ASYNC) && !self.peek_is_w(1, N_LPAREN) && !self.peek_is_w(1, N_COLON) && !self.peek_is_w(1, N_COMMA) && !self.peek_is_w(1, N_RBRACE) && !self.peek_is_w(1, N_ASSIGN) && !self.tok_nl(self.pos + 1) {
                 self.next();
                 fflags |= F_ASYNC;
             }
-            if self.eat("*") {
+            if self.eat_w(N_STAR) {
                 fflags |= F_GENERATOR;
             }
-            if (self.is("get") || self.is("set")) && !self.peek_is(1, "(") && !self.peek_is(1, ":") && !self.peek_is(1, ",") && !self.peek_is(1, "}") && !self.peek_is(1, "=") {
-                if self.is("get") {
+            if (self.is_w(N_GET) || self.is_w(N_SET)) && !self.peek_is_w(1, N_LPAREN) && !self.peek_is_w(1, N_COLON) && !self.peek_is_w(1, N_COMMA) && !self.peek_is_w(1, N_RBRACE) && !self.peek_is_w(1, N_ASSIGN) {
+                if self.is_w(N_GET) {
                     flags |= F_GETTER;
                 } else {
                     flags |= F_SETTER;
@@ -6991,11 +7322,11 @@ impl PComp {
             let mut kf: int = 0;
             let name = self.prop_key(&mut kf);
             let computed = (kf & 1) != 0;
-            if fflags != 0 && !self.is("(") {
+            if fflags != 0 && !self.is_w(N_LPAREN) {
                 self.fail("Unexpected token in object literal: a method needs '('");
                 return;
             }
-            if self.is("(") {
+            if self.is_w(N_LPAREN) {
                 self.member_start = ms;
                 let p = self.method(fflags | (flags & (F_GETTER | F_SETTER)), name.as_str());
                 self.emit(OP_CLOSURE, p, 0);
@@ -7016,7 +7347,7 @@ impl PComp {
             } else if (flags & (F_GETTER | F_SETTER)) != 0 {
                 self.fail("getter or setter without a body");
                 return;
-            } else if self.eat(":") {
+            } else if self.eat_w(N_COLON) {
                 if !computed && key_text.as_str() == "__proto__" {
                     protos += 1;
                     if protos > 1 {
@@ -7038,7 +7369,7 @@ impl PComp {
                     self.emit(OP_INIT_PROP, at, if is_proto { 1 } else { 0 });
                 }
             } else if key_ident && !computed {
-                if self.is("=") {
+                if self.is_w(N_ASSIGN) {
                     self.fail("Invalid shorthand property initializer");
                     return;
                 }
@@ -7053,12 +7384,12 @@ impl PComp {
                 self.fail("expected ':' in object literal");
                 return;
             }
-            if !self.is("}") {
-                self.expect(",");
+            if !self.is_w(N_RBRACE) {
+                self.expect_w(N_COMMA);
             }
         }
         self.no_in = saved;
-        self.expect("}");
+        self.expect_w(N_RBRACE);
     }
 }
 
@@ -7069,19 +7400,19 @@ impl PComp {
     /// `function [*] [name] (…) { … }` from the `function` token.
     fn function_expr(&mut self, decl: bool, extra: int) -> int {
         let mut first = self.pos;
-        if (extra & F_ASYNC) != 0 && first > 0 && self.tok_is(first - 1, "async") {
+        if (extra & F_ASYNC) != 0 && first > 0 && self.tok_is_w(first - 1, N_ASYNC) {
             first -= 1;
         }
         self.next();
         let mut flags = extra;
-        if self.eat("*") {
+        if self.eat_w(N_STAR) {
             flags |= F_GENERATOR;
         }
         if decl {
             flags |= F_DECL;
         }
         let mut name = String::new();
-        if self.kind() == T_IDENT && !self.is("(") {
+        if self.kind() == T_IDENT && !self.is_w(N_LPAREN) {
             if decl {
                 name = self.binding_ident();
             } else {
@@ -7123,7 +7454,7 @@ impl PComp {
     /// binding (`scope` of the ctl entry) and a jump to the body's end.
     fn inline_return(&mut self) {
         self.next();
-        if !self.is(";") && !self.is("}") && self.kind() != T_EOF && !self.nl_before() {
+        if !self.is_w(N_SEMI) && !self.is_w(N_RBRACE) && self.kind() != T_EOF && !self.nl_before() {
             self.expression();
         } else {
             self.op(OP_UNDEF);
@@ -7149,40 +7480,40 @@ impl PComp {
     fn inline_ok(&self, a: int, b: int) -> bool {
         let mut i = a;
         while i < b {
-            let t = &self.toks[i as usize];
+            let t = &self.tk.toks[i as usize];
             let k = t.kind() as int;
             if k == T_IDENT {
                 if (t.flags() & PT_ESCAPED) != 0 {
                     return false;
                 }
-                let w = self.names[t.v as usize].as_str();
+                let w = self.tk.names[t.v as usize].as_str();
                 if w == "function" {
                     // a declaration hoists: where a statement starts
                     let p = i - 1;
-                    if p < a || self.tok_is(p, ";") || self.tok_is(p, "{") || self.tok_is(p, "}") || self.tok_is(p, ")") || self.tok_is(p, "else") || self.tok_is(p, "do") {
+                    if p < a || self.tok_is_w(p, N_SEMI) || self.tok_is_w(p, N_LBRACE) || self.tok_is_w(p, N_RBRACE) || self.tok_is_w(p, N_RPAREN) || self.tok_is_w(p, N_ELSE) || self.tok_is_w(p, N_DO) {
                         return false;
                     }
                     let p1 = p - 1;
-                    if self.tok_is(p, ":") && p1 >= a && (self.toks[p1 as usize].kind() as int) == T_IDENT {
+                    if self.tok_is_w(p, N_COLON) && p1 >= a && (self.tk.toks[p1 as usize].kind() as int) == T_IDENT {
                         let q = p - 2;
-                        if q < a || self.tok_is(q, ";") || self.tok_is(q, "{") || self.tok_is(q, "}") || self.tok_is(q, ")") {
+                        if q < a || self.tok_is_w(q, N_SEMI) || self.tok_is_w(q, N_LBRACE) || self.tok_is_w(q, N_RBRACE) || self.tok_is_w(q, N_RPAREN) {
                             return false;
                         }
                     }
                     // skip its name, parameters and body
                     let mut j = i + 1;
-                    if self.tok_is(j, "*") {
+                    if self.tok_is_w(j, N_STAR) {
                         j += 1;
                     }
-                    if j < b && (self.toks[j as usize].kind() as int) == T_IDENT && !self.tok_is(j, "(") {
+                    if j < b && (self.tk.toks[j as usize].kind() as int) == T_IDENT && !self.tok_is_w(j, N_LPAREN) {
                         j += 1;
                     }
-                    if !self.tok_is(j, "(") {
+                    if !self.tok_is_w(j, N_LPAREN) {
                         return false;
                     }
                     let pc = self.mate_of(j);
                     let ob = pc + 1;
-                    if !self.tok_is(ob, "{") {
+                    if !self.tok_is_w(ob, N_LBRACE) {
                         return false;
                     }
                     i = self.mate_of(ob) + 1;
@@ -7192,13 +7523,13 @@ impl PComp {
                     return false;
                 }
                 let i1 = i + 1;
-                if w == "new" && self.tok_is(i1, ".") {
+                if w == "new" && self.tok_is_w(i1, N_DOT) {
                     return false;
                 }
             } else if k == T_TEMPLATE {
                 let xi = t.x();
                 if xi >= 0 {
-                    for e in self.xs[xi as usize].exprs.iter() {
+                    for e in self.tk.xs[xi as usize].exprs.iter() {
                         let es = e.as_str();
                         if es.contains("this") || es.contains("arguments") || es.contains("super") || es.contains("yield") || es.contains("await") || es.contains("eval") || es.contains("var") || es.contains("function") || es.contains("new") {
                             return false;
@@ -7222,9 +7553,9 @@ impl PComp {
     /// arguments without spread.
     fn iife_start(&self) -> bool {
         // cheap: a word of 8 letters or a one-letter punctuator
-        let t = &self.toks[self.pos as usize];
+        let t = &self.tk.toks[self.pos as usize];
         let tk = t.kind() as int;
-        let tl = self.names[t.v as usize].as_bytes().len();
+        let tl = self.tk.names[t.v as usize].as_bytes().len();
         (tk == T_IDENT && tl == 8) || (tk == T_PUNCT && tl == 1)
     }
 
@@ -7234,21 +7565,21 @@ impl PComp {
         if self.ts || self.in_params || !self.error.is_empty() || self.fs.is_empty() {
             return false;
         }
-        let wrapped = self.is("(");
+        let wrapped = self.is_w(N_LPAREN);
         let f0 = if wrapped { at + 1 } else { at };
         let po = f0 + 1;
-        if !self.tok_is(f0, "function") || !self.tok_is(po, "(") {
+        if !self.tok_is_w(f0, N_FUNCTION) || !self.tok_is_w(po, N_LPAREN) {
             return false;
         }
         let pc = self.mate_of(po);
         let mut params: Vec<String> = Vec::new();
         let mut j = f0 + 2;
         while j < pc {
-            let t = &self.toks[j as usize];
+            let t = &self.tk.toks[j as usize];
             if (t.kind() as int) != T_IDENT || (t.flags() & PT_ESCAPED) != 0 {
                 return false;
             }
-            let w = self.names[t.v as usize].clone();
+            let w = self.tk.names[t.v as usize].clone();
             if is_reserved(w.as_str()) || is_strict_reserved(w.as_str()) || w.as_str() == "eval" || w.as_str() == "arguments" || w.as_str() == "let" || w.as_str() == "yield" || w.as_str() == "await" || w.as_str() == "async" {
                 return false;
             }
@@ -7265,7 +7596,7 @@ impl PComp {
             params.push(w);
             j += 1;
             if j < pc {
-                if !self.tok_is(j, ",") {
+                if !self.tok_is_w(j, N_COMMA) {
                     return false;
                 }
                 j += 1;
@@ -7276,32 +7607,32 @@ impl PComp {
             }
         }
         let bo = pc + 1;
-        if !self.tok_is(bo, "{") {
+        if !self.tok_is_w(bo, N_LBRACE) {
             return false;
         }
         let bc = self.mate_of(bo);
         let mut call = bc + 1;
         if wrapped {
-            if !self.tok_is(call, ")") || self.mate_of(at) != call {
+            if !self.tok_is_w(call, N_RPAREN) || self.mate_of(at) != call {
                 return false;
             }
             call += 1;
         }
-        if !self.tok_is(call, "(") {
+        if !self.tok_is_w(call, N_LPAREN) {
             return false;
         }
         let ac = self.mate_of(call);
         let mut k = call;
         k += 1;
         while k < ac {
-            if self.tok_is(k, "...") {
+            if self.tok_is_w(k, N_DOTS) {
                 return false;
             }
             k += 1;
         }
         // a directive prologue may make the body strict
         let b1 = bo + 1;
-        if (self.toks[b1 as usize].kind() as int) == T_STR {
+        if (self.tk.toks[b1 as usize].kind() as int) == T_STR {
             return false;
         }
         if !self.inline_ok(b1, bc) {
@@ -7353,7 +7684,7 @@ impl PComp {
         self.f().ctl.push(c);
         self.goto(b1);
         let (mark, saved_end) = self.using_open(bc);
-        while !self.is("}") && self.kind() != T_EOF && self.error.is_empty() {
+        while !self.is_w(N_RBRACE) && self.kind() != T_EOF && self.error.is_empty() {
             self.list_stmt = true;
             self.using_here = true;
             self.statement();
@@ -7372,12 +7703,12 @@ impl PComp {
 
     /// `f(…)`: a call by a plain name, which `kcall_here` looks at.
     fn kcall_start(&self) -> bool {
-        let t = &self.toks[self.pos as usize];
+        let t = &self.tk.toks[self.pos as usize];
         if (t.kind() as int) != T_IDENT {
             return false;
         }
         let p1 = self.pos + 1;
-        self.tok_is(p1, "(")
+        self.tok_is_w(p1, N_LPAREN)
     }
 
     /// The tokens are the program's own and may be inlined into: no `with`
@@ -7386,15 +7717,15 @@ impl PComp {
         if self.kstate == 0 {
             self.kstate = 1;
             let mut j: int = 0;
-            while j < self.main_toks {
-                let t = &self.toks[j as usize];
+            while j < self.tk.main_toks {
+                let t = &self.tk.toks[j as usize];
                 let k = t.kind() as int;
                 if k == T_IDENT {
-                    let w = self.names[t.v as usize].as_str();
+                    let w = self.tk.names[t.v as usize].as_str();
                     if w == "with" || w == "eval" {
                         let p = j - 1;
                         let n1 = j + 1;
-                        if !self.tok_is(p, ".") && !self.tok_is(p, "?.") && (w == "with" || self.tok_is(n1, "(")) {
+                        if !self.tok_is_w(p, N_DOT) && !self.tok_is_w(p, N_QDOT) && (w == "with" || self.tok_is_w(n1, N_LPAREN)) {
                             self.kstate = -1;
                             return false;
                         }
@@ -7402,7 +7733,7 @@ impl PComp {
                 } else if k == T_TEMPLATE {
                     let xi = t.x();
                     if xi >= 0 {
-                        for e in self.xs[xi as usize].exprs.iter() {
+                        for e in self.tk.xs[xi as usize].exprs.iter() {
                             if e.contains("eval") || e.contains("with") {
                                 self.kstate = -1;
                                 return false;
@@ -7436,13 +7767,13 @@ impl PComp {
         }
         let mut decl: int = -1;
         let mut j: int = 0;
-        while j < self.main_toks {
-            let t = &self.toks[j as usize];
+        while j < self.tk.main_toks {
+            let t = &self.tk.toks[j as usize];
             let k = t.kind() as int;
             if k == T_TEMPLATE {
                 let xi = t.x();
                 if xi >= 0 {
-                    for e in self.xs[xi as usize].exprs.iter() {
+                    for e in self.tk.xs[xi as usize].exprs.iter() {
                         if e.contains(name) {
                             return -1;
                         }
@@ -7454,14 +7785,14 @@ impl PComp {
                 }
                 let p = j - 1;
                 let n1 = j + 1;
-                if self.tok_is(p, ".") || self.tok_is(p, "?.") {
+                if self.tok_is_w(p, N_DOT) || self.tok_is_w(p, N_QDOT) {
                     // a property
-                } else if self.tok_is(p, "function") {
+                } else if self.tok_is_w(p, N_FUNCTION) {
                     if decl >= 0 {
                         return -1;
                     }
                     decl = j;
-                } else if !self.tok_is(n1, "(") || self.tok_is(p, "new") {
+                } else if !self.tok_is_w(n1, N_LPAREN) || self.tok_is_w(p, N_NEW) {
                     return -1;
                 }
             }
@@ -7472,22 +7803,22 @@ impl PComp {
         }
         // a statement: `function name(…) {…}`, not async
         let q = decl - 2;
-        if q >= 0 && !self.tok_is(q, ";") && !self.tok_is(q, "{") && !self.tok_is(q, "}") {
+        if q >= 0 && !self.tok_is_w(q, N_SEMI) && !self.tok_is_w(q, N_LBRACE) && !self.tok_is_w(q, N_RBRACE) {
             return -1;
         }
         let po = decl + 1;
-        if !self.tok_is(po, "(") {
+        if !self.tok_is_w(po, N_LPAREN) {
             return -1;
         }
         let pc = self.mate_of(po);
         let mut params: Vec<String> = Vec::new();
         let mut i = po + 1;
         while i < pc {
-            let t = &self.toks[i as usize];
+            let t = &self.tk.toks[i as usize];
             if (t.kind() as int) != T_IDENT || (t.flags() & PT_ESCAPED) != 0 {
                 return -1;
             }
-            let w = self.names[t.v as usize].clone();
+            let w = self.tk.names[t.v as usize].clone();
             if is_reserved(w.as_str()) || is_strict_reserved(w.as_str()) || w.as_str() == "eval" || w.as_str() == "arguments" || w.as_str() == "let" || w.as_str() == "yield" || w.as_str() == "await" || w.as_str() == "async" {
                 return -1;
             }
@@ -7499,19 +7830,19 @@ impl PComp {
             params.push(w);
             i += 1;
             if i < pc {
-                if !self.tok_is(i, ",") {
+                if !self.tok_is_w(i, N_COMMA) {
                     return -1;
                 }
                 i += 1;
             }
         }
         let bo = pc + 1;
-        if !self.tok_is(bo, "{") {
+        if !self.tok_is_w(bo, N_LBRACE) {
             return -1;
         }
         let bc = self.mate_of(bo);
         let b1 = bo + 1;
-        if bc - bo > 120 || (self.toks[b1 as usize].kind() as int) == T_STR {
+        if bc - bo > 120 || (self.tk.toks[b1 as usize].kind() as int) == T_STR {
             return -1;
         }
         if !self.inline_ok(b1, bc) {
@@ -7520,18 +7851,18 @@ impl PComp {
         // no functions inside: the body's bindings stay out of scope objects
         i = b1;
         while i < bc {
-            let t = &self.toks[i as usize];
+            let t = &self.tk.toks[i as usize];
             let k = t.kind() as int;
-            if k == T_IDENT && (self.tok_is(i, "function") || self.tok_is(i, "class")) {
+            if k == T_IDENT && (self.tok_is_w(i, N_FUNCTION) || self.tok_is_w(i, N_CLASS)) {
                 return -1;
             }
-            if k == T_PUNCT && self.tok_is(i, "=>") {
+            if k == T_PUNCT && self.tok_is_w(i, N_ARROW) {
                 return -1;
             }
             if k == T_TEMPLATE {
                 let xi = t.x();
                 if xi >= 0 {
-                    for e in self.xs[xi as usize].exprs.iter() {
+                    for e in self.tk.xs[xi as usize].exprs.iter() {
                         if e.contains("=>") || e.contains("class") {
                             return -1;
                         }
@@ -7549,11 +7880,11 @@ impl PComp {
     fn karg_end(&self, a: int, ac: int) -> int {
         let mut k = a;
         while k < ac {
-            if self.tok_is(k, "(") || self.tok_is(k, "[") || self.tok_is(k, "{") {
+            if self.tok_is_w(k, N_LPAREN) || self.tok_is_w(k, N_LBRACK) || self.tok_is_w(k, N_LBRACE) {
                 k = self.mate_of(k) + 1;
-            } else if self.tok_is(k, ",") {
+            } else if self.tok_is_w(k, N_COMMA) {
                 return k;
-            } else if self.tok_is(k, "...") {
+            } else if self.tok_is_w(k, N_DOTS) {
                 return -1;
             } else {
                 k += 1;
@@ -7573,7 +7904,7 @@ impl PComp {
     #[inline(never)]
     fn kcall_here(&mut self) -> bool {
         let at = self.pos;
-        if self.ts || self.in_params || !self.error.is_empty() || self.fs.is_empty() || !self.outer_desc.is_empty() || at >= self.main_toks || self.ksubs.len() > 1 || self.escaped() {
+        if self.ts || self.in_params || !self.error.is_empty() || self.fs.is_empty() || !self.outer_desc.is_empty() || at >= self.tk.main_toks || self.ksubs.len() > 1 || self.escaped() {
             return false;
         }
         let call = at + 1;
@@ -7582,19 +7913,19 @@ impl PComp {
         let mut q = call + 1;
         let mut seen = false;
         while q < ac {
-            if self.tok_is(q, "=>") {
+            if self.tok_is_w(q, N_ARROW) {
                 let q1 = q - 1;
                 let q2 = q - 2;
-                if self.tok_is(q1, ")") && self.tok_is(q2, "(") {
+                if self.tok_is_w(q1, N_RPAREN) && self.tok_is_w(q2, N_LPAREN) {
                     seen = true;
                     break;
                 }
             }
-            if self.tok_is(q, "(") || self.tok_is(q, "[") || self.tok_is(q, "{") {
+            if self.tok_is_w(q, N_LPAREN) || self.tok_is_w(q, N_LBRACK) || self.tok_is_w(q, N_LBRACE) {
                 let m = self.mate_of(q);
                 let m1 = q + 1;
                 // `(() =>` and `((() =>` are looked at inside
-                if !self.tok_is(m1, "(") {
+                if !self.tok_is_w(m1, N_LPAREN) {
                     q = m;
                 }
             }
@@ -7617,14 +7948,14 @@ impl PComp {
             }
             let mut s0 = a;
             let mut e0 = e;
-            while self.tok_is(s0, "(") && self.mate_of(s0) == e0 - 1 {
+            while self.tok_is_w(s0, N_LPAREN) && self.mate_of(s0) == e0 - 1 {
                 s0 += 1;
                 e0 -= 1;
             }
             let s1 = s0 + 1;
             let s2 = s0 + 2;
             let s3 = s0 + 3;
-            if self.tok_is(s0, "(") && self.tok_is(s1, ")") && self.tok_is(s2, "=>") && s3 < e0 && !self.tok_is(s3, "{") {
+            if self.tok_is_w(s0, N_LPAREN) && self.tok_is_w(s1, N_RPAREN) && self.tok_is_w(s2, N_ARROW) && s3 < e0 && !self.tok_is_w(s3, N_LBRACE) {
                 if ci >= 0 {
                     return false;
                 }
@@ -7644,24 +7975,24 @@ impl PComp {
         // the closure's body: one expression, nothing only a function has
         let mut k = cb;
         while k < ce {
-            let t = &self.toks[k as usize];
+            let t = &self.tk.toks[k as usize];
             let tk = t.kind() as int;
-            if tk == T_IDENT && (self.tok_is(k, "yield") || self.tok_is(k, "await")) {
+            if tk == T_IDENT && (self.tok_is_w(k, N_YIELD) || self.tok_is_w(k, N_AWAIT)) {
                 return false;
             }
             if tk == T_TEMPLATE {
                 let xi = t.x();
                 if xi >= 0 {
-                    for e in self.xs[xi as usize].exprs.iter() {
+                    for e in self.tk.xs[xi as usize].exprs.iter() {
                         if e.contains("yield") || e.contains("await") {
                             return false;
                         }
                     }
                 }
             }
-            if self.tok_is(k, "(") || self.tok_is(k, "[") || self.tok_is(k, "{") {
+            if self.tok_is_w(k, N_LPAREN) || self.tok_is_w(k, N_LBRACK) || self.tok_is_w(k, N_LBRACE) {
                 k = self.mate_of(k);
-            } else if self.tok_is(k, ",") {
+            } else if self.tok_is_w(k, N_COMMA) {
                 return false;
             }
             k += 1;
@@ -7673,8 +8004,8 @@ impl PComp {
             if i != ci {
                 let mut q = starts[i as usize];
                 while q < ends[i as usize] {
-                    let tk = self.toks[q as usize].kind() as int;
-                    if tk == T_TEMPLATE || self.tok_is(q, "function") || self.tok_is(q, "class") || self.tok_is(q, "=>") || self.tok_is(q, "yield") || self.tok_is(q, "await") {
+                    let tk = self.tk.toks[q as usize].kind() as int;
+                    if tk == T_TEMPLATE || self.tok_is_w(q, N_FUNCTION) || self.tok_is_w(q, N_CLASS) || self.tok_is_w(q, N_ARROW) || self.tok_is_w(q, N_YIELD) || self.tok_is_w(q, N_AWAIT) {
                         return false;
                     }
                     q += 1;
@@ -7702,13 +8033,13 @@ impl PComp {
         let mut hits: int = 0;
         let mut j = bo + 1;
         while j < bc {
-            let t = &self.toks[j as usize];
-            if (t.kind() as int) == T_IDENT && self.names[t.v as usize].as_str() == pname.as_str() {
+            let t = &self.tk.toks[j as usize];
+            if (t.kind() as int) == T_IDENT && self.tk.names[t.v as usize].as_str() == pname.as_str() {
                 let p = j - 1;
                 let n1 = j + 1;
                 let n2 = j + 2;
-                if !self.tok_is(p, ".") && !self.tok_is(p, "?.") {
-                    if !self.tok_is(n1, "(") || !self.tok_is(n2, ")") || self.tok_is(p, "new") {
+                if !self.tok_is_w(p, N_DOT) && !self.tok_is_w(p, N_QDOT) {
+                    if !self.tok_is_w(n1, N_LPAREN) || !self.tok_is_w(n2, N_RPAREN) || self.tok_is_w(p, N_NEW) {
                         return false;
                     }
                     hits += 1;
@@ -7797,7 +8128,7 @@ impl PComp {
         let b1 = bo + 1;
         self.goto(b1);
         let (mark, saved_end) = self.using_open(bc);
-        while !self.is("}") && self.kind() != T_EOF && self.error.is_empty() {
+        while !self.is_w(N_RBRACE) && self.kind() != T_EOF && self.error.is_empty() {
             self.list_stmt = true;
             self.using_here = true;
             self.statement();
@@ -7847,13 +8178,13 @@ impl PComp {
         if !self.ksubs[top].active || at <= self.ksubs[top].bo || at >= self.ksubs[top].bc {
             return false;
         }
-        let t = &self.toks[at as usize];
-        if (t.kind() as int) != T_IDENT || self.names[t.v as usize].as_str() != self.ksubs[top].name.as_str() {
+        let t = &self.tk.toks[at as usize];
+        if (t.kind() as int) != T_IDENT || self.tk.names[t.v as usize].as_str() != self.ksubs[top].name.as_str() {
             return false;
         }
         let a1 = at + 1;
         let a2 = at + 2;
-        if !self.tok_is(a1, "(") || !self.tok_is(a2, ")") {
+        if !self.tok_is_w(a1, N_LPAREN) || !self.tok_is_w(a2, N_RPAREN) {
             return false;
         }
         let site = self.ksubs[top].site as usize;
@@ -7959,7 +8290,7 @@ impl PComp {
             }
             let ref_ = &self.refs[r as usize];
             if !skip && (ref_.direct as int) < 0 {
-                let nm = self.names[ref_.nid as usize].as_str();
+                let nm = self.tk.names[ref_.nid as usize].as_str();
                 let x = self.lookup_here((ref_.scope as int), nm);
                 let inner = x >= 0 && self.binds[x as usize].scope >= s0;
                 if !inner && x != self.lookup_here(ds, nm) {
@@ -7974,7 +8305,7 @@ impl PComp {
     fn arrow(&mut self) -> Ex {
         let first = self.pos;
         let mut flags = F_ARROW;
-        if self.is("async") && !self.peek_is(1, "=>") {
+        if self.is_w(N_ASYNC) && !self.peek_is_w(1, N_ARROW) {
             self.next();
             flags |= F_ASYNC;
         }
@@ -8073,7 +8404,7 @@ impl PComp {
         let mut param_exprs = false;
         // TypeScript's parameter properties
         let mut props: Vec<String> = Vec::new();
-        if arrow && !self.is("(") && !(self.ts && self.is("<")) {
+        if arrow && !self.is_w(N_LPAREN) && !(self.ts && self.is_w(N_LT)) {
             let nm = self.binding_ident();
             if self.error.is_empty() {
                 let b = self.declare(fscope, nm.as_str(), K_PARAM);
@@ -8085,24 +8416,24 @@ impl PComp {
             length = 1;
         } else {
             self.skip_type_params();
-            self.expect("(");
-            while !self.is(")") && self.kind() != T_EOF && self.error.is_empty() {
-                if self.ts && self.is("this") && self.peek_is(1, ":") {
+            self.expect_w(N_LPAREN);
+            while !self.is_w(N_RPAREN) && self.kind() != T_EOF && self.error.is_empty() {
+                if self.ts && self.is_w(N_THIS) && self.peek_is_w(1, N_COLON) {
                     // `this: T` only types `this`
                     self.next();
                     self.skip_annotation();
-                    if !self.eat(",") {
+                    if !self.eat_w(N_COMMA) {
                         break;
                     }
                     continue;
                 }
-                if self.ts && (self.is("public") || self.is("private") || self.is("protected") || self.is("readonly") || self.is("override")) && self.peek_kind(1) == T_IDENT && !self.peek_is(1, "(") {
+                if self.ts && (self.is_w(N_PUBLIC) || self.is_w(N_PRIVATE) || self.is_w(N_PROTECTED) || self.is_w(N_READONLY) || self.is_w(N_OVERRIDE)) && self.peek_kind(1) == T_IDENT && !self.peek_is_w(1, N_LPAREN) {
                     // a parameter property: `this.x = x` as the body starts
                     if (flags & F_CTOR) == 0 {
                         self.ts_fail();
                         break;
                     }
-                    while (self.is("public") || self.is("private") || self.is("protected") || self.is("readonly") || self.is("override")) && self.peek_kind(1) == T_IDENT {
+                    while (self.is_w(N_PUBLIC) || self.is_w(N_PRIVATE) || self.is_w(N_PROTECTED) || self.is_w(N_READONLY) || self.is_w(N_OVERRIDE)) && self.peek_kind(1) == T_IDENT {
                         self.next();
                     }
                     if self.kind() != T_IDENT {
@@ -8112,11 +8443,11 @@ impl PComp {
                     let pn = self.text();
                     props.push(pn);
                 }
-                if self.eat("...") {
+                if self.eat_w(N_DOTS) {
                     self.f().proto.rest = i;
                     counting = false;
                     simple = false;
-                    if self.is("[") || self.is("{") {
+                    if self.is_w(N_LBRACK) || self.is_w(N_LBRACE) {
                         param_exprs = true;
                     }
                     self.emit(OP_GET_LOCAL, i, 0);
@@ -8127,7 +8458,7 @@ impl PComp {
                     i += 1;
                     break;
                 }
-                let plain = self.kind() == T_IDENT && (self.peek_is(1, ",") || self.peek_is(1, ")") || (self.ts && self.plain_typed_param()));
+                let plain = self.kind() == T_IDENT && (self.peek_is_w(1, N_COMMA) || self.peek_is_w(1, N_RPAREN) || (self.ts && self.plain_typed_param()));
                 if plain {
                     let nm = self.binding_ident();
                     if !self.error.is_empty() {
@@ -8147,7 +8478,7 @@ impl PComp {
                     let ts = self.pos;
                     self.skip_target(K_PARAM);
                     self.skip_annotation();
-                    let has_default = self.is("=");
+                    let has_default = self.is_w(N_ASSIGN);
                     self.goto(ts);
                     if has_default {
                         counting = false;
@@ -8160,11 +8491,11 @@ impl PComp {
                     self.fns[fnid as usize].param_binds.push(-1);
                 }
                 i += 1;
-                if !self.eat(",") {
+                if !self.eat_w(N_COMMA) {
                     break;
                 }
             }
-            self.expect(")");
+            self.expect_w(N_RPAREN);
             self.skip_return_type();
         }
         self.in_params = false;
@@ -8181,7 +8512,7 @@ impl PComp {
             self.op(OP_GEN_START);
         }
         if arrow {
-            self.expect("=>");
+            self.expect_w(N_ARROW);
             // a static block's `await` is reserved in an arrow's
             // parameters, not in its body
             if (self.ctx & CX_AWAIT) != 0 {
@@ -8197,7 +8528,7 @@ impl PComp {
             self.module_scope = fscope;
             self.module_depth = self.fs.len();
         }
-        if arrow && !self.is("{") {
+        if arrow && !self.is_w(N_LBRACE) {
             let saved_no_in = self.no_in;
             self.assign();
             self.no_in = saved_no_in;
@@ -8207,7 +8538,7 @@ impl PComp {
             let saved_body_no_in = self.no_in;
             self.no_in = false;
             let body_end = self.mate_of(self.pos);
-            self.expect("{");
+            self.expect_w(N_LBRACE);
             own_strict = self.directives();
             if own_strict {
                 self.f().proto.strict = true;
@@ -8232,12 +8563,12 @@ impl PComp {
                 props = Vec::new();
             }
             let (umark, uend) = self.using_open(body_end);
-            while !self.is("}") && self.kind() != T_EOF && self.error.is_empty() {
+            while !self.is_w(N_RBRACE) && self.kind() != T_EOF && self.error.is_empty() {
                 self.list_stmt = true;
                 self.using_here = true;
                 let st = self.pos;
                 self.statement();
-                if !props.is_empty() && self.tok_is(st, "super") && self.tok_is(st + 1, "(") {
+                if !props.is_empty() && self.tok_is_w(st, N_SUPER) && self.tok_is_w(st + 1, N_LPAREN) {
                     // in a derived class, after `super(…)`
                     self.param_props(&props);
                     props = Vec::new();
@@ -8248,7 +8579,7 @@ impl PComp {
                 self.ts_fail();
             }
             self.no_in = saved_body_no_in;
-            self.expect("}");
+            self.expect_w(N_RBRACE);
             self.ctor_this_check();
             self.op(OP_RETURN_UNDEF);
             if bscope >= 0 {
@@ -8297,27 +8628,27 @@ impl PComp {
         let method = (flags & (F_METHOD | F_GETTER | F_SETTER)) != 0;
         if (flags & F_DECL) == 0 && !method && first > 0 {
             let pf = first - 1;
-            if self.tok_is(pf, "(") || self.tok_is(pf, "!") {
+            if self.tok_is_w(pf, N_LPAREN) || self.tok_is_w(pf, N_BANG) {
                 return -1;
             }
         }
         let po = self.pos;
-        if po >= self.main_toks || !self.is("(") {
+        if po >= self.tk.main_toks || !self.is_w(N_LPAREN) {
             return -1;
         }
         let pc = self.mate_of(po);
         let mut bo = pc + 1;
         if arrow {
-            if !self.tok_is(bo, "=>") {
+            if !self.tok_is_w(bo, N_ARROW) {
                 return -1;
             }
             bo += 1;
         }
-        if !self.tok_is(pc, ")") || !self.tok_is(bo, "{") {
+        if !self.tok_is_w(pc, N_RPAREN) || !self.tok_is_w(bo, N_LBRACE) {
             return -1;
         }
         let bc = self.mate_of(bo);
-        if bc >= self.main_toks || !self.tok_is(bc, "}") || bc - bo < self.lazy_toks {
+        if bc >= self.tk.main_toks || !self.tok_is_w(bc, N_RBRACE) || bc - bo < self.lazy_toks {
             return -1;
         }
         let mut sc = self.cur_scope;
@@ -8327,75 +8658,78 @@ impl PComp {
             }
             sc = self.scopes[sc as usize].parent;
         }
-        let mut names: Vec<String> = Vec::new();
-        let mut seen: HashMap<String, bool> = HashMap::new();
-        // name ids done with (kept, or a reserved word): name_stamp ==
-        // this stub's stamp
-        self.lazy_stamp += 1;
-        let stamp = self.lazy_stamp;
-        while self.name_stamp.len() < self.names.len() {
-            self.name_stamp.push(0);
-        }
+        let mut names: Vec<int> = Vec::new();
+        // name ids done with (kept, or a word that is no name):
+        // name_stamp == this stub's stamp
+        self.tk.lazy_stamp += 1;
+        let stamp = self.tk.lazy_stamp;
+        self.stamp_room();
         let mut privs = false;
         let mut i = po;
+        let mut prev: int = -1;
         while i <= bc {
-            let t = &self.toks[i as usize];
+            let t = &self.tk.toks[i as usize];
             let k = t.kind() as int;
+            let wv = t.v as int;
             // JSX: the lexer's tokens of an element have no width (the
             // body is compiled again without JSX)
             if self.jsx && t.end <= t.start {
                 return -1;
             }
-            if k == T_PRIVATE {
-                privs = true;
-            }
             if k == T_IDENT {
                 if (t.flags() & PT_ESCAPED) != 0 {
                     return -1;
                 }
-                let wv = t.v as int;
-                if self.name_stamp[wv as usize] == stamp {
-                    i += 1;
-                    continue;
-                }
-                let w = self.names[wv as usize].as_str();
-                let im = i - 1;
-                let prop = i > 0 && (self.tok_is(im, ".") || self.tok_is(im, "?."));
-                // (`super` in a plain function is a method's inside it, or
-                // an early error its compile reports)
-                if !prop && (w == "eval" || w == "import" || (i < pc && w == "arguments")) {
-                    return -1;
-                }
-                // an arrow's `this`, `arguments`, `super` and `new.target`
-                // are the function's around it
-                if arrow && !prop && (w == "this" || w == "arguments" || w == "super" || (w == "new" && self.tok_is(i + 1, "."))) {
-                    return -1;
-                }
-                let mut done_id = false;
-                if !prop && !is_reserved(w) && w != "arguments" {
-                    let ws = String::from(w);
-                    if !seen.contains_key(&ws) {
-                        seen.insert(ws.clone(), true);
-                        names.push(ws);
-                    }
-                    // (a name seen as a property may be a binding elsewhere)
-                    done_id = true;
-                } else if !prop && is_reserved(w) && w != "new" && w != "import" {
-                    done_id = true;
-                }
-                if done_id {
-                    self.name_stamp[wv as usize] = stamp;
-                }
-            } else if k == T_TEMPLATE {
-                let xi = t.x();
-                if xi >= 0 {
-                    let exprs = self.xs[xi as usize].exprs.clone();
-                    for e in exprs.iter() {
-                        if arrow && (e.contains("this") || e.contains("arguments") || e.contains("super") || e.contains("new")) {
+                if self.tk.name_stamp[wv as usize] != stamp && prev != N_DOT && prev != N_QDOT {
+                    let c = self.word_class(wv);
+                    if c == WC_NAME {
+                        // (a name seen as a property may be a binding
+                        // elsewhere)
+                        names.push(wv);
+                        self.tk.name_stamp[wv as usize] = stamp;
+                    } else if c == WC_WORD {
+                        self.tk.name_stamp[wv as usize] = stamp;
+                    } else {
+                        let w = self.tk.names[wv as usize].as_str();
+                        // (`super` in a plain function is a method's inside
+                        // it, or an early error its compile reports)
+                        if w == "eval" || w == "import" || (i < pc && w == "arguments") {
                             return -1;
                         }
-                        if !lazy_sub_names(e.as_str(), &mut names, &mut seen, 0) {
+                        // an arrow's `this`, `arguments`, `super` and
+                        // `new.target` are the function's around it
+                        if arrow && (w == "this" || w == "arguments" || w == "super" || (w == "new" && self.tok_is_w(i + 1, N_DOT))) {
                             return -1;
+                        }
+                    }
+                }
+                prev = -1;
+            } else if k == T_PUNCT {
+                prev = wv;
+            } else {
+                prev = -1;
+                if k == T_PRIVATE {
+                    privs = true;
+                } else if k == T_TEMPLATE {
+                    let xi = t.x();
+                    if xi >= 0 {
+                        let mut subs: Vec<String> = Vec::new();
+                        let mut seen: HashMap<String, bool> = HashMap::new();
+                        for e in self.tk.xs[xi as usize].exprs.iter() {
+                            if arrow && (e.contains("this") || e.contains("arguments") || e.contains("super") || e.contains("new")) {
+                                return -1;
+                            }
+                            if !lazy_sub_names(e.as_str(), &mut subs, &mut seen, 0) {
+                                return -1;
+                            }
+                        }
+                        for w in subs.iter() {
+                            let id = self.name_id(w.as_str());
+                            self.stamp_room();
+                            if self.tk.name_stamp[id as usize] != stamp {
+                                self.tk.name_stamp[id as usize] = stamp;
+                                names.push(id);
+                            }
                         }
                     }
                 }
@@ -8409,31 +8743,34 @@ impl PComp {
         let mut counting = true;
         let mut rest: int = -1;
         let mut q = po + 1;
-        let mut pnames: HashMap<String, bool> = HashMap::new();
+        // name ids the function declares itself: name_stamp == own (its
+        // parameters first)
+        self.tk.lazy_stamp += 1;
+        let own = self.tk.lazy_stamp;
         while q < pc {
             // one parameter: to the next `,` at its depth
             let mut plain = true;
-            if (self.toks[q as usize].kind() as int) == T_IDENT {
+            if (self.tk.toks[q as usize].kind() as int) == T_IDENT {
                 // a name given twice: an early error in some functions
-                let w = self.names[self.toks[q as usize].v as usize].clone();
-                if pnames.contains_key(&w) {
+                let w = self.tk.toks[q as usize].v as usize;
+                if self.tk.name_stamp[w] == own {
                     return -1;
                 }
-                pnames.insert(w, true);
+                self.tk.name_stamp[w] = own;
             }
-            if self.tok_is(q, "...") {
+            if self.tok_is_w(q, N_DOTS) {
                 rest = nparams;
                 plain = false;
                 let q1 = q + 1;
-                if (self.toks[q1 as usize].kind() as int) == T_IDENT {
-                    let w = self.names[self.toks[q1 as usize].v as usize].clone();
-                    pnames.insert(w, true);
+                if (self.tk.toks[q1 as usize].kind() as int) == T_IDENT {
+                    let w = self.tk.toks[q1 as usize].v as usize;
+                    self.tk.name_stamp[w] = own;
                 }
             }
-            while q < pc && !self.tok_is(q, ",") {
-                if self.tok_is(q, "(") || self.tok_is(q, "[") || self.tok_is(q, "{") {
+            while q < pc && !self.tok_is_w(q, N_COMMA) {
+                if self.tok_is_w(q, N_LPAREN) || self.tok_is_w(q, N_LBRACK) || self.tok_is_w(q, N_LBRACE) {
                     q = self.mate_of(q);
-                } else if self.tok_is(q, "=") {
+                } else if self.tok_is_w(q, N_ASSIGN) {
                     plain = false;
                 }
                 q += 1;
@@ -8451,80 +8788,65 @@ impl PComp {
         // body outside any braces its vars, functions, let / const / class)
         // are never the ones around it: those are not kept in scope
         // objects for it. (A var inside braces may be a method's.)
-        let mut own = pnames.clone();
         if (flags & F_DECL) == 0 && !arrow && !method && !name.is_empty() {
-            own.insert(String::from(name), true);
+            let w = self.name_id(name);
+            self.stamp_room();
+            self.tk.name_stamp[w as usize] = own;
         }
         let mut k = bo + 1;
         let mut depth: int = 0;
         while k < bc {
-            let kk = self.toks[k as usize].kind() as int;
-            let k1 = k + 1;
+            let kk = self.tk.toks[k as usize].kind() as int;
+            let wv = self.tk.toks[k as usize].v as int;
             if kk == T_PUNCT {
-                let pv = self.toks[k as usize].v as usize;
-                let ps = self.names[pv].as_str();
-                if ps == "{" {
+                if wv == N_LBRACE {
                     depth += 1;
-                } else if ps == "}" {
+                } else if wv == N_RBRACE {
                     depth -= 1;
-                } else if ps == "=>" && self.tok_is(k1, "{") {
+                } else if wv == N_ARROW && self.punct_at(k + 1) == N_LBRACE {
                     // an arrow's body: its declarations are its own
-                    k = self.mate_of(k1);
+                    k = self.mate_of(k + 1);
                 }
-            } else if kk == T_IDENT {
-                let wv = self.toks[k as usize].v as usize;
-                let w = self.names[wv].as_str();
-                let decl_word = w == "function" || w == "var" || w == "let" || w == "const" || w == "class";
-                let km = k - 1;
-                let at_stmt = decl_word && (self.tok_is(km, ";") || self.tok_is(km, "{") || self.tok_is(km, "}"));
-                if w == "function" {
+            } else if kk == T_IDENT && wv >= N_FUNCTION && wv <= N_CLASS {
+                let k1 = k + 1;
+                let at_stmt = self.after_stmt(k - 1);
+                if wv == N_FUNCTION {
                     let mut n1 = k1;
-                    if self.tok_is(n1, "*") {
+                    if self.punct_at(n1) == N_STAR {
                         n1 += 1;
                     }
-                    let decl = depth == 0 && (at_stmt || (self.tok_is(k - 1, "async") && (self.tok_is(k - 2, ";") || self.tok_is(k - 2, "{") || self.tok_is(k - 2, "}"))));
-                    if decl && (self.toks[n1 as usize].kind() as int) == T_IDENT && self.tok_is(n1 + 1, "(") {
-                        let fnm = self.names[self.toks[n1 as usize].v as usize].clone();
-                        own.insert(fnm, true);
+                    let decl = depth == 0 && (at_stmt || (self.tok_is_w(k - 1, N_ASYNC) && self.after_stmt(k - 2)));
+                    if decl && (self.tk.toks[n1 as usize].kind() as int) == T_IDENT && self.punct_at(n1 + 1) == N_LPAREN {
+                        let fnm = self.tk.toks[n1 as usize].v as usize;
+                        self.tk.name_stamp[fnm] = own;
                     }
                     // past the inner function: its declarations are its own
                     let mut f = n1;
-                    while f < bc && !self.tok_is(f, "(") {
+                    while f < bc && self.punct_at(f) != N_LPAREN {
                         f += 1;
                     }
-                    let fc = self.mate_of(f);
-                    let fb = fc + 1;
-                    if f < bc && self.tok_is(fb, "{") {
+                    let fb = self.mate_of(f) + 1;
+                    if f < bc && self.punct_at(fb) == N_LBRACE {
                         k = self.mate_of(fb);
                     }
-                } else if (self.toks[k1 as usize].kind() as int) == T_IDENT && depth == 0 && (w == "var" || (at_stmt && (w == "let" || w == "const" || w == "class"))) {
-                    let dn = self.names[self.toks[k1 as usize].v as usize].clone();
-                    if !is_reserved(dn.as_str()) {
-                        own.insert(dn, true);
+                } else if depth == 0 && (self.tk.toks[k1 as usize].kind() as int) == T_IDENT && (wv == N_VAR || at_stmt) {
+                    let dn = self.tk.toks[k1 as usize].v as usize;
+                    if !is_reserved(self.tk.names[dn].as_str()) {
+                        self.tk.name_stamp[dn] = own;
                     }
                 }
             }
             k += 1;
         }
-        if !own.is_empty() {
-            let mut kept: Vec<String> = Vec::new();
-            for nm in names.iter() {
-                let nk = nm.clone();
-                if !own.contains_key(&nk) {
-                    kept.push(nk);
-                }
-            }
-            names = kept;
-        }
         // "use strict" in the body's directives
         let mut own_strict = false;
         let mut d = bo + 1;
-        while d < bc && (self.toks[d as usize].kind() as int) == T_STR {
+        while d < bc && (self.tk.toks[d as usize].kind() as int) == T_STR {
             if self.text_is(d, "use strict") && !self.tok_escaped(d) {
                 own_strict = true;
             }
             d += 1;
-            if self.tok_is(d, ";") {
+            if self.tok_is_w(d, N_SEMI) {
                 d += 1;
             } else if !(d < bc && self.tok_nl(d)) {
                 break;
@@ -8543,7 +8865,7 @@ impl PComp {
         proto.length = length;
         proto.rest = rest;
         let pn = po - 1;
-        let named = (flags & F_DECL) == 0 && !arrow && !method && !name.is_empty() && pn >= 0 && (self.toks[pn as usize].kind() as int) == T_IDENT && !self.tok_is(pn, "function");
+        let named = (flags & F_DECL) == 0 && !arrow && !method && !name.is_empty() && pn >= 0 && (self.tk.toks[pn as usize].kind() as int) == T_IDENT && !self.tok_is_w(pn, N_FUNCTION);
         let mut lz: int = 1;
         if named {
             lz += 2;
@@ -8567,8 +8889,19 @@ impl PComp {
             lz += 128;
         }
         proto.lazy = lz;
+        let mut fl = flags;
+        if (fl & F_DECL) != 0 {
+            fl -= F_DECL;
+        }
+        if named {
+            fl += F_NAMED;
+        }
+        self.lazy_rows.push(po);
+        self.lazy_rows.push(first);
+        self.lazy_rows.push(fl);
+        proto.lazy_tk = (self.lazy_rows.len() as int) / 3;
         let at_tok = if named { pn } else { po };
-        proto.lazy_at = self.toks[at_tok as usize].start as int;
+        proto.lazy_at = self.tk.toks[at_tok as usize].start as int;
         let outer = self.cur_scope;
         let fnid = self.push_fn(proto, false, 0);
         let g = self.new_scope(outer, true, arrow);
@@ -8576,9 +8909,11 @@ impl PComp {
         self.fns[fnid as usize].fscope = g;
         self.cur_scope = g;
         self.lazy_lo.push(self.lazy_refs.len() as int);
-        for nm in names.iter() {
-            let r = self.new_ref(nm.as_str(), false, -1);
-            self.lazy_refs.push(r);
+        for id in names.iter() {
+            if self.tk.name_stamp[*id as usize] != own {
+                let r = self.new_ref_id(*id, -1, false);
+                self.lazy_refs.push(r);
+            }
         }
         self.lazy_hi.push(self.lazy_refs.len() as int);
         self.goto(bc + 1);
@@ -8595,18 +8930,59 @@ impl PComp {
         p
     }
 
+    /// name_stamp has a place for every name.
+    fn stamp_room(&mut self) {
+        while self.tk.name_stamp.len() < self.tk.names.len() {
+            self.tk.name_stamp.push(0);
+            self.tk.word_cls.push(0);
+        }
+    }
+
+    /// What lazy_stub makes of the word with name id `v` (WC_*).
+    fn word_class(&mut self, v: int) -> int {
+        let c = self.tk.word_cls[v as usize] as int;
+        if c != 0 {
+            return c;
+        }
+        let w = self.tk.names[v as usize].as_str();
+        let r = if w == "eval" || w == "import" || w == "arguments" || w == "this" || w == "super" || w == "new" {
+            WC_SPECIAL
+        } else if is_reserved(w) {
+            WC_WORD
+        } else {
+            WC_NAME
+        };
+        self.tk.word_cls[v as usize] = r as i32;
+        r
+    }
+
+    /// Token `i`'s name id when it is a punctuator, else -1.
+    fn punct_at(&self, i: int) -> int {
+        if i < 0 || i >= self.tok_count() {
+            return -1;
+        }
+        let t = &self.tk.toks[i as usize];
+        if (t.kind() as int) == T_PUNCT { t.v as int } else { -1 }
+    }
+
+    /// Token `i` is a `;`, `{` or `}`: a statement may start after it.
+    fn after_stmt(&self, i: int) -> bool {
+        let p = self.punct_at(i);
+        p == N_SEMI || p == N_LBRACE || p == N_RBRACE
+    }
+
     /// A body that is just `this.m.apply(this, arguments);`: Proto.fwd_atom
     /// is m's atom (the tokens from the body's first to its `}` at end).
     fn fwd_check(&mut self, end: int) {
         let p = self.pos;
-        let semi = if self.tok_is(p + 10, ";") { 1 } else { 0 };
+        let semi = if self.tok_is_w(p + 10, N_SEMI) { 1 } else { 0 };
         if p + 10 + semi != end {
             return;
         }
-        if !(self.tok_is(p, "this") && self.tok_is(p + 1, ".") && self.toks[(p + 2) as usize].kind() as int == T_IDENT && self.tok_is(p + 3, ".") && self.tok_is(p + 4, "apply")) {
+        if !(self.tok_is_w(p, N_THIS) && self.tok_is_w(p + 1, N_DOT) && self.tk.toks[(p + 2) as usize].kind() as int == T_IDENT && self.tok_is_w(p + 3, N_DOT) && self.tok_is_w(p + 4, N_APPLY)) {
             return;
         }
-        if !(self.tok_is(p + 5, "(") && self.tok_is(p + 6, "this") && self.tok_is(p + 7, ",") && self.tok_is(p + 8, "arguments") && self.tok_is(p + 9, ")")) {
+        if !(self.tok_is_w(p + 5, N_LPAREN) && self.tok_is_w(p + 6, N_THIS) && self.tok_is_w(p + 7, N_COMMA) && self.tok_is_w(p + 8, N_ARGUMENTS) && self.tok_is_w(p + 9, N_RPAREN)) {
             return;
         }
         let m = self.tok_text(p + 2);
@@ -8701,15 +9077,15 @@ impl PComp {
         self.enter_block(s);
         self.f().var_scope = s;
         self.emit(PH_HOIST, s, 0);
-        self.expect("{");
+        self.expect_w(N_LBRACE);
         let saved_depth = self.static_depth;
         self.static_depth = self.fs.len() as int;
-        while !self.is("}") && self.kind() != T_EOF && self.error.is_empty() {
+        while !self.is_w(N_RBRACE) && self.kind() != T_EOF && self.error.is_empty() {
             self.list_stmt = true;
             self.statement();
         }
         self.static_depth = saved_depth;
-        self.expect("}");
+        self.expect_w(N_RBRACE);
         self.leave_block(s, saved);
         self.f().var_scope = saved_vs;
         self.in_function = saved_in_fn;
@@ -8733,17 +9109,17 @@ impl PComp {
         let first = self.pos;
         self.next();
         let mut name = String::new();
-        if self.kind() == T_IDENT && !self.is("extends") && !self.is("{") && !(self.ts && self.is("implements")) {
+        if self.kind() == T_IDENT && !self.is_w(N_EXTENDS) && !self.is_w(N_LBRACE) && !(self.ts && self.is_w(N_IMPLEMENTS)) {
             name = self.binding_ident();
         } else if decl {
             self.fail("class name expected");
             return ex(E_OTHER);
         }
         self.skip_type_params();
-        let derived = self.eat("extends");
+        let derived = self.eat_w(N_EXTENDS);
         if derived {
             self.lhs();
-            if self.ts && self.is("<") {
+            if self.ts && self.is_w(N_LT) {
                 let a = self.type_args_end(self.pos);
                 if a < 0 {
                     self.ts_fail();
@@ -8752,10 +9128,10 @@ impl PComp {
                 }
             }
         }
-        if self.ts && self.eat("implements") {
+        if self.ts && self.eat_w(N_IMPLEMENTS) {
             loop {
                 self.skip_type_here();
-                if !self.eat(",") {
+                if !self.eat_w(N_COMMA) {
                     break;
                 }
             }
@@ -8798,7 +9174,7 @@ impl PComp {
             self.op(OP_SWAP);
         }
         self.emit(OP_CLASS, if derived { 1 } else { 0 }, 0);
-        self.expect("{");
+        self.expect_w(N_LBRACE);
         let mut ctor: int = -1;
         let mut inst_id: int = -1;
         let mut stat_id: int = -1;
@@ -8816,21 +9192,21 @@ impl PComp {
             self.op(OP_POP);
             self.park_member_fn(inst_id);
         }
-        while !self.is("}") && self.kind() != T_EOF && self.error.is_empty() {
-            if self.eat(";") {
+        while !self.is_w(N_RBRACE) && self.kind() != T_EOF && self.error.is_empty() {
+            if self.eat_w(N_SEMI) {
                 continue;
             }
             if self.ts && self.ts_member_skipped() {
                 continue;
             }
             let mut flags = 0;
-            if self.is("static") && !self.peek_is(1, "(") && !self.peek_is(1, "=") && !self.peek_is(1, ";") && !self.peek_is(1, "}") {
+            if self.is_w(N_STATIC) && !self.peek_is_w(1, N_LPAREN) && !self.peek_is_w(1, N_ASSIGN) && !self.peek_is_w(1, N_SEMI) && !self.peek_is_w(1, N_RBRACE) {
                 self.next();
                 flags |= F_STATIC;
                 if self.ts && self.ts_member_skipped() {
                     continue;
                 }
-                if self.is("{") {
+                if self.is_w(N_LBRACE) {
                     stat_id = self.resume_member_fn(stat_id, class_scope);
                     self.in_function = true;
                     self.in_generator = false;
@@ -8843,15 +9219,15 @@ impl PComp {
             }
             let mut fflags = 0;
             let ms = self.pos;
-            if self.is("async") && !self.peek_is(1, "(") && !self.peek_is(1, "=") && !self.peek_is(1, ";") && !self.peek_is(1, "}") && !self.tok_nl(self.pos + 1) {
+            if self.is_w(N_ASYNC) && !self.peek_is_w(1, N_LPAREN) && !self.peek_is_w(1, N_ASSIGN) && !self.peek_is_w(1, N_SEMI) && !self.peek_is_w(1, N_RBRACE) && !self.tok_nl(self.pos + 1) {
                 self.next();
                 fflags |= F_ASYNC;
             }
-            if self.eat("*") {
+            if self.eat_w(N_STAR) {
                 fflags |= F_GENERATOR;
             }
-            if (self.is("get") || self.is("set")) && !self.peek_is(1, "(") && !self.peek_is(1, "=") && !self.peek_is(1, ";") && !self.peek_is(1, "}") {
-                if self.is("get") {
+            if (self.is_w(N_GET) || self.is_w(N_SET)) && !self.peek_is_w(1, N_LPAREN) && !self.peek_is_w(1, N_ASSIGN) && !self.peek_is_w(1, N_SEMI) && !self.peek_is_w(1, N_RBRACE) {
+                if self.is_w(N_GET) {
                     flags |= F_GETTER;
                 } else {
                     flags |= F_SETTER;
@@ -8859,12 +9235,12 @@ impl PComp {
                 self.next();
             }
             let kpos = self.pos;
-            let computed = self.is("[");
+            let computed = self.is_w(N_LBRACK);
             let mut kend = if computed { self.after_mate(kpos) } else { kpos + 1 };
-            if self.ts && self.tok_is(kend, "?") && (self.tok_is(kend + 1, "(") || self.tok_is(kend + 1, "<")) {
+            if self.ts && self.tok_is_w(kend, N_QUEST) && (self.tok_is_w(kend + 1, N_LPAREN) || self.tok_is_w(kend + 1, N_LT)) {
                 // `m?(): T;` declares only; with a body the parser reads it
                 let e = self.sig_rest_end(kend + 1);
-                if e >= 0 && !self.tok_is(e, "{") {
+                if e >= 0 && !self.tok_is_w(e, N_LBRACE) {
                     self.goto(e);
                     self.semicolon();
                     continue;
@@ -8872,19 +9248,19 @@ impl PComp {
                 self.ts_fail();
                 return ex(E_OTHER);
             }
-            if self.ts && kend >= 0 && (self.tok_is(kend, "<") || self.tok_is(kend, "(")) {
+            if self.ts && kend >= 0 && (self.tok_is_w(kend, N_LT) || self.tok_is_w(kend, N_LPAREN)) {
                 // an overload's signature (no body) is skipped
                 let e = self.sig_rest_end(kend);
-                if e >= 0 && !self.tok_is(e, "{") {
+                if e >= 0 && !self.tok_is_w(e, N_LBRACE) {
                     self.goto(e);
                     self.semicolon();
                     continue;
                 }
-                if self.tok_is(kend, "<") {
+                if self.tok_is_w(kend, N_LT) {
                     kend = self.type_params_end(kend);
                 }
             }
-            let is_method = self.tok_is(kend, "(") || (self.ts && self.tok_is(kend, "<"));
+            let is_method = self.tok_is_w(kend, N_LPAREN) || (self.ts && self.tok_is_w(kend, N_LT));
             if is_method {
                 let kk = self.kind();
                 let is_ctor = !computed && (flags & F_STATIC) == 0 && (kk == T_IDENT || kk == T_STR) && self.text().as_str() == "constructor";
@@ -8957,7 +9333,7 @@ impl PComp {
             if computed {
                 self.next();
                 self.assign();
-                self.expect("]");
+                self.expect_w(N_RBRACK);
                 self.op(OP_TO_KEY);
                 self.fk_count += 1;
                 fk = format!("%fieldkey{}", self.fk_count);
@@ -8986,7 +9362,7 @@ impl PComp {
                 self.priv_declare(raw.as_str(), "o", st);
             }
             self.skip_annotation();
-            if self.eat("=") {
+            if self.eat_w(N_ASSIGN) {
                 let e = self.assign();
                 if !computed {
                     let nm = priv_shown(kname.as_str());
@@ -9005,7 +9381,7 @@ impl PComp {
             self.park_member_fn(id);
             self.semicolon();
         }
-        self.expect("}");
+        self.expect_w(N_RBRACE);
         self.in_class = saved_in_class;
         self.priv_cls.pop();
         self.priv_nm.pop();
@@ -9083,7 +9459,7 @@ impl PComp {
         if self.tp >= self.tok_count() {
             return T_EOF;
         }
-        self.toks[self.tp as usize].kind() as int
+        self.tk.toks[self.tp as usize].kind() as int
     }
 
     fn t_is(&self, s: &str) -> bool {
@@ -9099,7 +9475,7 @@ impl PComp {
         if i >= self.tok_count() {
             return T_EOF;
         }
-        self.toks[i as usize].kind() as int
+        self.tk.toks[i as usize].kind() as int
     }
 
     fn t_nl(&self) -> bool {
@@ -9141,7 +9517,7 @@ impl PComp {
 
     /// A closing `>`, one of a `>>` / `>>>` too.
     fn t_eat_gt(&mut self) {
-        if self.tbad || self.tp >= self.tok_count() || (self.toks[self.tp as usize].kind() as int) != T_PUNCT {
+        if self.tbad || self.tp >= self.tok_count() || (self.tk.toks[self.tp as usize].kind() as int) != T_PUNCT {
             self.tbad = true;
             return;
         }
@@ -9435,11 +9811,11 @@ impl PComp {
         let w = self.text();
         let ws = w.as_str();
         let next_ident = self.peek_kind(1) == T_IDENT && !self.tok_nl(self.pos + 1);
-        if ws == "type" && next_ident && (self.peek_is(2, "=") || self.peek_is(2, "<")) {
+        if ws == "type" && next_ident && (self.peek_is_w(2, N_ASSIGN) || self.peek_is_w(2, N_LT)) {
             self.next();
             self.next();
             self.skip_type_params();
-            self.expect("=");
+            self.expect_w(N_ASSIGN);
             self.skip_type_here();
             self.semicolon();
             return true;
@@ -9450,19 +9826,19 @@ impl PComp {
         }
         if ws == "declare" && next_ident {
             self.next();
-            if self.is("var") || self.is("let") || self.is("const") {
+            if self.is_w(N_VAR) || self.is_w(N_LET) || self.is_w(N_CONST) {
                 self.next();
                 loop {
                     self.skip_binding_target();
                     self.skip_annotation();
-                    if !self.eat(",") {
+                    if !self.eat_w(N_COMMA) {
                         break;
                     }
                 }
                 self.semicolon();
                 return true;
             }
-            if self.is("function") || (self.is("async") && self.peek_is(1, "function")) {
+            if self.is_w(N_FUNCTION) || (self.is_w(N_ASYNC) && self.peek_is_w(1, N_FUNCTION)) {
                 let e = self.fn_signature_end(self.pos);
                 if e < 0 {
                     self.ts_fail();
@@ -9472,10 +9848,10 @@ impl PComp {
                 self.semicolon();
                 return true;
             }
-            if self.is("type") {
+            if self.is_w(N_TYPE) {
                 return self.ts_statement(in_list);
             }
-            if self.is("module") && self.peek_kind(1) == T_STR && !self.peek_is(2, "{") {
+            if self.is_w(N_MODULE) && self.peek_kind(1) == T_STR && !self.peek_is_w(2, N_LBRACE) {
                 self.next();
                 self.next();
                 self.semicolon();
@@ -9485,15 +9861,15 @@ impl PComp {
             self.skip_to_body();
             return true;
         }
-        if ws == "abstract" && self.peek_is(1, "class") && !self.tok_nl(self.pos + 1) {
+        if ws == "abstract" && self.peek_is_w(1, N_CLASS) && !self.tok_nl(self.pos + 1) {
             self.next();
             self.class_decl();
             return true;
         }
-        if ws == "function" || (ws == "async" && self.peek_is(1, "function") && !self.tok_nl(self.pos + 1)) {
+        if ws == "function" || (ws == "async" && self.peek_is_w(1, N_FUNCTION) && !self.tok_nl(self.pos + 1)) {
             // an overload's signature, without a body
             let e = self.fn_signature_end(self.pos);
-            if e >= 0 && !self.tok_is(e, "{") {
+            if e >= 0 && !self.tok_is_w(e, N_LBRACE) {
                 self.goto(e);
                 self.semicolon();
                 return true;
@@ -9504,8 +9880,8 @@ impl PComp {
             self.skip_module_clause();
             return true;
         }
-        if ws == "export" && ((self.peek_is(1, "type") && (self.peek_is(2, "{") || self.peek_is(2, "*"))) || self.peek_is(1, "interface") || self.peek_is(1, "declare") || (self.peek_is(1, "type") && self.peek_kind(2) == T_IDENT && (self.peek_is(3, "=") || self.peek_is(3, "<")))) {
-            if self.peek_is(2, "{") || self.peek_is(2, "*") {
+        if ws == "export" && ((self.peek_is_w(1, N_TYPE) && (self.peek_is_w(2, N_LBRACE) || self.peek_is_w(2, N_STAR))) || self.peek_is_w(1, N_INTERFACE) || self.peek_is_w(1, N_DECLARE) || (self.peek_is_w(1, N_TYPE) && self.peek_kind(2) == T_IDENT && (self.peek_is_w(3, N_ASSIGN) || self.peek_is_w(3, N_LT)))) {
+            if self.peek_is_w(2, N_LBRACE) || self.peek_is_w(2, N_STAR) {
                 self.skip_module_clause();
                 return true;
             }
@@ -9516,14 +9892,14 @@ impl PComp {
             self.ts_fail();
             return true;
         }
-        if (ws == "enum" && next_ident) || (ws == "const" && self.peek_is(1, "enum")) {
+        if (ws == "enum" && next_ident) || (ws == "const" && self.peek_is_w(1, N_ENUM)) {
             if ws == "const" {
                 self.next();
             }
             self.enum_decl();
             return true;
         }
-        if ws == "import" && !self.peek_is(1, "(") && !self.peek_is(1, ".") {
+        if ws == "import" && !self.peek_is_w(1, N_LPAREN) && !self.peek_is_w(1, N_DOT) {
             self.script_import();
             return true;
         }
@@ -9535,7 +9911,7 @@ impl PComp {
             self.script_export(in_list);
             return true;
         }
-        if (ws == "namespace" || ws == "module") && next_ident && (self.peek_is(2, "{") || self.peek_is(2, ".")) {
+        if (ws == "namespace" || ws == "module") && next_ident && (self.peek_is_w(2, N_LBRACE) || self.peek_is_w(2, N_DOT)) {
             self.namespace_decl();
             return true;
         }
@@ -9549,10 +9925,10 @@ impl PComp {
 
     /// `import type …`, or `import { type A, type B } from …`: only types.
     fn type_only_import(&self) -> bool {
-        if self.peek_is(1, "type") && (self.peek_kind(2) == T_IDENT || self.peek_is(2, "{") || self.peek_is(2, "*")) && !self.peek_is(2, "from") {
+        if self.peek_is_w(1, N_TYPE) && (self.peek_kind(2) == T_IDENT || self.peek_is_w(2, N_LBRACE) || self.peek_is_w(2, N_STAR)) && !self.peek_is_w(2, N_FROM) {
             return true;
         }
-        if !self.peek_is(1, "{") {
+        if !self.peek_is_w(1, N_LBRACE) {
             return false;
         }
         let close = self.mate_of(self.pos + 1);
@@ -9561,12 +9937,12 @@ impl PComp {
         while k < close {
             // each entry starts with `type`
             let k1 = k + 1;
-            let named = (self.toks[k1 as usize].kind() as int) == T_IDENT && !self.tok_is(k1, "as");
-            if !(self.tok_is(k, "type") && named) {
+            let named = (self.tk.toks[k1 as usize].kind() as int) == T_IDENT && !self.tok_is_w(k1, N_AS);
+            if !(self.tok_is_w(k, N_TYPE) && named) {
                 return false;
             }
             any = true;
-            while k < close && !self.tok_is(k, ",") {
+            while k < close && !self.tok_is_w(k, N_COMMA) {
                 k += 1;
             }
             k += 1;
@@ -9581,31 +9957,31 @@ impl PComp {
             if self.kind() == T_EOF {
                 return;
             }
-            if self.is(";") {
+            if self.is_w(N_SEMI) {
                 self.next();
                 return;
             }
-            if self.is("{") {
+            if self.is_w(N_LBRACE) {
                 let a = self.after_mate(self.pos);
                 if a < 0 {
                     self.ts_fail();
                     return;
                 }
                 self.goto(a);
-                if !self.is("from") {
+                if !self.is_w(N_FROM) {
                     self.semicolon();
                     return;
                 }
                 continue;
             }
-            if self.is("from") || self.kind() == T_STR {
-                if self.is("from") {
+            if self.is_w(N_FROM) || self.kind() == T_STR {
+                if self.is_w(N_FROM) {
                     self.next();
                 }
                 if self.kind() == T_STR {
                     self.next();
                 }
-                if (self.is("with") || self.is("assert")) && self.peek_is(1, "{") {
+                if (self.is_w(N_WITH) || self.is_w(N_ASSERT)) && self.peek_is_w(1, N_LBRACE) {
                     self.next();
                     let a = self.after_mate(self.pos);
                     self.goto(a);
@@ -9620,8 +9996,8 @@ impl PComp {
     /// Past the `{ … }` that ends a declaration (`interface I extends A {`).
     fn skip_to_body(&mut self) {
         let mut k = self.pos;
-        while k < self.tok_count() && !self.tok_is(k, "{") && (self.toks[k as usize].kind() as int) != T_EOF {
-            if self.tok_is(k, "(") || self.tok_is(k, "[") {
+        while k < self.tok_count() && !self.tok_is_w(k, N_LBRACE) && (self.tk.toks[k as usize].kind() as int) != T_EOF {
+            if self.tok_is_w(k, N_LPAREN) || self.tok_is_w(k, N_LBRACK) {
                 let a = self.after_mate(k);
                 if a < 0 {
                     break;
@@ -9632,7 +10008,7 @@ impl PComp {
             k += 1;
         }
         let a = self.after_mate(k);
-        if !self.tok_is(k, "{") || a < 0 {
+        if !self.tok_is_w(k, N_LBRACE) || a < 0 {
             self.ts_fail();
             return;
         }
@@ -9643,17 +10019,17 @@ impl PComp {
     /// or -1.
     fn fn_signature_end(&mut self, i: int) -> int {
         let mut k = i;
-        if self.tok_is(k, "async") {
+        if self.tok_is_w(k, N_ASYNC) {
             k += 1;
         }
-        if !self.tok_is(k, "function") {
+        if !self.tok_is_w(k, N_FUNCTION) {
             return -1;
         }
         k += 1;
-        if self.tok_is(k, "*") {
+        if self.tok_is_w(k, N_STAR) {
             k += 1;
         }
-        if k < self.tok_count() && (self.toks[k as usize].kind() as int) == T_IDENT && !self.tok_is(k, "(") {
+        if k < self.tok_count() && (self.tk.toks[k as usize].kind() as int) == T_IDENT && !self.tok_is_w(k, N_LPAREN) {
             k += 1;
         }
         self.sig_rest_end(k)
@@ -9662,20 +10038,20 @@ impl PComp {
     /// After `<T>(…): R` at token `k` (a method's or a function's), or -1.
     fn sig_rest_end(&mut self, i: int) -> int {
         let mut k = i;
-        if self.tok_is(k, "<") {
+        if self.tok_is_w(k, N_LT) {
             k = self.type_params_end(k);
             if k < 0 {
                 return -1;
             }
         }
-        if !self.tok_is(k, "(") {
+        if !self.tok_is_w(k, N_LPAREN) {
             return -1;
         }
         k = self.after_mate(k);
         if k < 0 {
             return -1;
         }
-        if self.tok_is(k, ":") {
+        if self.tok_is_w(k, N_COLON) {
             k = self.return_type_end(k + 1);
         }
         k
@@ -9686,19 +10062,19 @@ impl PComp {
     /// (`declare x: T`, `abstract m(): T`, `[key: string]: T`).
     fn ts_member_skipped(&mut self) -> bool {
         loop {
-            let m = self.is("public") || self.is("private") || self.is("protected") || self.is("readonly") || self.is("override") || self.is("declare") || self.is("abstract") || self.is("accessor");
+            let m = self.is_w(N_PUBLIC) || self.is_w(N_PRIVATE) || self.is_w(N_PROTECTED) || self.is_w(N_READONLY) || self.is_w(N_OVERRIDE) || self.is_w(N_DECLARE) || self.is_w(N_ABSTRACT) || self.is_w(N_ACCESSOR);
             if !m {
                 break;
             }
             // the word is a member's name: `readonly() {}`, `public = 1`
-            if self.peek_is(1, "(") || self.peek_is(1, "=") || self.peek_is(1, ";") || self.peek_is(1, "}") || self.peek_is(1, ":") || self.peek_is(1, "?") || self.peek_is(1, "!") || self.peek_is(1, "<") || self.tok_nl(self.pos + 1) {
+            if self.peek_is_w(1, N_LPAREN) || self.peek_is_w(1, N_ASSIGN) || self.peek_is_w(1, N_SEMI) || self.peek_is_w(1, N_RBRACE) || self.peek_is_w(1, N_COLON) || self.peek_is_w(1, N_QUEST) || self.peek_is_w(1, N_BANG) || self.peek_is_w(1, N_LT) || self.tok_nl(self.pos + 1) {
                 break;
             }
-            if self.is("accessor") {
+            if self.is_w(N_ACCESSOR) {
                 self.ts_fail();
                 return true;
             }
-            if self.is("declare") || self.is("abstract") {
+            if self.is_w(N_DECLARE) || self.is_w(N_ABSTRACT) {
                 // no code: up to the member's end
                 self.next();
                 self.skip_member_sig();
@@ -9706,12 +10082,12 @@ impl PComp {
             }
             self.next();
         }
-        if self.is("[") && self.peek_kind(1) == T_IDENT && self.peek_is(2, ":") {
+        if self.is_w(N_LBRACK) && self.peek_kind(1) == T_IDENT && self.peek_is_w(2, N_COLON) {
             // an index signature
             self.skip_member_sig();
             return true;
         }
-        if self.is("static") && self.peek_is(1, "[") && self.peek_kind(2) == T_IDENT && self.peek_is(3, ":") {
+        if self.is_w(N_STATIC) && self.peek_is_w(1, N_LBRACK) && self.peek_kind(2) == T_IDENT && self.peek_is_w(3, N_COLON) {
             self.next();
             self.skip_member_sig();
             return true;
@@ -9722,13 +10098,13 @@ impl PComp {
     /// Past a member that has no code: its name, `?`, type or signature,
     /// and the `;`.
     fn skip_member_sig(&mut self) {
-        while self.is("static") || self.is("readonly") || self.is("public") || self.is("private") || self.is("protected") || self.is("override") || self.is("abstract") || self.is("declare") || self.is("get") || self.is("set") || self.is("async") || self.is("*") {
-            if self.peek_is(1, "(") || self.peek_is(1, ":") || self.peek_is(1, "?") || self.peek_is(1, ";") || self.peek_is(1, "<") {
+        while self.is_w(N_STATIC) || self.is_w(N_READONLY) || self.is_w(N_PUBLIC) || self.is_w(N_PRIVATE) || self.is_w(N_PROTECTED) || self.is_w(N_OVERRIDE) || self.is_w(N_ABSTRACT) || self.is_w(N_DECLARE) || self.is_w(N_GET) || self.is_w(N_SET) || self.is_w(N_ASYNC) || self.is_w(N_STAR) {
+            if self.peek_is_w(1, N_LPAREN) || self.peek_is_w(1, N_COLON) || self.peek_is_w(1, N_QUEST) || self.peek_is_w(1, N_SEMI) || self.peek_is_w(1, N_LT) {
                 break;
             }
             self.next();
         }
-        if self.is("[") {
+        if self.is_w(N_LBRACK) {
             let a = self.after_mate(self.pos);
             if a < 0 {
                 self.ts_fail();
@@ -9738,21 +10114,21 @@ impl PComp {
         } else {
             self.next();
         }
-        if self.is("?") || self.is("!") {
+        if self.is_w(N_QUEST) || self.is_w(N_BANG) {
             self.next();
         }
-        if self.is("<") || self.is("(") {
+        if self.is_w(N_LT) || self.is_w(N_LPAREN) {
             let e = self.sig_rest_end(self.pos);
             if e < 0 {
                 self.ts_fail();
                 return;
             }
             self.goto(e);
-        } else if self.is(":") {
+        } else if self.is_w(N_COLON) {
             self.next();
             self.skip_type_here();
         }
-        if self.is("=") {
+        if self.is_w(N_ASSIGN) {
             // `declare x = 1` is an error; an abstract field has no value
             self.ts_fail();
             return;
@@ -9776,9 +10152,9 @@ impl PComp {
 
     /// The source's text from token `a` to token `b` (both in).
     fn src_text(&self, a: int, b: int) -> String {
-        let from = self.toks[a as usize].start as usize;
-        let to = self.toks[b as usize].end as usize;
-        self.src_rc.chars().skip(from).take(to - from).collect::<String>()
+        let from = self.tk.toks[a as usize].start as usize;
+        let to = self.tk.toks[b as usize].end as usize;
+        self.tk.src_rc.chars().skip(from).take(to - from).collect::<String>()
     }
 
     /// `enum E { A, B = 5, C = 'c' }` as TypeScript writes it:
@@ -9787,7 +10163,7 @@ impl PComp {
     fn enum_decl(&mut self) {
         self.next();
         let name = self.binding_ident();
-        if !self.is("{") {
+        if !self.is_w(N_LBRACE) {
             self.ts_fail();
             return;
         }
@@ -9810,7 +10186,7 @@ impl PComp {
             let mq = pq(member.as_str());
             let mut is_string = false;
             let value: String;
-            if self.eat("=") {
+            if self.eat_w(N_ASSIGN) {
                 let a = self.pos;
                 let e = self.scan_to(a, ",", false);
                 if e <= a {
@@ -9840,7 +10216,7 @@ impl PComp {
             }
             prev = member;
             first = false;
-            if !self.eat(",") {
+            if !self.eat_w(N_COMMA) {
                 break;
             }
         }
@@ -9859,13 +10235,13 @@ impl PComp {
     fn namespace_decl(&mut self) {
         self.next();
         let name = self.binding_ident();
-        if self.is(".") && self.error.is_empty() {
+        if self.is_w(N_DOT) && self.error.is_empty() {
             // `namespace A.B { … }`: each inner one exported from the outer
             let mut chain: Vec<String> = Vec::new();
-            while self.eat(".") {
+            while self.eat_w(N_DOT) {
                 chain.push(self.ident_name());
             }
-            if !self.is("{") || !self.error.is_empty() {
+            if !self.is_w(N_LBRACE) || !self.error.is_empty() {
                 self.ts_fail();
                 return;
             }
@@ -9889,7 +10265,7 @@ impl PComp {
             self.ts_source(src.as_str());
             return;
         }
-        if !self.is("{") || !self.error.is_empty() {
+        if !self.is_w(N_LBRACE) || !self.error.is_empty() {
             self.ts_fail();
             return;
         }
@@ -9900,12 +10276,12 @@ impl PComp {
         let mut from = open + 1;
         let mut k = open + 1;
         while k < close {
-            if self.tok_is(k, "{") || self.tok_is(k, "(") || self.tok_is(k, "[") {
+            if self.tok_is_w(k, N_LBRACE) || self.tok_is_w(k, N_LPAREN) || self.tok_is_w(k, N_LBRACK) {
                 k = self.mate_of(k) + 1;
                 continue;
             }
-            let starts = k == open + 1 || self.tok_is(k - 1, ";") || self.tok_is(k - 1, "}") || self.tok_nl(k);
-            if starts && self.tok_is(k, "export") {
+            let starts = k == open + 1 || self.tok_is_w(k - 1, N_SEMI) || self.tok_is_w(k - 1, N_RBRACE) || self.tok_nl(k);
+            if starts && self.tok_is_w(k, N_EXPORT) {
                 if k > from {
                     let last = k - 1;
                     let t = self.src_text(from, last);
@@ -9918,38 +10294,38 @@ impl PComp {
                 pending = Vec::new();
                 // the names it declares
                 let mut j = k + 1;
-                if self.tok_is(j, "declare") {
+                if self.tok_is_w(j, N_DECLARE) {
                     self.ts_fail();
                     return;
                 }
-                if self.tok_is(j, "const") && self.tok_is(j + 1, "enum") {
+                if self.tok_is_w(j, N_CONST) && self.tok_is_w(j + 1, N_ENUM) {
                     j += 1;
                 }
-                if self.tok_is(j, "abstract") || self.tok_is(j, "async") {
+                if self.tok_is_w(j, N_ABSTRACT) || self.tok_is_w(j, N_ASYNC) {
                     j += 1;
                 }
-                if self.tok_is(j, "function") || self.tok_is(j, "class") || self.tok_is(j, "enum") || self.tok_is(j, "namespace") {
+                if self.tok_is_w(j, N_FUNCTION) || self.tok_is_w(j, N_CLASS) || self.tok_is_w(j, N_ENUM) || self.tok_is_w(j, N_NAMESPACE) {
                     let mut n = j + 1;
-                    if self.tok_is(n, "*") {
+                    if self.tok_is_w(n, N_STAR) {
                         n += 1;
                     }
                     pending.push(self.tok_text(n));
-                } else if self.tok_is(j, "const") || self.tok_is(j, "let") || self.tok_is(j, "var") {
+                } else if self.tok_is_w(j, N_CONST) || self.tok_is_w(j, N_LET) || self.tok_is_w(j, N_VAR) {
                     // plain names only: `export const a = 1, b = 2`
                     let mut n = j + 1;
                     loop {
-                        if (self.toks[n as usize].kind() as int) != T_IDENT {
+                        if (self.tk.toks[n as usize].kind() as int) != T_IDENT {
                             self.ts_fail();
                             return;
                         }
                         pending.push(self.tok_text(n));
                         let e = self.scan_to(n + 1, ", ;", false);
-                        if !self.tok_is(e, ",") {
+                        if !self.tok_is_w(e, N_COMMA) {
                             break;
                         }
                         n = e + 1;
                     }
-                } else if self.tok_is(j, "interface") || self.tok_is(j, "type") {
+                } else if self.tok_is_w(j, N_INTERFACE) || self.tok_is_w(j, N_TYPE) {
                     // types only
                 } else {
                     self.ts_fail();
@@ -9988,17 +10364,17 @@ impl PComp {
         }
         let mut names: Vec<String> = Vec::new();
         let mut keys: Vec<String> = Vec::new();
-        if self.kind() == T_IDENT && !self.is("{") && !self.is("*") {
-            if self.peek_is(1, "=") {
+        if self.kind() == T_IDENT && !self.is_w(N_LBRACE) && !self.is_w(N_STAR) {
+            if self.peek_is_w(1, N_ASSIGN) {
                 // `import A = B.C`: an alias (`require` is the parser's)
-                if self.peek_is(2, "require") {
+                if self.peek_is_w(2, N_REQUIRE) {
                     self.ts_fail();
                     return;
                 }
                 let n = self.text();
                 let a = self.pos + 2;
                 let mut e = a;
-                while e < self.tok_count() && (self.toks[e as usize].kind() as int) != T_EOF && !self.tok_is(e, ";") && !(e > a && self.tok_nl(e)) {
+                while e < self.tok_count() && (self.tk.toks[e as usize].kind() as int) != T_EOF && !self.tok_is_w(e, N_SEMI) && !(e > a && self.tok_nl(e)) {
                     e += 1;
                 }
                 if e == a {
@@ -10015,30 +10391,30 @@ impl PComp {
             names.push(self.text());
             keys.push(String::from("default"));
             self.next();
-            self.eat(",");
+            self.eat_w(N_COMMA);
         }
-        if self.is("*") {
+        if self.is_w(N_STAR) {
             self.next();
-            if !self.eat("as") {
+            if !self.eat_w(N_AS) {
                 self.ts_fail();
                 return;
             }
             names.push(self.text());
             keys.push(String::new());
             self.next();
-        } else if self.is("{") {
+        } else if self.is_w(N_LBRACE) {
             self.next();
-            while !self.is("}") && self.kind() != T_EOF && self.error.is_empty() {
-                if self.is("type") && self.peek_kind(1) == T_IDENT && !self.peek_is(1, "as") && !self.peek_is(1, ",") && !self.peek_is(1, "}") {
+            while !self.is_w(N_RBRACE) && self.kind() != T_EOF && self.error.is_empty() {
+                if self.is_w(N_TYPE) && self.peek_kind(1) == T_IDENT && !self.peek_is_w(1, N_AS) && !self.peek_is_w(1, N_COMMA) && !self.peek_is_w(1, N_RBRACE) {
                     self.next();
                     self.next();
-                    if self.eat("as") {
+                    if self.eat_w(N_AS) {
                         self.next();
                     }
                 } else {
                     let k = self.text();
                     self.next();
-                    let n = if self.eat("as") {
+                    let n = if self.eat_w(N_AS) {
                         let t = self.text();
                         self.next();
                         t
@@ -10048,19 +10424,19 @@ impl PComp {
                     names.push(n);
                     keys.push(k);
                 }
-                if !self.eat(",") {
+                if !self.eat_w(N_COMMA) {
                     break;
                 }
             }
-            self.expect("}");
+            self.expect_w(N_RBRACE);
         }
-        if !self.eat("from") || self.kind() != T_STR {
+        if !self.eat_w(N_FROM) || self.kind() != T_STR {
             self.ts_fail();
             return;
         }
         let m = self.text();
         self.next();
-        if (self.is("with") || self.is("assert")) && self.peek_is(1, "{") {
+        if (self.is_w(N_WITH) || self.is_w(N_ASSERT)) && self.peek_is_w(1, N_LBRACE) {
             self.next();
             let a = self.after_mate(self.pos);
             self.goto(a);
@@ -10092,8 +10468,8 @@ impl PComp {
     /// export lists and re-exports are dropped.
     fn script_export(&mut self, in_list: bool) {
         self.next();
-        if self.eat("default") {
-            if self.is("function") || self.is("class") || (self.is("async") && self.peek_is(1, "function")) || self.is("abstract") || self.is("interface") {
+        if self.eat_w(N_DEFAULT) {
+            if self.is_w(N_FUNCTION) || self.is_w(N_CLASS) || (self.is_w(N_ASYNC) && self.peek_is_w(1, N_FUNCTION)) || self.is_w(N_ABSTRACT) || self.is_w(N_INTERFACE) {
                 self.list_stmt = in_list;
                 self.statement();
                 return;
@@ -10104,12 +10480,12 @@ impl PComp {
             self.expr_statement_tail(e);
             return;
         }
-        if self.is("=") || self.is("{") || self.is("*") || (self.is("as") && self.peek_is(1, "namespace")) {
+        if self.is_w(N_ASSIGN) || self.is_w(N_LBRACE) || self.is_w(N_STAR) || (self.is_w(N_AS) && self.peek_is_w(1, N_NAMESPACE)) {
             self.pos -= 1;
             self.skip_module_clause();
             return;
         }
-        if self.is("import") {
+        if self.is_w(N_IMPORT) {
             self.ts_fail();
             return;
         }
@@ -10180,7 +10556,7 @@ impl PComp {
 
     /// `with { … }` / `assert { … }` after a module name, and the semicolon.
     fn module_clause_end(&mut self) {
-        if (self.is("with") || self.is("assert")) && self.peek_is(1, "{") {
+        if (self.is_w(N_WITH) || self.is_w(N_ASSERT)) && self.peek_is_w(1, N_LBRACE) {
             self.next();
             let a = self.after_mate(self.pos);
             if a < 0 {
@@ -10197,15 +10573,15 @@ impl PComp {
     /// `module_export` does).
     fn module_export(&mut self, in_list: bool) {
         self.next();
-        if self.eat("default") {
-            if self.ts && self.is("interface") {
+        if self.eat_w(N_DEFAULT) {
+            if self.ts && self.is_w(N_INTERFACE) {
                 self.skip_to_body();
                 return;
             }
-            let named = (self.is("function") && (self.peek_kind(1) == T_IDENT || (self.peek_is(1, "*") && self.peek_kind(2) == T_IDENT)))
-                || (self.is("async") && self.peek_is(1, "function") && (self.peek_kind(2) == T_IDENT || (self.peek_is(2, "*") && self.peek_kind(3) == T_IDENT)))
-                || (self.is("class") && self.peek_kind(1) == T_IDENT && !self.peek_is(1, "extends") && !self.peek_is(1, "implements") && !self.peek_is(1, "{"))
-                || (self.is("abstract") && self.peek_is(1, "class") && self.peek_kind(2) == T_IDENT && !self.peek_is(2, "extends") && !self.peek_is(2, "implements") && !self.peek_is(2, "{"));
+            let named = (self.is_w(N_FUNCTION) && (self.peek_kind(1) == T_IDENT || (self.peek_is_w(1, N_STAR) && self.peek_kind(2) == T_IDENT)))
+                || (self.is_w(N_ASYNC) && self.peek_is_w(1, N_FUNCTION) && (self.peek_kind(2) == T_IDENT || (self.peek_is_w(2, N_STAR) && self.peek_kind(3) == T_IDENT)))
+                || (self.is_w(N_CLASS) && self.peek_kind(1) == T_IDENT && !self.peek_is_w(1, N_EXTENDS) && !self.peek_is_w(1, N_IMPLEMENTS) && !self.peek_is_w(1, N_LBRACE))
+                || (self.is_w(N_ABSTRACT) && self.peek_is_w(1, N_CLASS) && self.peek_kind(2) == T_IDENT && !self.peek_is_w(2, N_EXTENDS) && !self.peek_is_w(2, N_IMPLEMENTS) && !self.peek_is_w(2, N_LBRACE));
             if named {
                 self.module_export_decl(in_list, true);
                 return;
@@ -10224,20 +10600,20 @@ impl PComp {
             self.module_export_name("default", "__cerxesDefault");
             return;
         }
-        if self.is("=") || (self.is("as") && self.peek_is(1, "namespace")) || (self.ts && self.is("type") && (self.peek_is(1, "{") || self.peek_is(1, "*"))) {
+        if self.is_w(N_ASSIGN) || (self.is_w(N_AS) && self.peek_is_w(1, N_NAMESPACE)) || (self.ts && self.is_w(N_TYPE) && (self.peek_is_w(1, N_LBRACE) || self.peek_is_w(1, N_STAR))) {
             self.pos -= 1;
             self.skip_module_clause();
             return;
         }
-        if self.is("*") {
+        if self.is_w(N_STAR) {
             self.next();
             let mut alias = String::new();
             let mut aliased = false;
-            if self.eat("as") {
+            if self.eat_w(N_AS) {
                 alias = self.export_name();
                 aliased = true;
             }
-            if !self.eat("from") || self.kind() != T_STR {
+            if !self.eat_w(N_FROM) || self.kind() != T_STR {
                 self.ts_fail();
                 return;
             }
@@ -10252,32 +10628,32 @@ impl PComp {
             }
             return;
         }
-        if self.is("{") {
+        if self.is_w(N_LBRACE) {
             self.next();
             let mut names: Vec<String> = Vec::new();
             let mut keys: Vec<String> = Vec::new();
-            while !self.is("}") && self.kind() != T_EOF && self.error.is_empty() {
-                if self.ts && self.is("type") && self.peek_kind(1) == T_IDENT && !self.peek_is(1, "as") && !self.peek_is(1, ",") && !self.peek_is(1, "}") {
+            while !self.is_w(N_RBRACE) && self.kind() != T_EOF && self.error.is_empty() {
+                if self.ts && self.is_w(N_TYPE) && self.peek_kind(1) == T_IDENT && !self.peek_is_w(1, N_AS) && !self.peek_is_w(1, N_COMMA) && !self.peek_is_w(1, N_RBRACE) {
                     // `type T`: erased
                     self.next();
                     self.next();
-                    if self.eat("as") {
+                    if self.eat_w(N_AS) {
                         self.next();
                     }
                 } else {
                     let k = self.export_name();
-                    let n = if self.eat("as") { self.export_name() } else { k.clone() };
+                    let n = if self.eat_w(N_AS) { self.export_name() } else { k.clone() };
                     names.push(n);
                     keys.push(k);
                 }
-                if !self.eat(",") {
+                if !self.eat_w(N_COMMA) {
                     break;
                 }
             }
-            self.expect("}");
+            self.expect_w(N_RBRACE);
             let mut from = String::new();
             let mut has_from = false;
-            if self.eat("from") {
+            if self.eat_w(N_FROM) {
                 if self.kind() != T_STR {
                     self.ts_fail();
                     return;
@@ -10301,7 +10677,7 @@ impl PComp {
             }
             return;
         }
-        if self.is("import") {
+        if self.is_w(N_IMPORT) {
             self.ts_fail();
             return;
         }
@@ -10331,26 +10707,26 @@ impl PComp {
 
     /// An expression written as source, compiled where the current token is.
     fn source_expr(&mut self, src: &str) -> Ex {
-        let saved_src = self.src_rc.clone();
-        self.src_rc = Rc::new(String::from(src));
+        let saved_src = self.tk.src_rc.clone();
+        self.tk.src_rc = Rc::new(String::from(src));
         let saved = self.push_tokens(src);
         let e = self.assign();
         self.pop_tokens(&saved);
-        self.src_rc = saved_src;
+        self.tk.src_rc = saved_src;
         e
     }
 
     /// Statements written as source for the ones read (`import`).
     fn ts_source(&mut self, src: &str) {
-        let saved_src = self.src_rc.clone();
-        self.src_rc = Rc::new(String::from(src));
+        let saved_src = self.tk.src_rc.clone();
+        self.tk.src_rc = Rc::new(String::from(src));
         let saved = self.push_tokens(src);
         while self.kind() != T_EOF && self.error.is_empty() {
             self.list_stmt = true;
             self.statement();
         }
         self.pop_tokens(&saved);
-        self.src_rc = saved_src;
+        self.tk.src_rc = saved_src;
     }
 
     /// TypeScript cannot be read here: the parser reads it.
@@ -10388,8 +10764,8 @@ impl PComp {
         }
         let eq = self.name_id("=");
         let i = self.tp as usize;
-        self.toks[i].v = eq as i32;
-        self.toks[i].start += self.tg as i32;
+        self.tk.toks[i].v = eq as i32;
+        self.tk.toks[i].start += self.tg as i32;
         self.tg = 0;
         let at = self.tp;
         self.goto(at);
@@ -10401,10 +10777,10 @@ impl PComp {
         if !self.ts {
             return;
         }
-        if self.is("?") || self.is("!") {
+        if self.is_w(N_QUEST) || self.is_w(N_BANG) {
             self.next();
         }
-        if self.is(":") {
+        if self.is_w(N_COLON) {
             self.next();
             self.skip_type_here();
         }
@@ -10412,7 +10788,7 @@ impl PComp {
 
     /// `: R` after a parameter list.
     fn skip_return_type(&mut self) {
-        if self.ts && self.is(":") {
+        if self.ts && self.is_w(N_COLON) {
             self.next();
             let e = self.return_type_end(self.pos);
             if e < 0 {
@@ -10425,7 +10801,7 @@ impl PComp {
 
     /// `<T>` before a parameter list.
     fn skip_type_params(&mut self) {
-        if self.ts && self.is("<") {
+        if self.ts && self.is_w(N_LT) {
             let e = self.type_params_end(self.pos);
             if e < 0 {
                 self.ts_fail();
@@ -10479,6 +10855,11 @@ pub fn compile_unit(src: &str) -> crate::unit::Unit {
     compile_unit_with(src, false)
 }
 
+/// compile_unit, its functions compiled lazily (PComp.lazy_toks).
+pub fn compile_unit_lazy(src: &str, lazy_toks: int) -> crate::unit::Unit {
+    compile_unit_full(src, false, false, "", "", false, lazy_toks)
+}
+
 /// compile_unit, TypeScript's types skipped with `ts`.
 pub fn compile_unit_with(src: &str, ts: bool) -> crate::unit::Unit {
     compile_unit_syntax(src, ts, false, "", "")
@@ -10517,6 +10898,10 @@ fn compile_unit_full(src: &str, ts: bool, jsx: bool, factory: &str, fragment: &s
     u.protos = c.protos;
     u.entry = entry;
     u.source = String::from(src);
+    if !c.lazy_rows.is_empty() {
+        u.lazy_rows = c.lazy_rows;
+        u.toks.push(c.tk);
+    }
     u
 }
 
@@ -10600,6 +10985,23 @@ fn trim_toks(v: &mut Vec<PTok>) {
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
 fn trim_toks(_v: &mut Vec<PTok>) {}
+
+/// C++: room for a long source's tokens (three characters each or more),
+/// so that they are not copied as they grow.
+#[ranger::target(cpp)]
+fn toks_room(v: &mut Vec<PTok>, chars: int) -> int {
+    if chars < 32768 {
+        return 0;
+    }
+    let n = chars / 3;
+    let r: int = ranger::native!(rust: 0, cpp: "({v}.reserve({n}), 0)");
+    r
+}
+
+#[ranger::target(rust, es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
+fn toks_room(_v: &mut Vec<PTok>, _chars: int) -> int {
+    0
+}
 
 /// A private key ("\u{1}#x\u{2}<id>") as its name ("\u{1}#x").
 fn priv_raw(k: &str) -> String {

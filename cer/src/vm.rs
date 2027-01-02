@@ -327,6 +327,14 @@ pub struct Vm {
     /// compiled when it is first called (lazy_toks 0: none is)
     pub lazy_toks: int,
     pub lazy_src: int,
+    /// the tokens of the scripts that have lazy functions (at most
+    /// TOKS_KEPT in all), and four numbers for each of those
+    /// (Proto.lazy_tk): the tok_tabs index, PComp.lazy_rows' three
+    pub tok_tabs: Vec<crate::pcomp::TokTab>,
+    pub toks_kept: int,
+    /// a short program's tables, for the next one (none or one)
+    pub spare_tk: Vec<crate::pcomp::TokTab>,
+    pub lazy_rows: Vec<int>,
     /// the register code of every translated function (Proto.rbase) and
     /// the constants it reads (a register x < 0 is kvals[-1 - x])
     pub rcode: Vec<Op>,
@@ -702,6 +710,9 @@ pub struct Vm {
 /// function that is not called yet is reported when it is
 pub const LAZY_TOKS: int = 40;
 pub const LAZY_SRC: int = 32768;
+/// Vm.tok_tabs: the most tokens kept (20 bytes each); the lazy functions of
+/// scripts past that compile from their text
+pub const TOKS_KEPT: int = 2000000;
 pub const RX_KEEP: usize = 3;
 pub const RX_KEEP_MIN: usize = 256;
 
@@ -954,6 +965,10 @@ impl Vm {
             pcomp: false,
             lazy_toks: LAZY_TOKS,
             lazy_src: LAZY_SRC,
+            tok_tabs: Vec::new(),
+            toks_kept: 0,
+            spare_tk: Vec::new(),
+            lazy_rows: Vec::new(),
             rcode: Vec::new(),
             kvals: Vec::new(),
             rtab: Vec::new(),
