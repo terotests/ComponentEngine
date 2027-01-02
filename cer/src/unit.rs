@@ -37,11 +37,15 @@ pub struct Unit {
     pub source: String,
     /// the parser's or compiler's error; the unit is empty then
     pub error: String,
+    /// its lazy functions' tokens (none or one) and PComp.lazy_rows: not
+    /// in the unit's text
+    pub toks: Vec<crate::pcomp::TokTab>,
+    pub lazy_rows: Vec<int>,
 }
 
 impl Unit {
     pub fn new() -> Unit {
-        Unit { atom_names: Vec::new(), protos: Vec::new(), entry: -1, source: String::new(), error: String::new() }
+        Unit { atom_names: Vec::new(), protos: Vec::new(), entry: -1, source: String::new(), error: String::new(), toks: Vec::new(), lazy_rows: Vec::new() }
     }
 }
 
@@ -124,8 +128,12 @@ pub fn link(vm: &mut Vm, u: Unit) -> int {
         }
     }
     let base = vm.protos.len() as int;
+    let rows = vm.keep_toks(u.toks, &u.lazy_rows);
     for pr in u.protos {
         let mut p = pr;
+        if p.lazy_tk > 0 {
+            p.lazy_tk = if rows >= 0 { p.lazy_tk + rows } else { 0 };
+        }
         // a direct eval's desc names the caller's private keys: the same ids
         let mut ci: usize = 0;
         while ci < p.code.len() {

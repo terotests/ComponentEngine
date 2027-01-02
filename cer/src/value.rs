@@ -1483,6 +1483,35 @@ pub struct Op {
     pub c: i32,
 }
 
+/// `v`'s ops, `v` left empty: moved where the target can.
+#[ranger::target(rust)]
+pub fn take_ops(v: &mut Vec<Op>) -> Vec<Op> {
+    std::mem::take(v)
+}
+
+#[ranger::target(cpp)]
+pub fn take_ops(v: &mut Vec<Op>) -> Vec<Op> {
+    let out: Vec<Op> = ranger::native!(
+        rust: Vec::new(),
+        cpp: "cer_take({v})",
+        cpp_polyfill: r#"
+template <class T> static std::vector<T> cer_take(std::vector<T>& v) {
+    std::vector<T> out;
+    out.swap(v);
+    return out;
+}
+"#,
+    );
+    out
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
+pub fn take_ops(v: &mut Vec<Op>) -> Vec<Op> {
+    let out = v.clone();
+    v.clear();
+    out
+}
+
 /// The compilers' table of atoms: the id of a name, and the names by id.
 pub struct AtomTab {
     pub ids: HashMap<String, int>,
@@ -1582,6 +1611,8 @@ pub struct Proto {
     pub lazy_at: int,
     /// the environments around it, as pcomp's x_eval_desc writes them
     pub lazy_desc: String,
+    /// where its tokens are (Vm.lazy_rows), 1 up; 0: compiled from its text
+    pub lazy_tk: int,
 }
 
 impl Proto {
@@ -1624,6 +1655,7 @@ impl Proto {
             lazy: 0,
             lazy_at: 0,
             lazy_desc: String::new(),
+            lazy_tk: 0,
         }
     }
 }

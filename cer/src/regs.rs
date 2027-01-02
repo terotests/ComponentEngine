@@ -406,10 +406,10 @@ pub struct Tr {
 }
 
 impl Tr {
-    pub fn new(p: &Proto, kbase: int, tbase: int) -> Tr {
+    pub fn new(p: &mut Proto, kbase: int, tbase: int) -> Tr {
         let n = p.code.len() as int;
         let mut t = Tr {
-            code: p.code.clone(),
+            code: take_ops(&mut p.code),
             consts: p.consts.clone(),
             n: n,
             nslots: p.nslots,
@@ -1465,6 +1465,8 @@ impl Tr {
 pub fn translate(p: &mut Proto, rcode: &mut Vec<Op>, kvals: &mut Vec<Val>, rtab: &mut Vec<int>) -> String {
     let mut t = Tr::new(p, kvals.len() as int, rtab.len() as int);
     t.translate();
+    // (the proto's own ops, lent)
+    p.code = take_ops(&mut t.code);
     if !t.err.is_empty() {
         return t.err.clone();
     }

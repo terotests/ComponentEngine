@@ -99,6 +99,12 @@ pub struct Engine {
     /// `eval` runs each script from its unit's text (unit.rs), as a host
     /// with a code cache does: the tests check the text loses nothing
     pub through_text: bool,
+    /// `eval` compiles a big script's functions at their first call
+    /// (Vm.lazy_toks, Vm.lazy_src; a syntax error inside one is then
+    /// thrown at that call). For scripts that run once and call few of
+    /// their functions, as a page's do; off for code that is kept (a
+    /// snapshot, a unit).
+    pub lazy_scripts: bool,
 }
 
 impl Engine {
@@ -113,7 +119,7 @@ impl Engine {
         let mut vm = Vm::new();
         vm.pcomp = pcomp;
         vm.setup();
-        let mut e = Engine { vm: vm, error: String::new(), through_text: false };
+        let mut e = Engine { vm: vm, error: String::new(), through_text: false, lazy_scripts: false };
         // the built-ins written in JavaScript
         e.eval(prelude::PRELUDE);
         if !e.error.is_empty() {
@@ -142,7 +148,7 @@ impl Engine {
             e.error = String::from("not a snapshot");
             return e;
         }
-        Engine { vm: vm, error: String::new(), through_text: false }
+        Engine { vm: vm, error: String::new(), through_text: false, lazy_scripts: false }
     }
 
     /// Echo `print` / `console.log` lines to stdout as they come.
@@ -165,17 +171,40 @@ impl Engine {
     /// Runs a script; answers the value of its last expression statement
     /// as a string, or the uncaught exception (`Uncaught TypeError: …`).
     pub fn eval(&mut self, src: &str) -> String {
-        let u = self.unit_of(src);
-        if !self.error.is_empty() {
+        let entry = self.program_of(src);
+        if entry < 0 {
             return self.error.clone();
         }
-        self.run(u)
+        self.run_entry(entry)
+    }
+
+    /// `src` compiled into this engine: its program's proto, or -1 and
+    /// `error`.
+    fn program_of(&mut self, src: &str) -> int {
+        if self.vm.pcomp && !self.through_text {
+            // straight into the engine: no unit to link
+            self.error = String::new();
+            let lt = if self.lazy_scripts { self.vm.lazy_toks_for(src) } else { 0 };
+            let (entry, error) = self.vm.pcomp_program(src, false, false, lt);
+            self.error = error;
+            return entry;
+        }
+        let u = self.unit_of(src);
+        if !self.error.is_empty() {
+            return -1;
+        }
+        if u.entry < 0 {
+            self.error = String::from("SyntaxError");
+            return -1;
+        }
+        unit::link(&mut self.vm, u)
     }
 
     /// `compile`, and with `through_text` the unit as a host would keep
     /// and read it.
     fn unit_of(&mut self, src: &str) -> unit::Unit {
-        let u = self.compile(src);
+        let lt = if self.lazy_scripts { self.vm.lazy_toks_for(src) } else { 0 };
+        let u = self.compile_with(src, lt);
         if !self.error.is_empty() || !self.through_text {
             return u;
         }
@@ -194,9 +223,15 @@ impl Engine {
     /// keep as text (unit::encode) and run later (`run`), in this engine
     /// or another. Sets `error` when the script is not one.
     pub fn compile(&mut self, src: &str) -> unit::Unit {
+        self.compile_with(src, 0)
+    }
+
+    /// `compile`; functions of `lazy_toks` tokens or more at their first
+    /// call (0: none).
+    fn compile_with(&mut self, src: &str, lazy_toks: int) -> unit::Unit {
         self.error = String::new();
         if self.vm.pcomp {
-            let u = pcomp::compile_unit(src);
+            let u = pcomp::compile_unit_lazy(src, lazy_toks);
             if !u.error.is_empty() {
                 self.error = u.error.clone();
             }
@@ -222,8 +257,13 @@ impl Engine {
             self.error = String::from("SyntaxError");
             return self.error.clone();
         }
+        let entry = unit::link(&mut self.vm, u);
+        self.run_entry(entry)
+    }
+
+    fn run_entry(&mut self, entry: int) -> String {
         let began = self.vm.begin_call(false);
-        let r = self.run_val(u);
+        let r = self.run_val(entry);
         if self.vm.throwing {
             self.vm.end_call(began);
             return self.uncaught();
@@ -277,8 +317,7 @@ impl Engine {
         self.vm.heap_used()
     }
 
-    fn run_val(&mut self, u: unit::Unit) -> Val {
-        let entry = unit::link(&mut self.vm, u);
+    fn run_val(&mut self, entry: int) -> Val {
         let fp = self.vm.function_proto;
         let f = self.vm.alloc(C_FUNCTION, fp);
         self.vm.objs[f as usize].func = entry as i32;
@@ -291,12 +330,12 @@ impl Engine {
     /// `b:true`, `u` (undefined), `l` (null), `o:<class>`, or
     /// `t:<exception>` when it threw.
     pub fn eval_typed(&mut self, src: &str) -> String {
-        let u = self.unit_of(src);
-        if !self.error.is_empty() {
+        let entry = self.program_of(src);
+        if entry < 0 {
             return format!("t:{}", self.error);
         }
         let began = self.vm.begin_call(false);
-        let r = self.run_val(u);
+        let r = self.run_val(entry);
         if self.vm.throwing {
             self.vm.end_call(began);
             let u = self.uncaught();

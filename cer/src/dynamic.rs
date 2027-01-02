@@ -342,7 +342,8 @@ impl Vm {
             let mut v = Val::Undef();
             let mut syntax = String::new();
             if self.pcomp {
-                let (entry, error) = self.pcomp_program(src.as_str(), false, true);
+                let lt = self.lazy_toks_for(src.as_str());
+                let (entry, error) = self.pcomp_program(src.as_str(), false, true, lt);
                 if entry >= 0 {
                     let fp = self.function_proto;
                     let f = self.alloc(C_FUNCTION, fp);
@@ -479,7 +480,8 @@ impl Vm {
             }
         }
         if self.pcomp && !module {
-            let (entry, error) = self.pcomp_program(code.as_str(), strict, is_eval);
+            let lt = self.lazy_toks_for(code.as_str());
+            let (entry, error) = self.pcomp_program(code.as_str(), strict, is_eval, lt);
             if entry >= 0 {
                 let fp = self.function_proto;
                 let f = self.alloc(C_FUNCTION, fp);
@@ -497,7 +499,8 @@ impl Vm {
                 self.throw_syntax(msg.as_str());
                 return Val::Undef();
             }
-            let (entry, error) = self.pcomp_program(js.as_str(), strict, is_eval);
+            let lt = self.lazy_toks_for(js.as_str());
+            let (entry, error) = self.pcomp_program(js.as_str(), strict, is_eval, lt);
             if entry < 0 {
                 let msg = error.replace("SyntaxError: ", "");
                 self.throw_syntax(msg.as_str());
@@ -550,15 +553,22 @@ impl Vm {
 
     /// eval_source's code compiled with pcomp.rs and linked: the program's
     /// proto, or -1 (nothing changed) and the error when pcomp cannot
-    /// compile it.
-    fn pcomp_program(&mut self, code: &str, strict: bool, is_eval: bool) -> (int, String) {
+    /// compile it. Functions of `lazy_toks` tokens or more compile at
+    /// their first call (0: none).
+    pub fn pcomp_program(&mut self, code: &str, strict: bool, is_eval: bool, lazy_toks: int) -> (int, String) {
         let tab = self.tab_take();
         let base = self.protos.len() as int;
-        let mut c = crate::pcomp::PComp::new(code, tab, base);
+        let small = code.as_bytes().len() < 4096 && !self.spare_tk.is_empty();
+        let mut c = if small {
+            let tk = self.spare_tk.pop().unwrap();
+            crate::pcomp::PComp::new_reusing(code, tk, tab, base)
+        } else {
+            crate::pcomp::PComp::new(code, tab, base)
+        };
         c.local_program = strict;
         c.local_if_strict = is_eval;
         c.eval_cpl = is_eval;
-        c.lazy_toks = self.lazy_toks_for(code);
+        c.lazy_toks = lazy_toks;
         // its classes' private keys: ids of the engine (as unit::link's)
         c.priv_next = self.priv_seq + 1;
         let entry = c.compile_program();
@@ -568,8 +578,12 @@ impl Vm {
             let e = if c.error.is_empty() { String::from("SyntaxError") } else { c.error.clone() };
             return (-1, e);
         }
+        let rows = self.keep_lazy(c.tk, &c.lazy_rows);
         for pr in c.protos {
             let mut p2 = pr;
+            if p2.lazy_tk > 0 {
+                p2.lazy_tk = if rows >= 0 { p2.lazy_tk + rows } else { 0 };
+            }
             self.link_strs(&mut p2);
             pack_code(&mut p2);
             self.protos.push(p2);
@@ -606,8 +620,12 @@ impl Vm {
             self.throw_syntax(e.as_str());
             return Val::Undef();
         }
+        let rows = self.keep_lazy(c.tk, &c.lazy_rows);
         for pr in c.protos {
             let mut p2 = pr;
+            if p2.lazy_tk > 0 {
+                p2.lazy_tk = if rows >= 0 { p2.lazy_tk + rows } else { 0 };
+            }
             self.link_strs(&mut p2);
             pack_code(&mut p2);
             self.protos.push(p2);
@@ -629,6 +647,50 @@ impl Vm {
         }
     }
 
+    /// keep_toks for one script's.
+    /// Without lazy functions they are the next short program's.
+    fn keep_lazy(&mut self, tk: crate::pcomp::TokTab, rows: &Vec<int>) -> int {
+        let mut toks: Vec<crate::pcomp::TokTab> = Vec::new();
+        if !rows.is_empty() {
+            toks.push(tk);
+        } else if self.spare_tk.is_empty() && tk.spare() {
+            self.spare_tk.push(tk);
+        }
+        self.keep_toks(toks, rows)
+    }
+
+    /// Keeps a script's tokens (`toks`, none or one) for its lazy functions
+    /// (`rows`: PComp.lazy_rows); what their lazy_tk grow by, -1 when the
+    /// tokens are not kept.
+    pub fn keep_toks(&mut self, toks: Vec<crate::pcomp::TokTab>, rows: &Vec<int>) -> int {
+        let mut out: int = -1;
+        for t in toks {
+            let n = t.main_toks;
+            if self.toks_kept + n > TOKS_KEPT {
+                break;
+            }
+            self.toks_kept += n;
+            let at = self.tok_tabs.len() as int;
+            self.tok_tabs.push(t);
+            out = self.add_lazy_rows(at, rows);
+        }
+        out
+    }
+
+    /// Lazy functions of tok_tabs' `at`: what their lazy_tk grow by.
+    fn add_lazy_rows(&mut self, at: int, rows: &Vec<int>) -> int {
+        let base = (self.lazy_rows.len() as int) / 4;
+        let mut i: usize = 0;
+        while i + 2 < rows.len() {
+            self.lazy_rows.push(at);
+            self.lazy_rows.push(rows[i]);
+            self.lazy_rows.push(rows[i + 1]);
+            self.lazy_rows.push(rows[i + 2]);
+            i += 3;
+        }
+        base
+    }
+
     /// A lazy function's first call (pcomp lazy_stub): its text compiled
     /// as direct eval code is, over the environments around it
     /// (Proto.lazy_desc), and the function that makes put in the stub's
@@ -638,6 +700,9 @@ impl Vm {
         let lazy = self.protos[pi].lazy;
         if lazy == 0 {
             return true;
+        }
+        if self.protos[pi].lazy_tk > 0 {
+            return self.lazy_compile_toks(pi);
         }
         let h = match (&self.protos[pi].src).as_str() {
             Some(h) => h,
@@ -703,9 +768,59 @@ impl Vm {
         // the functions' texts lie in the script's (`text` is not kept, and
         // their lazy ones read the script's text, as the stub did)
         let delta = at - prefix;
+        self.lazy_link(c.protos, pi, inner, delta, -1);
+        true
+    }
+
+    /// lazy_compile from the script's tokens: nothing is read again.
+    fn lazy_compile_toks(&mut self, pi: usize) -> bool {
+        let lazy = self.protos[pi].lazy;
+        let row = ((self.protos[pi].lazy_tk - 1) * 4) as usize;
+        let at = self.lazy_rows[row];
+        // (taken from the end of the list, so moved and not copied)
+        let last = self.tok_tabs.len() - 1;
+        self.tok_tabs.swap(at as usize, last);
+        let tk = self.tok_tabs.pop().unwrap();
+        let tab = self.tab_take();
+        let base = self.protos.len() as int;
+        let mut c = crate::pcomp::PComp::over(tk, tab, base, false, "", "");
+        c.lazy_po = self.lazy_rows[row + 1];
+        c.lazy_first = self.lazy_rows[row + 2];
+        c.lazy_flags = self.lazy_rows[row + 3];
+        c.force_strict = (lazy & 4) != 0;
+        c.lazy_proto_strict = (lazy & 8) != 0;
+        c.local_if_strict = true;
+        c.outer_desc = self.protos[pi].lazy_desc.clone();
+        c.lazy_body = true;
+        c.lazy_toks = self.lazy_toks;
+        c.priv_next = self.priv_seq + 1;
+        let entry = c.compile_program();
+        self.tab_give(c.tab);
+        c.tk.trim();
+        self.tok_tabs.push(c.tk);
+        self.tok_tabs.swap(at as usize, last);
+        self.priv_seq = c.priv_next;
+        if !c.error.is_empty() || entry < 0 || c.first_fn < 0 {
+            let e = if c.error.is_empty() { String::from("invalid code") } else { c.error.replace("SyntaxError: ", "") };
+            self.throw_syntax(e.as_str());
+            return false;
+        }
+        let rows = self.add_lazy_rows(at, &c.lazy_rows);
+        self.lazy_link(c.protos, pi, c.first_fn as usize, 0, rows);
+        true
+    }
+
+    /// A lazy function's compiled protos in the engine, `inner` in the
+    /// place of its stub `pi`; their texts start `delta` chars later in the
+    /// script, and their own lazy ones' tokens are in rows from `rows` (-1:
+    /// they have none).
+    fn lazy_link(&mut self, protos: Vec<Proto>, pi: usize, inner: usize, delta: int, rows: int) {
         let src_val = self.protos[pi].src.clone();
-        for pr in c.protos {
+        for pr in protos {
             let mut p2 = pr;
+            if p2.lazy_tk > 0 {
+                p2.lazy_tk = if rows >= 0 { p2.lazy_tk + rows } else { 0 };
+            }
             let own = match (&p2.src).as_str() {
                 Some(k) => k,
                 None => -1,
@@ -737,7 +852,6 @@ impl Vm {
         p.src = src;
         p.src_start = s0;
         p.src_end = s1;
-        true
     }
 
     /// A module's function (`parser::module_source`) compiled with pcomp
