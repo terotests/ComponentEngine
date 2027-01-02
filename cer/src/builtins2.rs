@@ -2060,12 +2060,12 @@ impl Vm {
             // ---- Date
             NF_DATE => {
                 if !construct {
-                    let t = now_ms();
+                    let t = self.page_now();
                     let ds = self.date_text(t);
                     return self.string_val(ds);
                 }
                 let t = if args.is_empty() {
-                    now_ms().floor()
+                    self.page_now().floor()
                 } else if args.len() == 1 {
                     match (&a0).kind() {
                         VK::Str(s) => self.parse_date_local(self.sref(s)),
@@ -2104,7 +2104,7 @@ impl Vm {
                 self.put_prim(d, Val::Num(t));
                 Val::Obj(d)
             }
-            NF_DATE_NOW => Val::Num(now_ms().floor()),
+            NF_DATE_NOW => Val::Num(self.page_now().floor()),
             NF_DATE_UTC => {
                 let mut f: Vec<double> = vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
                 let mut i: usize = 0;

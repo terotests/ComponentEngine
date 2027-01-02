@@ -517,6 +517,10 @@ pub struct Vm {
     /// branches, calls and returns count ticks and read the clock now and
     /// then: slices or a deadline are on
     pub checking: bool,
+    /// how far the scripts' clock (Date, performance.now) is ahead of the
+    /// wall clock, in ms: a host that skips the wait for a page's next
+    /// timer adds what it skipped. Deadlines and slices keep the wall clock.
+    pub clock_ahead: double,
     /// the sampling profiler (cerxes CERXES_PROF=1): with slicing on, every
     /// tick charges the time since the last one to the running function
     /// (prof_self) and once to each function on the stack (prof_incl), in
@@ -992,6 +996,7 @@ impl Vm {
             poll_left: 1048576,
             regex_steps: 10000000.0,
             checking: false,
+            clock_ahead: 0.0,
             prof_on: false,
             prof_t: 0.0,
             prof_self: Vec::new(),
@@ -3153,6 +3158,12 @@ impl Vm {
     pub fn set_host_sync(&mut self, h: Box<dyn HostSync>) {
         self.host_sync = h;
         self.host_sync_set = true;
+    }
+
+    /// The time scripts see (Date, performance.now): the wall clock, and
+    /// clock_ahead
+    pub fn page_now(&self) -> double {
+        crate::builtins::now_ms() + self.clock_ahead
     }
 
     /// __hostSync answered by a function (its request in, its answer out),
