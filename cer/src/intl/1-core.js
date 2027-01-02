@@ -29,7 +29,7 @@ function getOption(o, name, type, allowed, dflt) {
   if (v === undefined) return dflt;
   if (type === 'boolean') v = Boolean(v);
   else if (type === 'number') { v = Number(v); if (v !== v) throw new RangeError(name + ' value is out of range.'); }
-  else v = String(v);
+  else { if (typeof v === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string'); v = String(v); }
   if (allowed && allowed.indexOf(v) < 0) throw new RangeError('Value ' + v + ' out of range for Intl options property ' + name);
   return v;
 }
