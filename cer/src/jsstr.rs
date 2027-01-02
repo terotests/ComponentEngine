@@ -26,7 +26,22 @@ fn ascii_scan(s: &str) -> bool {
     s.is_ascii()
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+fn ascii_scan(s: &str) -> bool {
+    let r: bool = ranger::native!(rust: false, cpp: "r_ascii({s})", cpp_polyfill: r#"#include <cstdint>
+#include <cstring>
+#include <string>
+static inline bool r_ascii(const std::string& s) {
+  const char* p = s.data(); size_t n = s.size(), i = 0;
+  for (; i + 8 <= n; i += 8) { uint64_t w; std::memcpy(&w, p + i, 8); if (w & 0x8080808080808080ull) { return false; } }
+  for (; i < n; i++) { if ((unsigned char)p[i] >= 128) { return false; } }
+  return true;
+}
+"#);
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 fn ascii_scan(s: &str) -> bool {
     for b in s.bytes() {
         if b >= 128 {
@@ -64,7 +79,24 @@ pub fn units_into(s: &str, out: &mut Vec<int>) {
     }
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+pub fn units_into(s: &str, out: &mut Vec<int>) {
+    let done: bool = ranger::native!(rust: false, cpp: "r_units_into({s}, {out})", cpp_polyfill: r#"#include <string>
+#include <vector>
+// an ASCII text's units into the kept buffer; false for any other
+static inline bool r_units_into(const std::string& s, std::vector<int>& out) {
+  const size_t n = s.size(); out.resize(n);
+  const unsigned char* p = (const unsigned char*)s.data(); int* q = out.data(); unsigned any = 0;
+  for (size_t i = 0; i < n; i++) { q[i] = p[i]; any |= p[i]; }
+  return any < 128;
+}
+"#);
+    if !done {
+        *out = units(s);
+    }
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn units_into(s: &str, out: &mut Vec<int>) {
     *out = units(s);
 }
@@ -75,7 +107,19 @@ fn ascii_units(s: &str) -> Vec<int> {
     s.bytes().map(|b| b as int).collect()
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+fn ascii_units(s: &str) -> Vec<int> {
+    let r: Vec<int> = ranger::native!(rust: Vec::new(), cpp: "r_ascii_units({s})", cpp_polyfill: r#"#include <string>
+#include <vector>
+static inline std::vector<int> r_ascii_units(const std::string& s) {
+  const unsigned char* p = (const unsigned char*)s.data();
+  return std::vector<int>(p, p + s.size());
+}
+"#);
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 fn ascii_units(s: &str) -> Vec<int> {
     let mut out: Vec<int> = Vec::with_capacity(s.as_bytes().len());
     for b in s.bytes() {
@@ -949,7 +993,18 @@ pub fn bytes_at(s: &str, p: &str, b: int) -> bool {
     a + y.len() <= x.len() && &x[a..(a + y.len())] == y
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+pub fn bytes_at(s: &str, p: &str, b: int) -> bool {
+    let r: bool = ranger::native!(rust: false, cpp: "r_bytes_at({s}, {p}, {b})", cpp_polyfill: r#"#include <cstring>
+#include <string>
+static inline bool r_bytes_at(const std::string& s, const std::string& p, int b) {
+  return s.size() >= (size_t)b + p.size() && std::memcmp(s.data() + b, p.data(), p.size()) == 0;
+}
+"#);
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn bytes_at(s: &str, p: &str, b: int) -> bool {
     s.as_bytes().len() >= (b as usize) + p.as_bytes().len() && byte_slice(s, b, b + (p.as_bytes().len() as int)).as_str() == p
 }
@@ -1058,7 +1113,13 @@ fn last_index_of_ascii(s: &str, pat: &str, from: int) -> int {
     }
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+fn last_index_of_ascii(s: &str, pat: &str, from: int) -> int {
+    let r: int = ranger::native!(rust: 0, cpp: "(r_ascii({s}) && r_ascii({pat}) ? (int){s}.rfind({pat}, (size_t)({from} < 0 ? 0 : {from})) : -2)");
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 fn last_index_of_ascii(s: &str, pat: &str, from: int) -> int {
     -2
 }
@@ -1157,7 +1218,23 @@ fn ascii_case(s: &str, upper: bool) -> String {
 }
 
 /// The other targets map every letter.
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+fn ascii_case(s: &str, upper: bool) -> String {
+    let r: String = ranger::native!(rust: String::new(), cpp: "r_ascii_case({s}, {upper})", cpp_polyfill: r#"#include <string>
+static inline std::string r_ascii_case(const std::string& s, bool upper) {
+  std::string out(s);
+  const char a = upper ? 'a' : 'A', z = upper ? 'z' : 'Z';
+  for (char& c : out) {
+    if ((unsigned char)c >= 128) { return std::string(); }
+    if (c >= a && c <= z) { c ^= 32; }
+  }
+  return out;
+}
+"#);
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 fn ascii_case(s: &str, upper: bool) -> String {
     String::new()
 }
@@ -1168,7 +1245,18 @@ pub fn ascii_lower(s: &str) -> bool {
     s.is_ascii() && !s.bytes().any(|b| b.is_ascii_uppercase())
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+pub fn ascii_lower(s: &str) -> bool {
+    let r: bool = ranger::native!(rust: false, cpp: "r_ascii_lower({s})", cpp_polyfill: r#"#include <string>
+static inline bool r_ascii_lower(const std::string& s) {
+  for (unsigned char c : s) { if (c >= 128 || (c >= 'A' && c <= 'Z')) { return false; } }
+  return true;
+}
+"#);
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn ascii_lower(s: &str) -> bool {
     false
 }
@@ -1269,7 +1357,22 @@ pub fn str_hash(s: &str) -> int {
     (h >> 33) as int
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+pub fn str_hash(s: &str) -> int {
+    let r: int = ranger::native!(rust: 0, cpp: "r_str_hash({s})", cpp_polyfill: r#"#include <cstdint>
+#include <cstring>
+#include <string>
+static inline int r_str_hash(const std::string& s) {
+  const char* p = s.data(); size_t n = s.size(), i = 0; uint64_t h = n;
+  for (; i + 8 <= n; i += 8) { uint64_t w; std::memcpy(&w, p + i, 8); h = (((h << 5) | (h >> 59)) ^ w) * 0x517cc1b727220a95ull; }
+  for (; i < n; i++) { h = (((h << 5) | (h >> 59)) ^ (unsigned char)p[i]) * 0x517cc1b727220a95ull; }
+  return (int)(h >> 33);
+}
+"#);
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn str_hash(s: &str) -> int {
     let mut h: int = 0;
     for c in s.chars() {

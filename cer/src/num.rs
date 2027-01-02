@@ -57,7 +57,21 @@ pub fn push_small_int(s: &mut String, x: double) -> int {
     (buf.len() - p) as int
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+pub fn push_small_int(s: &mut String, x: double) -> int {
+    let r: int = ranger::native!(rust: -1, cpp: "r_push_small_int({s}, {x})", cpp_polyfill: r#"#include <string>
+static inline int r_push_small_int(std::string& s, double x) {
+  if (!(x >= 0.0 && x < 2147483647.0) || x != (double)(int)x) { return -1; }
+  char b[10]; int p = 10; unsigned n = (unsigned)x;
+  do { b[--p] = (char)('0' + n % 10); n /= 10; } while (n);
+  s.append(b + p, 10 - p);
+  return 10 - p;
+}
+"#);
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn push_small_int(_s: &mut String, _x: double) -> int {
     -1
 }
@@ -256,7 +270,19 @@ pub fn trim_needed(s: &str, start: bool, end: bool) -> bool {
     (start && s.chars().next().map_or(false, is_js_space)) || (end && s.chars().next_back().map_or(false, is_js_space))
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+pub fn trim_needed(s: &str, start: bool, end: bool) -> bool {
+    let r: bool = ranger::native!(rust: true, cpp: "r_trim_needed({s}, {start}, {end})", cpp_polyfill: r#"#include <string>
+// (a byte past ASCII at the end: perhaps a wide space)
+static inline bool r_trim_needed(const std::string& s, bool start, bool end) {
+  auto sp = [](unsigned char c) { return c == 32 || (c >= 9 && c <= 13) || c >= 128; };
+  return !s.empty() && ((start && sp((unsigned char)s.front())) || (end && sp((unsigned char)s.back())));
+}
+"#);
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn trim_needed(_s: &str, _start: bool, _end: bool) -> bool {
     true
 }

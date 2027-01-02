@@ -1376,3 +1376,16 @@ r.join(' ')
 ['a\nb"c', "1 2 @", '"abc', '/x', '`a${1', '1a', '0x', 'a \\ b', '/* x', '#1'].map(function(s){ try { new Function(s); return 'ok' } catch (e) { return e.name } }).join()
 ----
 SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError
+
+==== js case mapping, replace, affixes, trim, a text read from its end, sites of many shapes, plain calls
+var o=[];
+o.push('aZ9 é'.toUpperCase(),'ABC[z'.toLowerCase(),'ÀB'.toLowerCase(),'ß'.toUpperCase(),''.toUpperCase()==='');
+o.push('a.b.a'.replace('a','x'),'a.b.a'.replaceAll('a','é'),'aaa'.replaceAll('a','$&b'),'abc'.replace('','-'),'äxä'.replaceAll('x',''));
+o.push('abc'.startsWith('ab'),'abc'.endsWith('bc'),'a'.endsWith('abc'),'éa'.endsWith('a'),'abcab'.lastIndexOf('ab'),'abcab'.lastIndexOf('ab',2),'abc'.lastIndexOf(''),'ab'.lastIndexOf('abc'));
+o.push(' \tx '.trim()+'|','\u00a0x\u2003'.trim()+'|',JSON.stringify(['a\\b','"','\u0001','ok']));
+var t='',i; for(i=0;i<80;i++) t+='word'+i+' é '; var n=0,m; while((m=/^(\S+|\s+)/.exec(t))){ n+=m[0].length; t=t.slice(m[0].length); } o.push(n);
+function P(v){ this['k'+v]=0; this.q=v; } var s=0; for(i=0;i<300;i++){ var p=new P(i%9); s+=p.q; if(i%50===0) Object.defineProperty(p,'q',{get:function(){return 100;}}); s+=p.q; } o.push(s);
+function f(a,b,c){ var d; return [a,b,c,d].join(); } o.push(f(1),f(1,2,3,4)); function g(){ return typeof this; } o.push(g.call(1));
+o.join(';')
+----
+AZ9 É;abc[z;àb;SS;true;x.b.a;é.b.é;ababab;-abc;ää;true;true;false;true;3;0;3;-1;x|;x|;["a\\b","\"","\u0001","ok"];710;2961;1,,,;1,2,3,;object

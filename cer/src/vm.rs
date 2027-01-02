@@ -385,6 +385,15 @@ pub struct Vm {
     /// (shape * 65536 + slot) for a property read or write that sees two
     /// shapes; the site's c and this swap on a hit
     pub ic2: Vec<i32>,
+    /// per function (CT_W ints each), what a call and a return read of its
+    /// Proto, set when it is translated: rstate, nparams, nslots, env_size,
+    /// strict, rentry, fsize, rbase. Side by side, so a call of a function
+    /// not called lately costs one cache line.
+    pub ctab: Vec<i32>,
+    /// own properties by shape and name, for the sites whose two inline
+    /// caches miss: (shape * 65536 + slot, the name's atom) each, as in an
+    /// inline cache (ic_of)
+    pub own_tab: Vec<i32>,
     /// R_GET_METHOD's method cache (rcode c <= -100000, entry -100000 - c):
     /// receiver shape, shape epoch, prototype, its shape, slot; 5 ints each
     pub mcache: Vec<i32>,
@@ -946,6 +955,8 @@ impl Vm {
             sempty: Rc::new(String::new()),
             rpic: Vec::new(),
             ic2: Vec::new(),
+            ctab: Vec::new(),
+            own_tab: Vec::new(),
             mcache: Vec::new(),
             rx_shapes: Vec::new(),
             gn_memo: Vec::new(),
@@ -11217,7 +11228,25 @@ pub fn rx_suffix(prev: &Rc<String>, s: &Rc<String>, prev_n: int) -> int {
     skip
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+pub fn rx_suffix(prev: &Rc<String>, s: &Rc<String>, prev_n: int) -> int {
+    let r: int = ranger::native!(rust: -1, cpp: "r_rx_suffix({prev}, {s}, {prev_n})", cpp_polyfill: r#"#include <cstring>
+#include <string>
+// RX_KEEP_MIN bytes or more, the end of `a`: how many units come before it
+static inline int r_rx_suffix(const std::string& a, const std::string& b, int prev_n) {
+  if (b.size() < 256 || b.size() >= a.size()) { return -1; }
+  const size_t cut = a.size() - b.size();
+  const unsigned char* p = (const unsigned char*)a.data();
+  if ((p[cut] & 0xC0) == 0x80 || std::memcmp(p + cut, b.data(), b.size()) != 0) { return -1; }
+  int n = 0;
+  for (size_t i = 0; i < cut; i++) { n += ((p[i] & 0xC0) != 0x80) + (p[i] >= 0xF0); }
+  return n > prev_n ? -1 : n;
+}
+"#);
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn rx_suffix(_prev: &Rc<String>, _s: &Rc<String>, _prev_n: int) -> int {
     -1
 }
@@ -11228,7 +11257,13 @@ pub fn units_from(v: &Vec<int>, off: int) -> Vec<int> {
     v[(off as usize)..].to_vec()
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+pub fn units_from(v: &Vec<int>, off: int) -> Vec<int> {
+    let r: Vec<int> = ranger::native!(rust: Vec::new(), cpp: "std::vector<int>({v}.begin() + {off}, {v}.end())");
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn units_from(v: &Vec<int>, off: int) -> Vec<int> {
     let mut out: Vec<int> = Vec::new();
     let mut i = off as usize;

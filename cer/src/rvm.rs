@@ -34,6 +34,12 @@ pub const PIC_MEGA: int = 2048;
 /// R_GET_METHOD's c at or below this: an mcache entry (MC_BASE - c)
 pub const MC_BASE: int = -100000;
 
+/// Entries of Vm.own_tab.
+const OWN_N: int = 1024;
+
+/// Ints in a function's row of Vm.ctab.
+pub const CT_W: usize = 8;
+
 impl Vm {
     /// Register x of the frame at bp: a slot, or a constant when negative.
     #[inline(always)]
@@ -402,10 +408,7 @@ impl Vm {
                 if self.protos[pi].lazy != 0 && !self.lazy_compile(pi) {
                     return false;
                 }
-                unpack_code(&mut self.protos[pi]);
-                let e = translate(&mut self.protos[pi], &mut self.rcode, &mut self.kvals, &mut self.rtab);
-                if !e.is_empty() {
-                    self.throw_type(e.as_str());
+                if !self.renter_translate(pi) {
                     return false;
                 }
             }
@@ -445,10 +448,7 @@ impl Vm {
                 if self.protos[pi].lazy != 0 && !self.lazy_compile(pi) {
                     continue 'frames;
                 }
-                unpack_code(&mut self.protos[pi]);
-                let e = translate(&mut self.protos[pi], &mut self.rcode, &mut self.kvals, &mut self.rtab);
-                if !e.is_empty() {
-                    self.throw_type(e.as_str());
+                if !self.renter_translate(pi) {
                     continue 'frames;
                 }
             }
@@ -1092,6 +1092,41 @@ impl Vm {
                             self.stack[(fpos + 1) as usize] = Val::Undef();
                         }
                         let fo = obj_of(val_at(&self.stack, fpos as usize));
+                        // a function whose call needs nothing special, in a
+                        // frame that fits the stack: all it takes is in its
+                        // row of ctab, without a look at its Proto
+                        if fo >= 0 && self.ob(fo).class == C_FUNCTION {
+                            let fp = self.ob(fo).func as usize;
+                            let ct = fp * CT_W;
+                            if ct < self.ctab.len() && i32_at(&self.ctab, ct) == 2 {
+                                let fsz = i32_at(&self.ctab, ct + 6) as int;
+                                if self.stack.len() >= (fpos + 2 + fsz) as usize {
+                                    self.renter_plain(fo, fp, fpos, argc as int, if w3 > 0 { bp + (w3 as int) - 1 } else { fpos });
+                                    fi = self.frames.len() - 1;
+                                    pi = fp;
+                                    bp = fpos + 2;
+                                    pc = i32_at(&self.ctab, ct + 5) as int;
+                                    want = (bp + fsz) as usize;
+                                    rb = i32_at(&self.ctab, ct + 7) as int;
+                                    cp = code_at(&self.rcode, rb);
+                                    if self.checking && self.frame_brk() {
+                                        return;
+                                    }
+                                    if self.jit_on && jit_at_call() {
+                                        // the callee's compiled code from its start
+                                        pc = self.jit_call_run(pi, rb, bp, fi, pc);
+                                        cp = code_at(&self.rcode, rb);
+                                        if pc < 0 {
+                                            if pc == -1 || (pc == -2 && !self.unwind(base)) {
+                                                return;
+                                            }
+                                            continue 'frames;
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         if fo >= 0 && self.ob(fo).class == C_FUNCTION {
                             let fp = self.ob(fo).func as usize;
                             let plain = !proto_at(&self.protos, fp).class_ctor;
@@ -1103,12 +1138,7 @@ impl Vm {
                                     self.frames[fi].mv_from = fpos;
                                     self.frames[fi].mv_to = dst;
                                 }
-                                let fsz = proto_at(&self.protos, fp).fsize;
-                                if proto_at(&self.protos, fp).rstate == 2 && self.stack.len() >= (fpos + 2 + fsz) as usize {
-                                    // renter's work for a plain function whose
-                                    // frame fits the stack as it is
-                                    self.renter_plain(fo, fp, fpos, argc as int, dst);
-                                } else if !self.renter(fo, fpos, (argc as int), if co { -1 } else { dst }) {
+                                if !self.renter(fo, fpos, (argc as int), if co { -1 } else { dst }) {
                                     continue 'frames;
                                 }
                                 // the callee runs in this loop
@@ -1255,8 +1285,9 @@ impl Vm {
                             pi = fc.proto as usize;
                             bp = fc.bp;
                             pc = fc.pc;
-                            want = (bp + proto_at(&self.protos, pi).fsize) as usize;
-                            rb = proto_at(&self.protos, pi).rbase;
+                            // (a frame of this loop is translated: it has a row)
+                            want = (bp + (i32_at(&self.ctab, pi * CT_W + 6) as int)) as usize;
+                            rb = i32_at(&self.ctab, pi * CT_W + 7) as int;
                             cp = code_at(&self.rcode, rb);
                             let to = if fr.ret >= 0 { fr.ret as usize } else { fpos };
                             // the caller's slot of f or a register of its frame
@@ -1934,8 +1965,28 @@ impl Vm {
                 self.stack[(bp + w1) as usize] = r;
                 return false;
             }
+            // a site that sees many shapes: the shared table of own slots
+            let osh = self.objs[o as usize].shape as int;
+            let ot = (((osh * 31 + atom) & (OWN_N - 1)) * 2) as usize;
+            if self.own_tab.len() > 0 && self.own_tab[ot + 1] == atom as i32 && ((self.own_tab[ot] as int) >> 16) == osh {
+                let nc = self.own_tab[ot];
+                self.rcode[site].c = nc;
+                if c >= 65536 {
+                    self.ic2_keep(site, c);
+                }
+                let r = self.objs[o as usize].get_slot(((nc as int) & 65535) as usize);
+                self.stack[(bp + w1) as usize] = r;
+                return false;
+            }
             let slot = self.ic_get(o, atom, (c as int), pi, pc + 1);
             self.rcode[site].c = self.protos[pi].code[pc as usize].c;
+            if slot >= 0 && self.rcode[site].c >= 65536 {
+                while (self.own_tab.len() as int) < OWN_N * 2 {
+                    self.own_tab.push(-1);
+                }
+                self.own_tab[ot] = self.rcode[site].c;
+                self.own_tab[ot + 1] = atom as i32;
+            }
             if slot >= 0 && c >= 65536 {
                 self.ic2_keep(site, c);
             }
@@ -3367,17 +3418,17 @@ impl Vm {
         self.new_array(items)
     }
 
-    /// renter for a function of rstate 2 (translated, nothing special to
+    /// renter for a function of rstate 2 (its row of ctab is set; translated, nothing special to
     /// set up) whose frame fits the stack: locals past the arguments
     /// cleared, this, env, the frame pushed.
     #[inline(always)]
     fn renter_plain(&mut self, fo: int, pi: usize, fpos: int, argc: int, ret: int) {
-        // (field by field: a block's `let p` is a counted pointer in C++)
-        let nparams = proto_at(&self.protos, pi).nparams;
-        let nslots = proto_at(&self.protos, pi).nslots;
-        let env_size = proto_at(&self.protos, pi).env_size;
-        let strict = proto_at(&self.protos, pi).strict;
-        let entry = proto_at(&self.protos, pi).rentry;
+        let ct = pi * CT_W;
+        let nparams = i32_at(&self.ctab, ct + 1) as int;
+        let nslots = i32_at(&self.ctab, ct + 2) as int;
+        let env_size = i32_at(&self.ctab, ct + 3) as int;
+        let strict = i32_at(&self.ctab, ct + 4) == 1;
+        let entry = i32_at(&self.ctab, ct + 5) as int;
         let bp = fpos + 2;
         let mut i = bp + if argc < nparams { argc } else { nparams };
         let upto = bp + nslots;
@@ -3517,6 +3568,17 @@ impl Vm {
         if !e.is_empty() {
             self.throw_type(e.as_str());
             return false;
+        }
+        let at = pi * CT_W;
+        while self.ctab.len() < at + CT_W {
+            self.ctab.push(0);
+        }
+        let p = proto_at(&self.protos, pi);
+        let row: [int; 8] = [p.rstate, p.nparams, p.nslots, p.env_size, if p.strict { 1 } else { 0 }, p.rentry, p.fsize, p.rbase];
+        let mut k: usize = 0;
+        while k < CT_W {
+            self.ctab[at + k] = row[k] as i32;
+            k += 1;
         }
         true
     }

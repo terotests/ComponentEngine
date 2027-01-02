@@ -103,6 +103,10 @@ pub struct Lexer {
     parens: Vec<bool>,
     /// the punctuators (puncts)
     puncts: Vec<String>,
+    /// per ASCII character, the punctuators that start with it: the first's
+    /// index + 1 (0 none), and per punctuator the next one's
+    punct_head: Vec<i32>,
+    punct_next: Vec<i32>,
     /// where a host's compile began (CErXes' lexer checks the stack from
     /// it; this one reads a substitution as text and does not recurse)
     pub sp0: int,
@@ -184,6 +188,24 @@ fn hex_val(c: int) -> int {
 /// Where the punctuators of one character start in `puncts`.
 const PUNCT_ONE: usize = 33;
 
+/// The ASCII characters [from, to) of `v` as text.
+#[ranger::target(cpp)]
+fn ascii_text(v: &Vec<i32>, from: int, to: int) -> String {
+    let r: String = ranger::native!(rust: String::new(), cpp: "std::string({v}.begin() + {from}, {v}.begin() + {to})");
+    r
+}
+
+#[ranger::target(rust, es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
+fn ascii_text(v: &Vec<i32>, from: int, to: int) -> String {
+    let mut s = String::new();
+    let mut i = from;
+    while i < to {
+        jsstr::push_cp(&mut s, v[i as usize] as int);
+        i += 1;
+    }
+    s
+}
+
 /// Punctuators, longest first so the scan takes the longest match.
 fn puncts() -> Vec<String> {
     let list = vec![
@@ -224,7 +246,8 @@ pub fn push_code_point(out: &mut String, cp: int) {
 
 impl Lexer {
     pub fn new(src: &str) -> Lexer {
-        let mut lx = Lexer { xs: Vec::new(), src: codes_of(src), pos: 0, line: 1, error: String::new(), regex_ok: true, kw: false, parens: Vec::new(), puncts: puncts(), sp0: 0, lean: false };
+        let mut lx = Lexer { xs: Vec::new(), src: codes_of(src), pos: 0, line: 1, error: String::new(), regex_ok: true, kw: false, parens: Vec::new(), puncts: puncts(), punct_head: Vec::new(), punct_next: Vec::new(), sp0: 0, lean: false };
+        lx.index_puncts();
         // a hashbang line at the very start is a comment
         if lx.src.len() >= 2 && lx.src[0] as int == b'#' as int && lx.src[1] as int == b'!' as int {
             while (lx.pos as usize) < lx.src.len() && lx.src[lx.pos as usize] as int != b'\n' as int && lx.src[lx.pos as usize] as int != b'\r' as int {
@@ -401,21 +424,44 @@ impl Lexer {
         let c2 = self.at(self.pos + 2);
         // most are one character, and the next one is none of these
         let more = c1 == b'=' as int || c1 == b'>' as int || c1 == b'<' as int || c1 == b'.' as int || c1 == b'*' as int || c1 == b'&' as int || c1 == b'|' as int || c1 == b'?' as int || c1 == b'+' as int || c1 == b'-' as int;
-        let mut k: usize = if more { 0 } else { PUNCT_ONE };
-        while k < self.puncts.len() {
-            let p = self.puncts[k].as_str();
-            if jsstr::byte_at(p, 0) == c {
+        if c >= 128 {
+            return -1;
+        }
+        let mut k = self.punct_head[c as usize] as int - 1;
+        while k >= 0 {
+            if more || k >= PUNCT_ONE as int {
+                let p = self.puncts[k as usize].as_str();
                 let n = jsstr::size(p);
                 // (punctuators are ASCII)
                 let ok = (n < 2 || jsstr::byte_at(p, 1) == c1) && (n < 3 || jsstr::byte_at(p, 2) == c2) && (n < 4 || jsstr::byte_at(p, 3) == self.at(self.pos + 3));
                 // `?.` followed by a digit is `?` and a number
                 if ok && !(n == 2 && c == b'?' as int && c1 == b'.' as int && is_digit(c2)) {
-                    return k as int;
+                    return k;
                 }
             }
-            k += 1;
+            k = self.punct_next[k as usize] as int - 1;
         }
         -1
+    }
+
+    /// punct_head and punct_next from `puncts`, in its order.
+    fn index_puncts(&mut self) {
+        let mut i: usize = 0;
+        while i < 128 {
+            self.punct_head.push(0);
+            i += 1;
+        }
+        i = 0;
+        while i < self.puncts.len() {
+            self.punct_next.push(0);
+            i += 1;
+        }
+        while i > 0 {
+            i -= 1;
+            let c = jsstr::byte_at(self.puncts[i].as_str(), 0) as usize;
+            self.punct_next[i] = self.punct_head[c];
+            self.punct_head[c] = (i + 1) as i32;
+        }
     }
 
     fn read_unicode_escape(&mut self) -> int {
@@ -456,7 +502,14 @@ impl Lexer {
     }
 
     fn read_ident(&mut self, escaped: &mut bool) -> String {
-        let mut s = String::new();
+        // most names are ASCII without an escape: one piece
+        let from = self.pos;
+        let mut to = from;
+        while self.at(to) < 128 && is_id_part(self.at(to)) {
+            to += 1;
+        }
+        let mut s = ascii_text(&self.src, from, to);
+        self.pos = to;
         loop {
             let c = self.cur();
             if c == b'\\' as int && self.at(self.pos + 1) == b'u' as int {

@@ -7073,7 +7073,13 @@ pub fn replace_plain_ok(pat: &str, rep: &str) -> bool {
     !pat.is_empty() && pat.is_ascii() && !rep.as_bytes().contains(&b'$')
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+pub fn replace_plain_ok(pat: &str, rep: &str) -> bool {
+    let r: bool = ranger::native!(rust: false, cpp: "!{pat}.empty() && r_ascii({pat}) && {rep}.find('$') == std::string::npos");
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn replace_plain_ok(_pat: &str, _rep: &str) -> bool {
     false
 }
@@ -7098,7 +7104,25 @@ pub fn replace_plain(s: &str, pat: &str, rep: &str, all: bool) -> String {
     out
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+pub fn replace_plain(s: &str, pat: &str, rep: &str, all: bool) -> String {
+    let r: String = ranger::native!(rust: String::new(), cpp: "r_replace_plain({s}, {pat}, {rep}, {all})", cpp_polyfill: r#"#include <string>
+static inline std::string r_replace_plain(const std::string& s, const std::string& pat, const std::string& rep, bool all) {
+  std::string out; size_t last = 0;
+  for (;;) {
+    size_t p = s.find(pat, last);
+    if (p == std::string::npos) { break; }
+    out.append(s, last, p - last); out.append(rep); last = p + pat.size();
+    if (!all) { break; }
+  }
+  out.append(s, last, std::string::npos);
+  return out;
+}
+"#);
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn replace_plain(_s: &str, _pat: &str, _rep: &str, _all: bool) -> String {
     String::new()
 }
@@ -7442,7 +7466,18 @@ pub fn json_plain(t: &str) -> bool {
     true
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+pub fn json_plain(t: &str) -> bool {
+    let r: bool = ranger::native!(rust: false, cpp: "r_json_plain({t})", cpp_polyfill: r#"#include <string>
+static inline bool r_json_plain(const std::string& t) {
+  for (unsigned char c : t) { if (c < 0x20 || c == '"' || c == '\\') { return false; } }
+  return true;
+}
+"#);
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn json_plain(t: &str) -> bool {
     for c in t.chars() {
         // a lone surrogate (C#): lone_unit

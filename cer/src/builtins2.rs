@@ -2671,7 +2671,18 @@ pub fn ascii_affix(s: &str, p: &str, end: bool) -> int {
     }
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+pub fn ascii_affix(s: &str, p: &str, end: bool) -> int {
+    let r: int = ranger::native!(rust: 0, cpp: "r_ascii_affix({s}, {p}, {end})", cpp_polyfill: r#"#include <string>
+static inline int r_ascii_affix(const std::string& s, const std::string& p, bool end) {
+  for (unsigned char c : p) { if (c >= 128) { return -1; } }
+  return p.size() <= s.size() && s.compare(end ? s.size() - p.size() : 0, p.size(), p) == 0;
+}
+"#);
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn ascii_affix(_s: &str, _p: &str, _end: bool) -> int {
     -1
 }
