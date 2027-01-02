@@ -22,6 +22,33 @@ pub struct TzWhen {
     pub secs: int,
 }
 
+/// names the 2024b database made links (as browsers resolve them), with
+/// their spelling and the zone they stand for; the host's zoneinfo may still
+/// keep them as zones of their own
+const LINKS_2024B: [(&str, &str); 11] = [
+    ("CET", "europe/brussels"),
+    ("CST6CDT", "america/chicago"),
+    ("EET", "europe/athens"),
+    ("EST", "america/panama"),
+    ("EST5EDT", "america/new_york"),
+    ("HST", "pacific/honolulu"),
+    ("MET", "europe/brussels"),
+    ("MST", "america/phoenix"),
+    ("MST7MDT", "america/denver"),
+    ("PST8PDT", "america/los_angeles"),
+    ("WET", "europe/lisbon"),
+];
+
+/// (spelling, lower-case name of the zone it stands for) of a 2024b link
+fn link_2024b(low: &str) -> Option<(String, String)> {
+    for (n, t) in LINKS_2024B.iter() {
+        if n.to_lowercase() == low {
+            return Some((String::from(*n), String::from(*t)));
+        }
+    }
+    None
+}
+
 impl TzWhen {
     pub fn new() -> TzWhen {
         TzWhen { kind: 0, m: 0, w: 0, d: 0, n: 0, secs: 7200 }
@@ -127,7 +154,11 @@ impl Tz {
             return 0;
         }
         self.load();
-        let key = format!(",{},", low);
+        let link = link_2024b(low.as_str());
+        let key = match &link {
+            Some((_, t)) => format!(",{},", t),
+            None => format!(",{},", low),
+        };
         let mut li: usize = 0;
         while li < self.keys.len() {
             if self.keys[li].contains(key.as_str()) {
@@ -150,8 +181,11 @@ impl Tz {
                 spelled = String::from(n);
             }
         }
+        if let Some((sp, _)) = &link {
+            spelled = sp.clone();
+        }
         // a link to UTC is UTC, as browsers resolve it
-        if line.starts_with("Etc/UTC,") {
+        if line.starts_with("Etc/UTC,") || line.starts_with("Etc/GMT,") {
             return 0;
         }
         let zi = self.zone_of_line[li];
@@ -184,7 +218,7 @@ impl Tz {
                 }
                 n.push(c);
             }
-            if n != "Etc/UTC" {
+            if n != "Etc/UTC" && n != "Etc/GMT" && link_2024b(n.to_lowercase().as_str()).is_none() {
                 out.push(n);
             }
         }
@@ -267,11 +301,14 @@ impl Tz {
             return String::from("UTC");
         }
         self.load();
-        let key = format!(",{},", low);
+        let key = match link_2024b(low.as_str()) {
+            Some((_, t)) => format!(",{},", t),
+            None => format!(",{},", low),
+        };
         for li in 0..self.keys.len() {
             if self.keys[li].contains(key.as_str()) {
                 let line = self.lines[li].clone();
-                if line.starts_with("Etc/UTC,") {
+                if line.starts_with("Etc/UTC,") || line.starts_with("Etc/GMT,") {
                     return String::from("UTC");
                 }
                 let mut n = String::new();

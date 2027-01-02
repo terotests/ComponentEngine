@@ -290,11 +290,7 @@ function calendarISOToDate(cal, d) {
 }
 function isoDateToFields(cal, d, type) {
   var c = calendarISOToDate(cal, d), f = {};
-  if (type !== 'month-day') {
-    if (calendarUsesEras(cal)) { f.era = c.era; f.eraYear = c.eraYear; }
-    f.year = c.year;
-  }
-  if (type !== 'month-day') f.month = c.month;
+  if (type !== 'month-day') f.year = c.year;
   f.monthCode = c.monthCode;
   if (type !== 'year-month') f.day = c.day;
   return f;
