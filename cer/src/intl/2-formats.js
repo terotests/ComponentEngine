@@ -1,4 +1,3 @@
-(function (hide, tag, isObject, create, defineProperty, toIntegerOrInfinity, DP, dateOk, intlTable, intlCollate, intlTz) {
 var LD = null;
 function ld() {
   if (LD) return LD;
@@ -24,35 +23,6 @@ function ld() {
 }
 var NARROW_CURRENCY = { USD: '$', EUR: '€', GBP: '£', JPY: '¥', CNY: '¥', KRW: '₩', INR: '₹', RUB: '₽', SEK: 'kr', NOK: 'kr', DKK: 'kr', ISK: 'kr', PLN: 'zł', CZK: 'Kč', HUF: 'Ft', TRY: '₺', UAH: '₴', ILS: '₪', THB: '฿', VND: '₫', BRL: 'R$', CAD: '$', AUD: '$', CHF: 'CHF' };
 var CURRENCY_DIGITS = { JPY: 0, KRW: 0, ISK: 0, VND: 0, CLP: 0, PYG: 0, UGX: 0, XAF: 0, XOF: 0, BHD: 3, KWD: 3, OMR: 3, JOD: 3, TND: 3 };
-function canonLocale(tag) {
-  if (typeof tag !== 'string' && !(isObject(tag) && typeof tag.toString === 'function')) throw new TypeError('Incorrect locale information provided');
-  var s = String(tag);
-  if (!/^[A-Za-z]{2,3}([-_][A-Za-z0-9]{1,8})*$/.test(s) && !/^[A-Za-z]{5,8}([-_][A-Za-z0-9]{1,8})*$/.test(s)) throw new RangeError('Incorrect locale information provided');
-  var parts = s.replace(/_/g, '-').split('-');
-  parts[0] = parts[0].toLowerCase();
-  var ext = false;
-  for (var i = 1; i < parts.length; i++) {
-    if (parts[i].length === 1) ext = true;
-    if (ext) parts[i] = parts[i].toLowerCase();
-    else if (parts[i].length === 2) parts[i] = parts[i].toUpperCase();
-    else if (parts[i].length === 4 && /^[A-Za-z]+$/.test(parts[i])) parts[i] = parts[i].charAt(0).toUpperCase() + parts[i].slice(1).toLowerCase();
-    else parts[i] = parts[i].toLowerCase();
-  }
-  return parts.join('-');
-}
-function localeList(locales) {
-  if (locales === undefined) return [];
-  if (typeof locales === 'string') return [canonLocale(locales)];
-  var out = [], o = Object(locales), n = toIntegerOrInfinity(o.length);
-  for (var i = 0; i < n; i++) if (i in o) { var c = canonLocale(o[i]); if (out.indexOf(c) < 0) out.push(c); }
-  return out;
-}
-// a tag without its extensions (-u-…, -x-…)
-function baseTag(tag) {
-  var parts = tag.split('-');
-  for (var i = 1; i < parts.length; i++) if (parts[i].length === 1) return parts.slice(0, i).join('-');
-  return tag;
-}
 // The row of the tables a tag reads: the tag itself ("en-GB", "pt-BR"),
 // language and region without the script, Traditional Chinese for zh-Hant,
 // Norwegian Bokmål for no, the language; -1 when none is carried.
@@ -90,8 +60,7 @@ function numOption(o, name, min, max, dflt) {
   if (v !== v || v < min || v > max) throw new RangeError(name + ' value is out of range.');
   return Math.floor(v);
 }
-function optionsObject(o) { return o === undefined ? create(null) : Object(o); }
-function supportedLocalesOf(locales, supports) { return localeList(locales).filter(supports || function (l) { return localeIndex(l) >= 0; }); }
+function supportedLocalesOf(locales, supports, options) { return filterLocales(supports || function (l) { return localeIndex(l) >= 0; }, locales, options); }
 function intlBrand(o, brand, what) { if (!isObject(o) || o.__intl !== brand) throw new TypeError('Method ' + what + ' called on incompatible receiver'); }
 function str22(loc, k) { return ld().num_strings[loc * 22 + k]; }
 function int5(loc, k) { return ld().num_ints[loc * 5 + k]; }
@@ -716,9 +685,10 @@ hide(ListFormat.prototype, 'formatToParts', function formatToParts(list) { intlB
 hide(ListFormat.prototype, 'resolvedOptions', function resolvedOptions() { var r = {}; for (var k in this.__o) r[k] = this.__o[k]; return r; });
 
 var Intl = {};
+hide(Intl, 'Locale', Locale);
 [['NumberFormat', NumberFormat], ['PluralRules', PluralRules], ['DateTimeFormat', DateTimeFormat], ['Collator', Collator], ['RelativeTimeFormat', RelativeTimeFormat], ['ListFormat', ListFormat]].forEach(function (e) {
   var supports = e[0] === 'Collator' ? collatorSupports : undefined;
-  hide(e[1], 'supportedLocalesOf', function supportedLocalesOf_(l) { return supportedLocalesOf(l, supports); });
+  hide(e[1], 'supportedLocalesOf', function supportedLocalesOf(l) { return filterLocales(supports || function (t) { return localeIndex(t) >= 0; }, l, arguments[1]); });
   tag(e[1].prototype, 'Intl.' + e[0]);
   hide(Intl, e[0], e[1]);
 });
@@ -765,4 +735,3 @@ return {
   collate: function (a, b, locales, options) { return new Collator(locales, options).compare(a, b); },
   dateLocale: dateLocale
 };
-})

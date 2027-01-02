@@ -7,6 +7,628 @@
 //! those and run it again.
 
 pub const INTL: &str = r###"(function (hide, tag, isObject, create, defineProperty, toIntegerOrInfinity, DP, dateOk, intlTable, intlCollate, intlTz) {
+
+// ---- locale identifiers (ECMA-402 §6.2, UTS #35 Annex C, Likely Subtags)
+// and Intl.Locale, over the CLDR tables of 1-data.js
+var SLOTS = new WeakMap();
+function slotsOf(o, brand, what) {
+  var s = isObject(o) ? SLOTS.get(o) : undefined;
+  if (!s || s.brand !== brand) throw new TypeError(what + ' called on incompatible receiver');
+  return s;
+}
+var GETTER_HOST = {};
+function getter(proto, name, fn) {
+  hide(GETTER_HOST, 'g', fn);
+  defineProperty(fn, 'name', { value: 'get ' + name, writable: false, enumerable: false, configurable: true });
+  defineProperty(proto, name, { get: fn, set: undefined, enumerable: false, configurable: true });
+}
+function coerceOptions(o) {
+  if (o === undefined) return create(null);
+  if (o === null) throw new TypeError('Cannot convert null to an options object');
+  return Object(o);
+}
+function optionsObject(o) { return coerceOptions(o); }
+function getOptionsObject(o) {
+  if (o === undefined) return create(null);
+  if (!isObject(o)) throw new TypeError('Options must be an object');
+  return o;
+}
+// GetOption: 'boolean', 'string' or 'number' values, allowed list, default
+function getOption(o, name, type, allowed, dflt) {
+  var v = o[name];
+  if (v === undefined) return dflt;
+  if (type === 'boolean') v = Boolean(v);
+  else if (type === 'number') { v = Number(v); if (v !== v) throw new RangeError(name + ' value is out of range.'); }
+  else v = String(v);
+  if (allowed && allowed.indexOf(v) < 0) throw new RangeError('Value ' + v + ' out of range for Intl options property ' + name);
+  return v;
+}
+
+var RE_L = /^([a-z]{2,3}|[a-z]{5,8})$/, RE_S = /^[a-z]{4}$/, RE_R = /^([a-z]{2}|[0-9]{3})$/;
+var RE_V = /^([a-z0-9]{5,8}|[0-9][a-z0-9]{3})$/, RE_38 = /^[a-z0-9]{3,8}$/;
+// a Unicode locale nonterminal "type": (3-8 alphanum) ("-" 3-8 alphanum)*
+var RE_TYPE = /^[A-Za-z0-9]{3,8}(-[A-Za-z0-9]{3,8})*$/;
+function title(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
+
+function parseLangId(p, i, r) {
+  if (i >= p.length || !RE_L.test(p[i])) return -1;
+  r.lang = p[i++]; r.script = ''; r.region = ''; r.variants = [];
+  if (i < p.length && RE_S.test(p[i])) r.script = title(p[i++]);
+  if (i < p.length && RE_R.test(p[i])) r.region = p[i++].toUpperCase();
+  while (i < p.length && RE_V.test(p[i])) {
+    if (r.variants.indexOf(p[i]) >= 0) return -1;
+    r.variants.push(p[i++]);
+  }
+  return i;
+}
+// IsStructurallyValidLanguageTag: the parts of a unicode_locale_id, or null
+function parseLocale(s) {
+  if (typeof s !== 'string' || /[^A-Za-z0-9-]/.test(s)) return null;
+  var p = s.toLowerCase().split('-'), r = {}, i = parseLangId(p, 0, r), seen = '';
+  if (i < 0) return null;
+  r.u = null; r.t = null; r.other = []; r.priv = '';
+  while (i < p.length && p[i].length === 1 && p[i] !== 'x') {
+    var c = p[i++];
+    if (seen.indexOf(c) >= 0) return null;
+    seen += c;
+    if (c === 'u') {
+      var u = { attrs: [], kw: [] };
+      while (i < p.length && RE_38.test(p[i])) u.attrs.push(p[i++]);
+      while (i < p.length && /^[a-z0-9][a-z]$/.test(p[i])) {
+        var k = p[i++], v = [];
+        while (i < p.length && RE_38.test(p[i])) v.push(p[i++]);
+        u.kw.push([k, v.join('-')]);
+      }
+      if (!u.attrs.length && !u.kw.length) return null;
+      r.u = u;
+    } else if (c === 't') {
+      var t = { lang: null, fields: [] };
+      if (i < p.length && RE_L.test(p[i])) { t.lang = {}; i = parseLangId(p, i, t.lang); if (i < 0) return null; }
+      while (i < p.length && /^[a-z][0-9]$/.test(p[i])) {
+        var k2 = p[i++], v2 = [];
+        while (i < p.length && RE_38.test(p[i])) v2.push(p[i++]);
+        if (!v2.length) return null;
+        t.fields.push([k2, v2.join('-')]);
+      }
+      if (!t.lang && !t.fields.length) return null;
+      r.t = t;
+    } else {
+      var o = [];
+      while (i < p.length && /^[a-z0-9]{2,8}$/.test(p[i])) o.push(p[i++]);
+      if (!o.length) return null;
+      r.other.push(c + '-' + o.join('-'));
+    }
+  }
+  if (i < p.length && p[i] === 'x') {
+    i++;
+    var x = [];
+    while (i < p.length && /^[a-z0-9]{1,8}$/.test(p[i])) x.push(p[i++]);
+    if (!x.length) return null;
+    r.priv = 'x-' + x.join('-');
+  }
+  return i === p.length ? r : null;
+}
+
+// ---- the alias rules, indexed by the first field each one names
+var AL = null;
+function idParts(s) {
+  var p = s.split('-'), r = { lang: p[0] === 'und' ? '' : p[0], script: '', region: '', variants: [] }, i = 1;
+  if (i < p.length && /^[A-Z][a-z]{3}$/.test(p[i])) r.script = p[i++];
+  if (i < p.length && /^([A-Z]{2}|[0-9]{3})$/.test(p[i])) r.region = p[i++];
+  while (i < p.length) r.variants.push(p[i++]);
+  return r;
+}
+function aliasData() {
+  if (AL) return AL;
+  var rules = [], idx = create(null), list = ALIAS_RULES.split(';');
+  for (var i = 0; i < list.length; i++) {
+    var kv = list[i].split('>'), t = idParts(kv[0]), reps = kv[1].split(' ').map(idParts);
+    rules.push({ t: t, reps: reps });
+    var key = t.lang ? 'L' + t.lang : t.region ? 'R' + t.region : t.script ? 'S' + t.script : 'V' + t.variants[0];
+    (idx[key] || (idx[key] = [])).push(i);
+  }
+  AL = { rules: rules, idx: idx };
+  return AL;
+}
+function ruleMatches(t, r, L) {
+  if (t.lang && t.lang !== L) return false;
+  if (t.script && t.script !== r.script) return false;
+  if (t.region && t.region !== r.region) return false;
+  for (var i = 0; i < t.variants.length; i++) if (r.variants.indexOf(t.variants[i]) < 0) return false;
+  return true;
+}
+function applyAliases(r) {
+  var d = aliasData();
+  for (var guard = 0; guard < 64; guard++) {
+    var L = r.lang === 'und' ? '' : r.lang, cand = [], a;
+    if (L && (a = d.idx['L' + L])) cand = cand.concat(a);
+    if (r.script && (a = d.idx['S' + r.script])) cand = cand.concat(a);
+    if (r.region && (a = d.idx['R' + r.region])) cand = cand.concat(a);
+    for (var v = 0; v < r.variants.length; v++) if ((a = d.idx['V' + r.variants[v]])) cand = cand.concat(a);
+    if (!cand.length) return;
+    cand.sort(function (x, y) { return x - y; });
+    var hit = null;
+    for (var c = 0; c < cand.length && !hit; c++) if (ruleMatches(d.rules[cand[c]].t, r, L)) hit = d.rules[cand[c]];
+    if (!hit) return;
+    var t = hit.t, rep = hit.reps[0];
+    if (t.lang) r.lang = rep.lang || 'und';
+    else if (!L && rep.lang) r.lang = rep.lang;
+    if (t.script) r.script = rep.script;
+    else if (!r.script && rep.script) r.script = rep.script;
+    if (t.region) {
+      var region = rep.region;
+      if (hit.reps.length > 1) {
+        // the territory exception: the likely region if it is one of them
+        var lk = addLikely({ lang: r.lang, script: r.script, region: '' });
+        if (lk) for (var k = 0; k < hit.reps.length; k++) if (hit.reps[k].region === lk.region) region = lk.region;
+      }
+      r.region = region;
+    } else if (!r.region && rep.region) r.region = rep.region;
+    if (t.variants.length) {
+      r.variants = r.variants.filter(function (x) { return t.variants.indexOf(x) < 0; });
+      for (var w = 0; w < rep.variants.length; w++) if (r.variants.indexOf(rep.variants[w]) < 0) r.variants.push(rep.variants[w]);
+    } else if (!r.variants.length && rep.variants.length) r.variants = rep.variants.slice();
+    r.variants.sort();
+  }
+}
+
+// ---- Likely Subtags
+var LK = null;
+function likelyMap() {
+  if (LK) return LK;
+  var m = create(null), ends = LIKELY_ENDS.split(','), list = LIKELY.split(';');
+  for (var i = 0; i < list.length; i++) {
+    var kv = list[i].split('>'), to = kv[1], c = to.indexOf(':'), lang = c < 0 ? kv[0].split('-')[0] : to.slice(0, c);
+    m[kv[0]] = lang + '-' + ends[parseInt(c < 0 ? to : to.slice(c + 1), 36)];
+  }
+  LK = m;
+  return m;
+}
+// {lang, script, region} filled in, or null when the table has nothing
+function addLikely(r) {
+  var L = r.lang || 'und', S = r.script === 'Zzzz' ? '' : r.script, R = r.region === 'ZZ' ? '' : r.region;
+  if (L !== 'und' && S && R) return { lang: L, script: S, region: R };
+  var m = likelyMap(), keys = [];
+  if (S && R) keys.push(L + '-' + S + '-' + R);
+  if (S) keys.push(L + '-' + S);
+  if (R) keys.push(L + '-' + R);
+  keys.push(L);
+  for (var i = 0; i < keys.length; i++) {
+    var hit = m[keys[i]];
+    if (hit) {
+      var p = hit.split('-');
+      return { lang: L !== 'und' ? L : p[0], script: S || p[1], region: R || p[2] };
+    }
+  }
+  return null;
+}
+function removeLikely(r) {
+  var max = addLikely(r);
+  if (!max) return null;
+  var trials = [{ lang: max.lang, script: '', region: '' }, { lang: max.lang, script: '', region: max.region }, { lang: max.lang, script: max.script, region: '' }];
+  for (var i = 0; i < trials.length; i++) {
+    var x = addLikely(trials[i]);
+    if (x && x.lang === max.lang && x.script === max.script && x.region === max.region) return trials[i];
+  }
+  return max;
+}
+
+// ---- canonical form
+function valueAliases(table) {
+  var m = create(null), keys = table ? table.split(';') : [];
+  for (var i = 0; i < keys.length; i++) {
+    var c = keys[i].indexOf(':'), k = keys[i].slice(0, c), pairs = keys[i].slice(c + 1).split(','), o = m[k] = create(null);
+    for (var j = 0; j < pairs.length; j++) { var kv = pairs[j].split('>'); o[kv[0]] = kv[1]; }
+  }
+  return m;
+}
+var UVA = null, TVA = null, SDA = null;
+function uValueCanon(k, v) {
+  if (!UVA) { UVA = valueAliases(U_VALUE_ALIAS); TVA = valueAliases(T_VALUE_ALIAS); SDA = valueAliases('x:' + SUBDIVISION_ALIAS.split(';').join(',')).x; }
+  if (v === 'true') return '';
+  var a = UVA[k];
+  if (a && a[v] !== undefined) v = a[v];
+  if ((k === 'rg' || k === 'sd') && SDA[v] !== undefined) {
+    v = SDA[v].toLowerCase();
+    if (v.length === 2) v += 'zzzz';
+  }
+  return v === 'true' ? '' : v;
+}
+function tValueCanon(k, v) {
+  uValueCanon('', '');
+  var a = TVA[k];
+  return a && a[v] !== undefined ? a[v] : v;
+}
+function byKey(x, y) { return x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0; }
+function canonU(u) {
+  var attrs = [], kw = [], seen = create(null);
+  for (var i = 0; i < u.attrs.length; i++) if (attrs.indexOf(u.attrs[i]) < 0) attrs.push(u.attrs[i]);
+  for (var j = 0; j < u.kw.length; j++) {
+    var k = u.kw[j][0];
+    if (seen[k]) continue;
+    seen[k] = true;
+    kw.push([k, uValueCanon(k, u.kw[j][1])]);
+  }
+  attrs.sort();
+  kw.sort(byKey);
+  u.attrs = attrs;
+  u.kw = kw;
+}
+function canonRec(r) {
+  applyAliases(r);
+  r.variants.sort();
+  if (r.u) canonU(r.u);
+  if (r.t) {
+    if (r.t.lang) { applyAliases(r.t.lang); r.t.lang.variants.sort(); }
+    for (var i = 0; i < r.t.fields.length; i++) r.t.fields[i][1] = tValueCanon(r.t.fields[i][0], r.t.fields[i][1]);
+    r.t.fields.sort(byKey);
+  }
+  r.other.sort();
+  return r;
+}
+function langIdStr(r) {
+  var s = r.lang;
+  if (r.script) s += '-' + r.script;
+  if (r.region) s += '-' + r.region;
+  for (var i = 0; i < r.variants.length; i++) s += '-' + r.variants[i];
+  return s;
+}
+function uStr(u) {
+  var s = 'u';
+  for (var i = 0; i < u.attrs.length; i++) s += '-' + u.attrs[i];
+  for (var j = 0; j < u.kw.length; j++) s += '-' + u.kw[j][0] + (u.kw[j][1] ? '-' + u.kw[j][1] : '');
+  return s;
+}
+function extStr(r) {
+  var ex = r.other.slice();
+  if (r.t) {
+    var s = 't';
+    if (r.t.lang) s += '-' + langIdStr(r.t.lang).toLowerCase();
+    for (var i = 0; i < r.t.fields.length; i++) s += '-' + r.t.fields[i][0] + '-' + r.t.fields[i][1];
+    ex.push(s);
+  }
+  if (r.u && (r.u.attrs.length || r.u.kw.length)) ex.push(uStr(r.u));
+  ex.sort();
+  var out = '';
+  for (var e = 0; e < ex.length; e++) out += '-' + ex[e];
+  if (r.priv) out += '-' + r.priv;
+  return out;
+}
+function localeStr(r) { return langIdStr(r) + extStr(r); }
+function canonTag(s) {
+  var r = parseLocale(s);
+  if (!r) throw new RangeError('Incorrect locale information provided');
+  return localeStr(canonRec(r));
+}
+var CANON_CACHE = create(null), CANON_COUNT = 0;
+function canonLocale(tag) {
+  if (typeof tag !== 'string') {
+    if (!isObject(tag)) throw new TypeError('Language ID should be string or object.');
+    var ls = SLOTS.get(tag);
+    if (ls && ls.brand === 'Locale') return ls.locale;
+    tag = String(tag);
+  }
+  var c = CANON_CACHE[tag];
+  if (c !== undefined) return c;
+  c = canonTag(tag);
+  if (++CANON_COUNT > 256) { CANON_CACHE = create(null); CANON_COUNT = 1; }
+  CANON_CACHE[tag] = c;
+  return c;
+}
+// CanonicalizeLocaleList
+function localeList(locales) {
+  if (locales === undefined) return [];
+  if (locales === null) throw new TypeError('Cannot convert null to a locale list');
+  var out = [], o, n;
+  if (typeof locales === 'string' || (isObject(locales) && SLOTS.get(locales) && SLOTS.get(locales).brand === 'Locale')) {
+    o = [locales];
+    n = 1;
+  } else {
+    o = Object(locales);
+    n = toIntegerOrInfinity(o.length);
+    if (n > 9007199254740991) n = 9007199254740991;
+  }
+  for (var i = 0; i < n; i++) {
+    if (!(i in o)) continue;
+    var v = o[i];
+    if (typeof v !== 'string' && !isObject(v)) throw new TypeError('Language ID should be string or object.');
+    var c = canonLocale(v), dup = false;
+    for (var j = 0; j < out.length; j++) if (out[j] === c) dup = true;
+    if (!dup) defineProperty(out, out.length, { value: c, writable: true, enumerable: true, configurable: true });
+  }
+  return out;
+}
+// the -u- keywords of a canonical tag, as a map
+function uKeywords(tag) {
+  var i = tag.indexOf('-u-');
+  var m = create(null);
+  if (i < 0) return m;
+  var r = parseLocale(tag);
+  if (r && r.u) for (var j = 0; j < r.u.kw.length; j++) m[r.u.kw[j][0]] = r.u.kw[j][1];
+  return m;
+}
+
+// ---- Intl.Locale
+var LOCALE_KEYS = ['ca', 'co', 'fw', 'hc', 'kf', 'kn', 'nu'];
+var WEEKDAYS = { mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6, sun: 7 };
+function weekdayToString(fw) {
+  var m = { '0': 'sun', '1': 'mon', '2': 'tue', '3': 'wed', '4': 'thu', '5': 'fri', '6': 'sat', '7': 'sun' };
+  return m[fw] !== undefined ? m[fw] : fw;
+}
+function asciiTest(re, v) { return !/[^A-Za-z0-9-]/.test(v) && re.test(v.toLowerCase()); }
+function Locale(tagArg) {
+  var options = arguments[1];
+  if (new.target === undefined) throw new TypeError("Constructor Intl.Locale requires 'new'");
+  var proto = new.target.prototype;
+  if (!isObject(proto)) proto = LocaleP;
+  if (typeof tagArg !== 'string' && !isObject(tagArg)) throw new TypeError('First argument to Intl.Locale constructor can\'t be empty or missing');
+  var ts = isObject(tagArg) ? SLOTS.get(tagArg) : undefined;
+  var tag = ts && ts.brand === 'Locale' ? ts.locale : String(tagArg);
+  options = coerceOptions(options);
+  var r = parseLocale(tag);
+  if (!r) throw new RangeError('Incorrect locale information provided');
+  canonRec(r);
+  // UpdateLanguageId
+  var lang = getOption(options, 'language', 'string', null, r.lang);
+  if (!asciiTest(RE_L, lang)) throw new RangeError('Incorrect language subtag: ' + lang);
+  var script = getOption(options, 'script', 'string', null, r.script || undefined);
+  if (script !== undefined && !asciiTest(RE_S, script)) throw new RangeError('Incorrect script subtag: ' + script);
+  var region = getOption(options, 'region', 'string', null, r.region || undefined);
+  if (region !== undefined && !asciiTest(RE_R, region)) throw new RangeError('Incorrect region subtag: ' + region);
+  var variants = getOption(options, 'variants', 'string', null, r.variants.length ? r.variants.join('-') : undefined);
+  if (variants !== undefined) {
+    if (variants === '') throw new RangeError('Incorrect variants: ');
+    var vs = variants.toLowerCase().split('-');
+    for (var i = 0; i < vs.length; i++) {
+      if (!asciiTest(RE_V, vs[i])) throw new RangeError('Incorrect variant subtag: ' + vs[i]);
+      for (var j = 0; j < i; j++) if (vs[j] === vs[i]) throw new RangeError('Duplicate variant subtag: ' + vs[i]);
+    }
+  }
+  var newTag = lang + (script !== undefined ? '-' + script : '') + (region !== undefined ? '-' + region : '') + (variants !== undefined ? '-' + variants : '') + extStr(r);
+  r = parseLocale(newTag);
+  if (!r) throw new RangeError('Incorrect locale information provided');
+  canonRec(r);
+  var opt = create(null);
+  var ca = getOption(options, 'calendar', 'string', null, undefined);
+  if (ca !== undefined && !RE_TYPE.test(ca)) throw new RangeError('Incorrect calendar: ' + ca);
+  opt.ca = ca;
+  var co = getOption(options, 'collation', 'string', null, undefined);
+  if (co !== undefined && !RE_TYPE.test(co)) throw new RangeError('Incorrect collation: ' + co);
+  opt.co = co;
+  var fw = getOption(options, 'firstDayOfWeek', 'string', null, undefined);
+  if (fw !== undefined) {
+    fw = weekdayToString(fw);
+    if (!RE_TYPE.test(fw)) throw new RangeError('Incorrect firstDayOfWeek: ' + fw);
+  }
+  opt.fw = fw;
+  opt.hc = getOption(options, 'hourCycle', 'string', ['h11', 'h12', 'h23', 'h24'], undefined);
+  opt.kf = getOption(options, 'caseFirst', 'string', ['upper', 'lower', 'false'], undefined);
+  var kn = getOption(options, 'numeric', 'boolean', null, undefined);
+  opt.kn = kn === undefined ? undefined : String(kn);
+  var nu = getOption(options, 'numberingSystem', 'string', null, undefined);
+  if (nu !== undefined && !RE_TYPE.test(nu)) throw new RangeError('Incorrect numberingSystem: ' + nu);
+  opt.nu = nu;
+  // MakeLocaleRecord
+  var u = r.u || { attrs: [], kw: [] };
+  for (var k = 0; k < LOCALE_KEYS.length; k++) {
+    var key = LOCALE_KEYS[k], ov = opt[key];
+    if (ov === undefined) continue;
+    ov = ov.toLowerCase();
+    var found = false;
+    for (var e = 0; e < u.kw.length; e++) if (u.kw[e][0] === key) { u.kw[e][1] = ov; found = true; }
+    if (!found) u.kw.push([key, ov]);
+  }
+  canonU(u);
+  r.u = u;
+  var s = { brand: 'Locale', locale: localeStr(r), rec: r };
+  for (var q = 0; q < u.kw.length; q++) if (LOCALE_KEYS.indexOf(u.kw[q][0]) >= 0) s[u.kw[q][0]] = u.kw[q][1];
+  var o = create(proto);
+  SLOTS.set(o, s);
+  return o;
+}
+var LocaleP = Locale.prototype;
+defineProperty(Locale, 'prototype', { writable: false, enumerable: false, configurable: false });
+function locSlots(o, what) { return slotsOf(o, 'Locale', 'Intl.Locale.prototype.' + what); }
+function newLocale(tag) { return new Locale(tag); }
+function withBase(s, base) {
+  var r = s.rec, c = { lang: base.lang, script: base.script, region: base.region, variants: r.variants, u: r.u, t: r.t, other: r.other, priv: r.priv };
+  return localeStr(c);
+}
+hide(LocaleP, 'maximize', function maximize() {
+  var s = locSlots(this, 'maximize'), m = addLikely(s.rec);
+  return newLocale(m ? withBase(s, m) : s.locale);
+});
+hide(LocaleP, 'minimize', function minimize() {
+  var s = locSlots(this, 'minimize'), m = removeLikely(s.rec);
+  return newLocale(m ? withBase(s, m) : s.locale);
+});
+hide(LocaleP, 'toString', function toString() { return locSlots(this, 'toString').locale; });
+getter(LocaleP, 'baseName', function () { return langIdStr(locSlots(this, 'baseName').rec); });
+getter(LocaleP, 'calendar', function () { return locSlots(this, 'calendar').ca; });
+getter(LocaleP, 'caseFirst', function () { return locSlots(this, 'caseFirst').kf; });
+getter(LocaleP, 'collation', function () { return locSlots(this, 'collation').co; });
+getter(LocaleP, 'firstDayOfWeek', function () { return locSlots(this, 'firstDayOfWeek').fw; });
+getter(LocaleP, 'hourCycle', function () { return locSlots(this, 'hourCycle').hc; });
+getter(LocaleP, 'numeric', function () { var kn = locSlots(this, 'numeric').kn; return kn === '' || kn === 'true'; });
+getter(LocaleP, 'numberingSystem', function () { return locSlots(this, 'numberingSystem').nu; });
+getter(LocaleP, 'language', function () { return locSlots(this, 'language').rec.lang; });
+getter(LocaleP, 'script', function () { return locSlots(this, 'script').rec.script || undefined; });
+getter(LocaleP, 'region', function () { return locSlots(this, 'region').rec.region || undefined; });
+getter(LocaleP, 'variants', function () { var v = locSlots(this, 'variants').rec.variants; return v.length ? v.join('-') : undefined; });
+tag(LocaleP, 'Intl.Locale');
+
+function keyedTable(src) {
+  var m = create(null), list = src ? src.split(';') : [];
+  for (var i = 0; i < list.length; i++) { var c = list[i].indexOf(':'); m[list[i].slice(0, c)] = list[i].slice(c + 1); }
+  return m;
+}
+var INFO = null;
+function info() {
+  if (INFO) return INFO;
+  var w = WEEK_DATA.split(';').map(function (part) { return keyedTable(part.split(',').join(';')); });
+  INFO = { cal: keyedTable(CAL_PREF), time: keyedTable(TIME_DATA), first: w[0], wkStart: w[1], wkEnd: w[2], minDays: w[3],
+    tz: keyedTable(TZ_BY_REGION), nums: keyedTable(NUMBERING), colls: keyedTable(COLLATIONS), rtl: RTL_SCRIPTS.split(',').concat(['Aran']), ltr: LTR_SCRIPTS.split(',') };
+  return INFO;
+}
+// RegionPreference: rg override, region subtag, sd subdivision, likely region, 001
+function regionOf(s, table) {
+  var kw = uKeywords(s.locale);
+  if (kw.rg && /^[a-z]{2}zzzz$/.test(kw.rg)) {
+    var rg = kw.rg.slice(0, 2).toUpperCase();
+    if (!table || table[rg] !== undefined) return rg;
+  }
+  if (s.rec.region) return s.rec.region;
+  if (kw.sd && /^[a-z]{2}/.test(kw.sd)) return kw.sd.slice(0, 2).toUpperCase();
+  var lk = addLikely({ lang: s.rec.lang, script: s.rec.script, region: '' });
+  return lk ? lk.region : '001';
+}
+function listOf(a) {
+  var out = [];
+  for (var i = 0; i < a.length; i++) defineProperty(out, i, { value: a[i], writable: true, enumerable: true, configurable: true });
+  return out;
+}
+hide(LocaleP, 'getCalendars', function getCalendars() {
+  var s = locSlots(this, 'getCalendars');
+  if (s.ca !== undefined) return listOf([s.ca]);
+  var t = info().cal, r = regionOf(s, t);
+  return listOf((t[r] !== undefined ? t[r] : t['001']).split(','));
+});
+hide(LocaleP, 'getCollations', function getCollations() {
+  var s = locSlots(this, 'getCollations');
+  if (s.co !== undefined) return listOf([s.co]);
+  var c = info().colls[s.rec.lang];
+  return listOf((c || 'emoji,eor').split(','));
+});
+hide(LocaleP, 'getHourCycles', function getHourCycles() {
+  var s = locSlots(this, 'getHourCycles');
+  if (s.hc !== undefined) return listOf([s.hc]);
+  var t = info().time, r = regionOf(s, t), c = t[s.rec.lang + '-' + r];
+  if (c === undefined) c = t[r];
+  if (c === undefined) c = t['001'];
+  return listOf([{ h: 'h12', H: 'h23', K: 'h11', k: 'h24' }[c.charAt(0)]]);
+});
+hide(LocaleP, 'getNumberingSystems', function getNumberingSystems() {
+  var s = locSlots(this, 'getNumberingSystems');
+  if (s.nu !== undefined) return listOf([s.nu]);
+  var t = info().nums, p = langIdStr(s.rec).split('-');
+  for (var n = p.length; n > 0; n--) {
+    var v = t[p.slice(0, n).join('-')];
+    if (v !== undefined) return listOf(v.split(','));
+  }
+  return listOf(['latn']);
+});
+hide(LocaleP, 'getTimeZones', function getTimeZones() {
+  var s = locSlots(this, 'getTimeZones');
+  if (!s.rec.region) return undefined;
+  var z = info().tz[s.rec.region];
+  return listOf(z ? z.split(',') : []);
+});
+hide(LocaleP, 'getTextInfo', function getTextInfo() {
+  var s = locSlots(this, 'getTextInfo'), sc = s.rec.script;
+  if (!sc) {
+    var lk = addLikely({ lang: s.rec.lang, script: '', region: s.rec.region });
+    sc = lk ? lk.script : '';
+  }
+  var o = {};
+  o.direction = info().rtl.indexOf(sc) >= 0 ? 'rtl' : info().ltr.indexOf(sc) >= 0 ? 'ltr' : undefined;
+  return o;
+});
+hide(LocaleP, 'getWeekInfo', function getWeekInfo() {
+  var s = locSlots(this, 'getWeekInfo'), d = info(), r = regionOf(s, d.first);
+  var pick = function (t) { return Number(t[r] !== undefined ? t[r] : t['001']); };
+  var first = s.fw && WEEKDAYS[s.fw] ? WEEKDAYS[s.fw] : pick(d.first);
+  var a = pick(d.wkStart), b = pick(d.wkEnd), we = [a];
+  while (a !== b) { a = a % 7 + 1; we.push(a); }
+  we.sort();
+  var o = {};
+  o.firstDay = first;
+  o.weekend = listOf(we);
+  return o;
+});
+
+// ---- locale negotiation (ECMA-402 §9.2)
+var DEFAULT_LOCALE = 'en-US';
+function baseTag(tag) {
+  var parts = tag.split('-');
+  for (var i = 1; i < parts.length; i++) if (parts[i].length === 1) return parts.slice(0, i).join('-');
+  return tag;
+}
+// BestAvailableLocale: the tag or its longest available prefix
+function bestAvailable(has, tag) {
+  var c = tag;
+  for (;;) {
+    if (has(c)) return c;
+    var pos = c.lastIndexOf('-');
+    if (pos < 0) return undefined;
+    if (pos >= 2 && c.charAt(pos - 2) === '-') pos -= 2;
+    c = c.slice(0, pos);
+  }
+}
+// LookupMatchingLocaleByPrefix / ResolveLocale's matching step
+function matchLocale(has, requested) {
+  for (var i = 0; i < requested.length; i++) {
+    var b = baseTag(requested[i]), a = bestAvailable(has, b);
+    if (a !== undefined) return { locale: a, ext: requested[i].slice(b.length) };
+  }
+  return { locale: DEFAULT_LOCALE, ext: '' };
+}
+// ResolveLocale: relevant -u- keys from the request, checked against
+// allowed(key, locale) → list of values (first is the default), and options
+function resolveLocale(has, locales, options, keys, allowed) {
+  var requested = localeList(locales);
+  var m = matchLocale(has, requested), kw = create(null);
+  if (m.ext) {
+    var r = parseLocale('und' + m.ext);
+    if (r && r.u) for (var i = 0; i < r.u.kw.length; i++) if (kw[r.u.kw[i][0]] === undefined) kw[r.u.kw[i][0]] = r.u.kw[i][1];
+  }
+  var result = { dataLocale: m.locale }, supported = [];
+  for (var k = 0; k < keys.length; k++) {
+    var key = keys[k], list = allowed(key, m.locale), value = list[0], sup = '';
+    if (kw[key] !== undefined) {
+      var rv = kw[key];
+      if (rv !== '') { if (list.indexOf(rv) >= 0) { value = rv; sup = key + '-' + rv; } }
+      else if (list.indexOf('true') >= 0) { value = 'true'; sup = key; }
+    }
+    var ov = options ? options[key] : undefined;
+    if (ov !== undefined) {
+      if (list.indexOf(ov) >= 0 && ov !== value) { value = ov; sup = ''; }
+    }
+    if (sup) supported.push(sup);
+    result[key] = value;
+  }
+  var loc = m.locale;
+  if (supported.length) loc = canonTag(loc + '-u-' + supported.join('-'));
+  result.locale = loc;
+  return result;
+}
+function filterLocales(has, locales, options) {
+  var requested = localeList(locales);
+  options = coerceOptions(options);
+  getOption(options, 'localeMatcher', 'string', ['lookup', 'best fit'], 'best fit');
+  var out = [];
+  for (var i = 0; i < requested.length; i++) if (bestAvailable(has, baseTag(requested[i])) !== undefined) defineProperty(out, out.length, { value: requested[i], writable: true, enumerable: true, configurable: true });
+  return out;
+}
+
+// GENERATED by cer/tools/gen-intl-locale.cjs from CLDR 49.1.0 (cldr-core,
+// cldr-bcp47): the alias rules of UTS #35 Annex C in their processing order,
+// Likely Subtags, and the aliases of -u- and -t- keyword values.
+var CLDR_VERSION = '49.1.0';
+var ALIAS_RULES = 'sgn-BR>bzs;sgn-CO>csn;sgn-DE>gsg;sgn-DK>dsl;sgn-ES>ssp;sgn-FR>fsl;sgn-GB>bfi;sgn-GR>gss;sgn-IE>isg;sgn-IT>ise;sgn-JP>jsl;sgn-MX>mfs;sgn-NI>ncs;sgn-NL>dse;sgn-NO>nsi;sgn-PT>psr;sgn-SE>swl;sgn-US>ase;sgn-ZA>sfs;aa-saaho>ssy;art-lojban>jbo;cel-gaulish>xtg;hy-arevmda>hyw;no-bokmal>nb;no-nynorsk>nn;zh-guoyu>zh;zh-hakka>hak;zh-xiang>hsn;und-hepburn-heploc>und-alalc97;aam>aas;aar>aa;abk>ab;adp>dz;afr>af;agp>apf;ais>ami;ajp>apc;ajt>aeb;aju>jrb;aka>ak;alb>sq;als>sq;amh>am;ara>ar;arb>ar;arg>an;arm>hy;asd>snz;asm>as;aue>ktz;ava>av;ave>ae;aym>ay;ayr>ay;ayx>nun;aze>az;azj>az;bak>ba;bam>bm;baq>eu;baz>nvo;bcc>bal;bcl>bik;bel>be;ben>bn;bgm>bcg;bh>bho;bhk>fbl;bic>bir;bih>bho;bis>bi;bjd>drl;bjq>bzc;bkb>ebk;blg>iba;bod>bo;bos>bs;bre>br;btb>beb;bul>bg;bur>my;bxk>luy;bxr>bua;cat>ca;ccq>rki;ces>cs;cha>ch;che>ce;chi>zh;chu>cu;chv>cv;cjr>mom;cka>cmr;cld>syr;cls>sa;cmk>xch;cmn>zh;cnr>sr-ME;cor>kw;cos>co;coy>pij;cqu>quh;cre>cr;cwd>cr;cym>cy;cze>cs;daf>dnj;dan>da;dap>njz;dek>sqm;deu>de;dgo>doi;dhd>mwr;dik>din;diq>zza;dit>dif;div>dv;djl>dze;dkl>aqd;drh>mn;drr>kzk;drw>fa-AF;dud>uth;duj>dwu;dut>nl;dwl>dbt;dzo>dz;ekk>et;ell>el;elp>amq;emk>man;eng>en;epo>eo;esk>ik;est>et;eus>eu;ewe>ee;fao>fo;fas>fa;fij>fj;fin>fi;fra>fr;fre>fr;fry>fy;fuc>ff;ful>ff;gav>dev;gaz>om;gbc>wny;gbo>grb;geo>ka;ger>de;gfx>vaj;ggn>gvr;ggo>esg;ggr>gtu;gio>aou;gla>gd;gle>ga;glg>gl;gli>kzk;glv>gv;gno>gon;gom>kok;gre>el;grn>gn;gti>nyc;gug>gn;guj>gu;guv>duz;gya>gba;hat>ht;hau>ha;hbs>sr-Latn;hdn>hai;hea>hmn;heb>he;her>hz;him>srx;hin>hi;hmo>ho;hrr>jal;hrv>hr;hun>hu;hye>hy;ibi>opa;ibo>ig;ice>is;ido>io;iii>ii;ike>iu;iku>iu;ile>ie;ill>ilm;ilw>gal;in>id;ina>ia;ind>id;ipk>ik;isl>is;ita>it;iw>he;izi>eza;jar>jgk;jav>jv;jeg>oyb;ji>yi;jpn>ja;jw>jv;kal>kl;kan>kn;kas>ks;kat>ka;kau>kr;kaz>kk;kdv>zkd;kgc>tdf;kgd>ncq;kgh>kml;kgm>plu;khk>mn;khm>km;kik>ki;kin>rw;kir>ky;kmr>ku;knc>kr;kng>kg;koj>kwv;kom>kv;kon>kg;kor>ko;kpp>jkm;kpv>kv;krm>bmf;ktr>dtp;kua>kj;kur>ku;kvs>gdj;kwq>yam;kxe>tvd;kxl>kru;kzh>dgl;kzj>dtp;kzt>dtp;lak>ksp;lao>lo;lat>la;lav>lv;lbk>bnc;leg>enl;lii>raq;lim>li;lin>ln;lit>lt;llo>ngt;lmm>rmx;ltz>lb;lub>lu;lug>lg;lvs>lv;mac>mk;mah>mh;mal>ml;mao>mi;mar>mr;may>ms;meg>cir;mgx>jbk;mhr>chm;mkd>mk;mlg>mg;mlt>mt;mnt>wnn;mo>ro;mof>xnt;mol>ro;mon>mn;mrd>mgp;mri>mi;msa>ms;mst>mry;mup>raj;mwd>dmw;mwj>vaj;mya>my;myd>aog;myt>mry;nad>xny;nau>na;nav>nv;nbf>nru;nbl>nr;nbx>gll;ncp>kdz;nde>nd;ndo>ng;nep>ne;nld>nl;nln>azd;nlr>nrk;nno>nn;nns>nbr;nnx>ngv;nob>nb;nom>cbr;noo>dtd;nor>no;npi>ne;nte>eko;nts>pij;nxu>bpp;nya>ny;oci>oc;ojg>oj;oji>oj;ori>or;orm>om;ory>or;oss>os;oun>vaj;pan>pa;pat>kxr;pbu>ps;pcr>adx;per>fa;pes>fa;pli>pi;plt>mg;pmc>huw;pmk>crr;pmu>phr;pnb>lah;pol>pl;por>pt;ppa>bfy;ppr>lcq;prp>gu;prs>fa-AF;pry>prt;pus>ps;puz>pub;que>qu;quz>qu;rmr>emx;rmy>rom;roh>rm;ron>ro;rum>ro;run>rn;rus>ru;sag>sg;san>sa;sap>aqt;sca>hle;scc>sr;scr>hr;sgl>isk;sh>sr-Latn;shl>mrh;sin>si;skk>oyb;slk>sk;slo>sk;slv>sl;smd>kmb;sme>se;smo>sm;sna>sn;snb>iba;snd>sd;som>so;sot>st;spa>es;spy>kln;sqi>sq;src>sc;srd>sc;srp>sr;ssw>ss;sul>sgd;sum>ulw;sun>su;swa>sw;swc>sw-CD;swe>sv;swh>sw;szd>umi;tah>ty;tam>ta;tat>tt;tdu>dtp;tel>te;tgg>bjp;tgk>tg;tgl>fil;tha>th;thc>tpo;thw>ola;thx>oyb;tib>bo;tid>itd;tie>ras;tir>ti;tkk>twm;tl>fil;tlw>weo;tmk>tdg;tmp>tyj;tne>kak;tnf>fa-AF;ton>to;tpw>tpn;tsf>taj;tsn>tn;tso>ts;ttq>tmh;tuk>tk;tur>tr;tw>ak;twi>ak;uig>ug;ukr>uk;umu>del;unp>wro;uok>ema;urd>ur;uzb>uz;uzn>uz;ven>ve;vie>vi;vol>vo;wel>cy;wgw>wgb;wit>nol;wiw>nwo;wln>wa;wol>wo;xba>cax;xho>xh;xia>acn;xkh>waw;xpe>kpe;xrq>dmw;xsj>suj;xsl>den;xss>zko;ybd>rki;ydd>yi;yen>ynq;yid>yi;yiy>yrm;yma>lrr;ymt>mtm;yol>enm;yor>yo;yos>zom;yuu>yug;zai>zap;zha>za;zho>zh;zir>scv;zkb>kjh;zsm>ms;zul>zu;zyb>za;und-Qaai>und-Zinh;und-004>und-AF;und-008>und-AL;und-010>und-AQ;und-012>und-DZ;und-016>und-AS;und-020>und-AD;und-024>und-AO;und-028>und-AG;und-031>und-AZ;und-032>und-AR;und-036>und-AU;und-040>und-AT;und-044>und-BS;und-048>und-BH;und-050>und-BD;und-051>und-AM;und-052>und-BB;und-056>und-BE;und-060>und-BM;und-062>und-034 und-143;und-064>und-BT;und-068>und-BO;und-070>und-BA;und-072>und-BW;und-074>und-BV;und-076>und-BR;und-084>und-BZ;und-086>und-IO;und-090>und-SB;und-092>und-VG;und-096>und-BN;und-100>und-BG;und-104>und-MM;und-108>und-BI;und-112>und-BY;und-116>und-KH;und-120>und-CM;und-124>und-CA;und-132>und-CV;und-136>und-KY;und-140>und-CF;und-144>und-LK;und-148>und-TD;und-152>und-CL;und-156>und-CN;und-158>und-TW;und-162>und-CX;und-166>und-CC;und-170>und-CO;und-172>und-RU und-AM und-AZ und-BY und-GE und-KG und-KZ und-MD und-TJ und-TM und-UA und-UZ;und-174>und-KM;und-175>und-YT;und-178>und-CG;und-180>und-CD;und-184>und-CK;und-188>und-CR;und-191>und-HR;und-192>und-CU;und-196>und-CY;und-200>und-CZ und-SK;und-203>und-CZ;und-204>und-BJ;und-208>und-DK;und-212>und-DM;und-214>und-DO;und-218>und-EC;und-222>und-SV;und-226>und-GQ;und-230>und-ET;und-231>und-ET;und-232>und-ER;und-233>und-EE;und-234>und-FO;und-238>und-FK;und-239>und-GS;und-242>und-FJ;und-246>und-FI;und-248>und-AX;und-249>und-FR;und-250>und-FR;und-254>und-GF;und-258>und-PF;und-260>und-TF;und-262>und-DJ;und-266>und-GA;und-268>und-GE;und-270>und-GM;und-275>und-PS;und-276>und-DE;und-278>und-DE;und-280>und-DE;und-288>und-GH;und-292>und-GI;und-296>und-KI;und-300>und-GR;und-304>und-GL;und-308>und-GD;und-312>und-GP;und-316>und-GU;und-320>und-GT;und-324>und-GN;und-328>und-GY;und-332>und-HT;und-334>und-HM;und-336>und-VA;und-340>und-HN;und-344>und-HK;und-348>und-HU;und-352>und-IS;und-356>und-IN;und-360>und-ID;und-364>und-IR;und-368>und-IQ;und-372>und-IE;und-376>und-IL;und-380>und-IT;und-384>und-CI;und-388>und-JM;und-392>und-JP;und-398>und-KZ;und-400>und-JO;und-404>und-KE;und-408>und-KP;und-410>und-KR;und-414>und-KW;und-417>und-KG;und-418>und-LA;und-422>und-LB;und-426>und-LS;und-428>und-LV;und-430>und-LR;und-434>und-LY;und-438>und-LI;und-440>und-LT;und-442>und-LU;und-446>und-MO;und-450>und-MG;und-454>und-MW;und-458>und-MY;und-462>und-MV;und-466>und-ML;und-470>und-MT;und-474>und-MQ;und-478>und-MR;und-480>und-MU;und-484>und-MX;und-492>und-MC;und-496>und-MN;und-498>und-MD;und-499>und-ME;und-500>und-MS;und-504>und-MA;und-508>und-MZ;und-512>und-OM;und-516>und-NA;und-520>und-NR;und-524>und-NP;und-528>und-NL;und-530>und-CW und-SX und-BQ;und-531>und-CW;und-532>und-CW und-SX und-BQ;und-533>und-AW;und-534>und-SX;und-535>und-BQ;und-536>und-SA und-IQ;und-540>und-NC;und-548>und-VU;und-554>und-NZ;und-558>und-NI;und-562>und-NE;und-566>und-NG;und-570>und-NU;und-574>und-NF;und-578>und-NO;und-580>und-MP;und-581>und-UM;und-582>und-FM und-MH und-MP und-PW;und-583>und-FM;und-584>und-MH;und-585>und-PW;und-586>und-PK;und-591>und-PA;und-598>und-PG;und-600>und-PY;und-604>und-PE;und-608>und-PH;und-612>und-PN;und-616>und-PL;und-620>und-PT;und-624>und-GW;und-626>und-TL;und-630>und-PR;und-634>und-QA;und-638>und-RE;und-642>und-RO;und-643>und-RU;und-646>und-RW;und-652>und-BL;und-654>und-SH;und-659>und-KN;und-660>und-AI;und-662>und-LC;und-663>und-MF;und-666>und-PM;und-670>und-VC;und-674>und-SM;und-678>und-ST;und-682>und-SA;und-686>und-SN;und-688>und-RS;und-690>und-SC;und-694>und-SL;und-702>und-SG;und-703>und-SK;und-704>und-VN;und-705>und-SI;und-706>und-SO;und-710>und-ZA;und-716>und-ZW;und-720>und-YE;und-724>und-ES;und-728>und-SS;und-729>und-SD;und-732>und-EH;und-736>und-SD;und-740>und-SR;und-744>und-SJ;und-748>und-SZ;und-752>und-SE;und-756>und-CH;und-760>und-SY;und-762>und-TJ;und-764>und-TH;und-768>und-TG;und-772>und-TK;und-776>und-TO;und-780>und-TT;und-784>und-AE;und-788>und-TN;und-792>und-TR;und-795>und-TM;und-796>und-TC;und-798>und-TV;und-800>und-UG;und-804>und-UA;und-807>und-MK;und-810>und-RU und-AM und-AZ und-BY und-EE und-GE und-KZ und-KG und-LV und-LT und-MD und-TJ und-TM und-UA und-UZ;und-818>und-EG;und-826>und-GB;und-830>und-JE und-GG;und-831>und-GG;und-832>und-JE;und-833>und-IM;und-834>und-TZ;und-840>und-US;und-850>und-VI;und-854>und-BF;und-858>und-UY;und-860>und-UZ;und-862>und-VE;und-876>und-WF;und-882>und-WS;und-886>und-YE;und-887>und-YE;und-890>und-RS und-ME und-SI und-HR und-MK und-BA;und-891>und-RS und-ME;und-894>und-ZM;und-958>und-AA;und-959>und-QM;und-960>und-QN;und-962>und-QP;und-963>und-QQ;und-964>und-QR;und-965>und-QS;und-966>und-QT;und-967>und-EU;und-968>und-QV;und-969>und-QW;und-970>und-QX;und-971>und-QY;und-972>und-QZ;und-973>und-XA;und-974>und-XB;und-975>und-XC;und-976>und-XD;und-977>und-XE;und-978>und-XF;und-979>und-XG;und-980>und-XH;und-981>und-XI;und-982>und-XJ;und-983>und-XK;und-984>und-XL;und-985>und-XM;und-986>und-XN;und-987>und-XO;und-988>und-XP;und-989>und-XQ;und-990>und-XR;und-991>und-XS;und-992>und-XT;und-993>und-XU;und-994>und-XV;und-995>und-XW;und-996>und-XX;und-997>und-XY;und-998>und-XZ;und-999>und-ZZ;und-AN>und-CW und-SX und-BQ;und-BU>und-MM;und-CS>und-RS und-ME;und-CT>und-KI;und-DD>und-DE;und-DY>und-BJ;und-FQ>und-AQ und-TF;und-FX>und-FR;und-HV>und-BF;und-JT>und-UM;und-MI>und-UM;und-NH>und-VU;und-NQ>und-AQ;und-NT>und-SA und-IQ;und-PC>und-FM und-MH und-MP und-PW;und-PU>und-UM;und-PZ>und-PA;und-QU>und-EU;und-RH>und-ZW;und-SU>und-RU und-AM und-AZ und-BY und-EE und-GE und-KZ und-KG und-LV und-LT und-MD und-TJ und-TM und-UA und-UZ;und-TP>und-TL;und-UK>und-GB;und-VD>und-VN;und-WK>und-UM;und-YD>und-YE;und-YU>und-RS und-ME;und-ZR>und-CD;und-aaland>und-AX;und-arevela>und;und-arevmda>und;und-bokmal>und;und-hakka>und;und-heploc>und-alalc97;und-lojban>und;und-nynorsk>und;und-polytoni>und-polyton;und-saaho>und;und-xiang>und';
+var LIKELY_ENDS = 'Latn-ET,Latn-NG,Latn-PG,Latn-IT,Mlym-IN,Latn-CM,Latn-BR,Arab-DZ,Latn-US,Latn-TZ,Grek-GR,Latn-ID,Cyrl-GE,Latn-CI,Latn-PH,Latn-CA,Latn-MY,Arab-TJ,Latn-IN,Rjng-ID,Cyrl-RU,Latn-TR,Latn-GH,Arab-BH,Latn-CO,Latn-LC,Latn-UG,Arab-IQ,Latn-CN,Arab-YE,Latn-GT,Latn-NL,Latn-EC,Arab-SA,Arab-OM,Latn-CY,Latn-SD,Latn-TL,Latn-TG,Latn-AU,Tibt-CN,Avst-IR,Arab-TN,Arab-EG,Arab-AF,Latn-NC,Latn-VN,Arab-PK,Latn-ZA,Arab-KW,Latn-MX,Latn-PE,Latn-CD,Deva-IN,Ethi-ET,Latn-SB,Latn-VU,Latn-MM,Ahom-IN,Arab-CN,Latn-AG,Syrc-IQ,Hebr-IL,Kana-JP,Mymr-IN,Latn-CF,Latn-SS,Latn-BJ,Latn-GY,Xsux-IQ,Latn-SR,Latn-CG,Latn-CL,Laoo-LA,Latn-XK,Latn-TW,Latn-TD,Latn-BD,Jpan-JP,Syrc-SY,Latn-ES,Latn-GB,Latn-ST,Latn-VE,Beng-BD,Arab-SY,Arab-SD,Deva-NP,Latn-ML,Latn-PY,Armi-IR,Hatr-IQ,Nbat-JO,Palm-SY,Latn-BO,Arab-MA,Beng-IN,Sgnw-US,Arab-IR,Latn-ZM,Arab-LY,Latn-PF,Arab-UZ,Latn-001,Latn-AR,Armn-AM,Latn-AZ,Latn-GW,Latn-BS,Krai-IN,Latn-AT,Bamu-CM,Latn-GA,Geor-GE,Latn-BF,Latn-SN,Latn-GN,Orya-IN,Cyrl-BY,Taml-IN,Tibt-IN,Cyrl-BG,Grek-TR,Cyrl-IL,Syrc-GE,Latn-MG,Syrc-IL,Latn-BB,Latn-LR,Mymr-MM,Tavt-VN,Latn-AO,Latn-SL,Latn-NE,Latn-GQ,Latn-KE,Latn-FR,Khmr-KH,Latn-BW,Latn-CR,Tibt-BT,Knda-IN,Latn-BA,Latn-BN,Batk-ID,Deva-PK,Latn-YT,Latn-FJ,Latn-MZ,Cyrl-MN,Mong-CN,Ethi-ER,Thai-TH,Latn-BZ,Latn-NI,Latn-HN,Latn-MP,Cakm-BD,Latn-SV,Telu-IN,Gujr-IN,Hans-CN,Latn-GU,Arab-TM,Latn-FM,Cher-US,Arab-KH,Cham-VN,Latn-RU,Latn-HR,Soyo-MN,Tfng-DZ,Copt-EG,Latn-NR,Cans-CA,Latn-VC,Cyrl-UA,Latn-SC,Latn-CZ,Latn-PL,Pauc-MM,Glag-BG,Latn-PA,Lana-CN,Hebr-CZ,Latn-DK,Arab-IN,Latn-VI,Latn-DE,Latn-NA,Medf-NG,Cyrl-KG,Latn-ZW,Latn-PT,Tibt-NP,Thaa-MV,Cprt-CY,Egyp-EG,Kali-MM,Latn-GF,Shaw-GB,Gonm-IN,Latn-EE,Ital-IT,Adlm-GN,Latn-FI,Latn-SA,Latn-SE,Latn-NO,Latn-FO,Arab-CM,Latn-WF,Latn-IE,Latn-MD,Latn-GP,Latn-GD,Latn-YE,Latn-SO,Tfng-MA,Latn-KI,Latf-DE,Linb-GR,Goth-UA,Latn-CH,Latn-IM,Hant-TW,Deva-FJ,Takr-IN,Xsux-TR,Hluw-TR,Plrd-CN,Bopo-CN,Hmnp-US,Hmng-LA,Hani-CN,Syrc-TR,Latn-HT,Latn-HU,Yiii-CN,Lyci-TR,Latn-IS,Hebr-IT,Arab-GN,Latn-JM,Hebr-UA,Hang-KR,Hebr-PS,Jurc-CN,Cyrl-UZ,Latn-DZ,Bali-ID,Arab-NE,Latn-LT,Latn-CV,Talu-CN,Thai-LA,Brah-IR,Cyrl-KZ,Arab-MN,Lana-MM,Latn-GL,Latn-PK,Kore-KR,Cyrl-AM,Cyrl-AZ,Arab-LB,Cyrl-TM,Yezi-GE,Latn-ER,Latn-MW,Latn-VA,Lina-GR,Latn-LU,Latn-LA,Thai-CN,Lepc-IN,Limb-IN,Lisu-CN,Latn-LV,Hant-CN,Latn-CU,Latn-GM,Nkoo-GN,Latn-SG,Arab-TD,Arab-TH,Latn-MU,Latg-IE,Latn-MH,Latn-NZ,Mand-IQ,Cyrl-MK,Latn-RO,Latn-TH,Mroo-BD,Arab-CC,Latn-MT,Mand-IR,Hant-MO,Latn-NU,Wcho-IN,Lana-TH,Runr-SE,Latn-JE,Runr-GB,Tnsa-IN,Yiii-VN,Latn-TO,Newa-NP,Phnx-JO,Seal-CN,Hani-KR,Mtei-IN,Modi-IN,Arab-MY,Osge-US,Java-ID,Arab-TR,Orkh-MN,Gran-IN,Ougr-CN,Guru-IN,Phli-IR,Phlp-CN,Latn-CW,Cyrl-TJ,Latn-PW,Xpeo-IR,Khar-PK,Ogam-IE,Phnx-LB,Sinh-LK,Latn-NF,Brah-IN,Latn-CK,Latn-TN,Latn-RE,Rohg-MM,Latn-MA,Latn-SK,Latn-RS,Latn-BI,Cyrl-RS,Latn-GR,Latn-RW,Samr-PS,Olck-IN,Saur-IN,Latn-LK,Grek-IT,Khoj-IN,Sind-IN,Latn-SI,Latn-WS,Samr-IL,Tavt-TH,Sogd-UZ,Latn-AL,Latn-ME,Sora-IN,Arab-AE,Tale-CN,Arab-YT,Runr-DE,Syrc-IR,Latn-KH,Tagb-PH,Latn-TC,Tfng-NE,Latn-TT,Tale-LA,Latn-TM,Latn-TK,Latn-PR,Latn-TV,Tang-CN,Toto-IN,Ugar-SY,Latn-419,Latn-AD,Aghb-AZ,Arab-AZ,Arab-BN,Arab-GB,Arab-ID,Arab-MM,Arab-MU,Arab-NG,Latn-AS,Latn-AW,Latn-AX,Bass-LR,Latn-BE,Berf-SD,Bhks-IN,Latn-BL,Bopo-TW,Latn-BQ,Brai-FR,Bugi-ID,Buhd-PH,Latn-BV,Cari-TR,Chrs-UZ,Cpmn-CY,Grek-CY,Cyrl-AF,Cyrl-AL,Cyrl-BA,Cyrl-GR,Cyrl-IR,Cyrl-JO,Cyrl-MD,Cyrl-ME,Cyrl-RO,Cyrl-SK,Cyrl-TR,Cyrl-XK,Deva-BT,Deva-MU,Diak-MV,Latn-DJ,Latn-DO,Dogr-IN,Dupl-FR,Latn-EA,Arab-EH,Elba-AL,Elym-IR,Gara-SN,Gong-IN,Gukh-NP,Hanb-TW,Hano-PH,Hant-CA,Hebr-SE,Hebr-US,Hira-JP,Hant-HK,Hmnp-AU,Hmnp-FR,Hmnp-GF,Hmnp-LA,Hmnp-MM,Hmnp-SR,Hmnp-TH,Hung-HU,Latn-IC,Jamo-KR,Arab-JO,Kawi-ID,Kits-CN,Arab-KM,Kore-KP,Kthi-IN,Latn-AE,Latn-AF,Latn-AM,Latn-BG,Latn-BT,Latn-CC,Latn-EG,Latn-HK,Latn-IL,Latn-IQ,Latn-IR,Latn-JO,Latn-KM,Latn-KZ,Latn-LB,Latn-MK,Latn-MO,Latn-MR,Latn-MV,Latn-NP,Latn-SY,Latn-UA,Latn-LI,Latn-LS,Lydi-TR,Mahj-IN,Maka-ID,Mani-CN,Marc-CN,Latn-MC,Mend-SL,Merc-SD,Mero-SD,Latn-MF,Latn-MQ,Arab-MR,Mult-PK,Mymr-TH,Nagm-IN,Nand-IN,Narb-SA,Nkoo-ML,Onao-IN,Osma-SO,Pcun-IQ,Perm-RU,Phag-CN,Latn-PM,Prti-IR,Arab-PS,Arab-QA,Sarb-YE,Shrd-IN,Sidd-IN,Sidt-TR,Latn-SJ,Latn-SM,Sogo-UZ,Arab-SS,Sund-ID,Sunu-NP,Sylo-BD,Tayo-VN,Latn-TF,Tglg-PH,Thai-KH,Tirh-IN,Todr-AL,Tols-IN,Tutg-IN,Latn-UY,Latn-UZ,Vaii-LR,Vith-AL,Wara-IN,Zanb-MN,Grek-GE,Cyrl-CN,Latn-SX,Ogam-GB,Latn-TJ,Hebr-DE,Arab-001,Tfng-MR,Hant-AU,Hant-BN,Hant-GB,Hant-GF,Hant-ID,Hant-PA,Hant-PF,Hant-PH,Hant-SR,Hant-TH,Hant-US,Hant-VN,Hebr-FR';
+var LIKELY = 'aa>0;aaa>1;aab>1;aac>2;aad>2;aae>3;aaf>4;aag>2;aah>2;aai>2;aak>2;aal>5;aan>6;aao>7;aap>6;aaq>8;aas>9;aat>a;aau>2;aaw>2;aax>b;aaz>b;ab>c;aba>d;abb>5;abc>e;abd>e;abe>f;abf>g;abg>2;abh>h;abi>d;abj>i;abl>j;abm>1;abn>1;abo>1;abp>e;abq>k;abq-Latn>l;abq-TR>l;abr>m;abs>b;abt>2;abu>d;abv>n;abw>2;abx>e;aby>2;abz>b;aca>o;acb>1;acd>m;ace>b;acf>p;ach>q;aci>i;ack>i;acl>i;acm>r;acn>s;acp>1;acq>t;acr>u;acs>6;act>v;acu>w;acv>8;acw>x;acx>y;acy>z;acz>10;ada>m;adb>11;add>5;ade>12;adf>y;adg>13;adh>q;adi>i;adj>d;adl>i;adn>b;ado>2;adq>m;adr>b;adt>13;adu>1;adw>6;adx>14;ady>k;adz>2;ae>15;aea>13;aeb>16;aec>17;aee>18;aek>19;ael>5;aem>1a;aeq>1b;aer>13;aes>8;aeu>s;aew>2;aey>2;aez>2;af>1c;afb>1d;afd>2;afe>1;afh>m;afi>2;afk>2;afn>1;afo>1;afp>2;afs>1e;afu>m;afz>b;aga>1f;agb>1;agc>1;agd>2;age>2;agf>b;agg>2;agh>1g;agi>1h;agj>1i;agk>e;agl>2;agm>2;agn>e;ago>2;agq>5;agr>1f;ags>5;agt>e;agu>u;agv>e;agw>1j;agx>k;agy>e;agz>e;aha>m;ahb>1k;ahg>1i;ahh>b;ahi>d;ahk>1l;ahl>12;ahm>d;ahn>1;aho>1m;ahp>d;ahr>1h;ahs>1;aht>8;aia>1j;aib>1n;aic>2;aid>13;aie>2;aif>2;aig>1o;aii>1p;aij>1q;aik>1;ail>2;aim>i;ain>1r;aio>1s;aip>b;aiq>18;air>b;ait>6;aiw>0;aix>2;aiy>1t;aja>1u;ajg>1v;aji>19;ajn>13;ajw>1;ajz>i;ak>m;akb>b;akc>b;akd>1;ake>1w;akf>1;akg>b;akh>2;aki>2;akj>i;akk>1x;akl>e;akm>i;ako>1y;akp>m;akq>2;akr>1k;aks>12;akt>2;aku>5;akv>k;akw>1z;akx>i;aky>i;akz>8;ala>1;alc>20;ald>d;ale>8;alf>1;alh>13;ali>2;alj>e;alk>21;all>4;alm>1k;aln>22;alo>b;alp>b;alq>f;alr>k;alt>k;alu>1j;alw>1i;alx>2;aly>13;alz>1g;am>1i;ama>6;amb>1;amc>1f;ame>1f;amf>0;amg>13;ami>23;amj>24;amk>b;aml>25;amm>2;amn>2;amo>1;amp>2;amq>b;amr>1f;ams>26;amt>2;amu>1e;amv>b;amw>27;amx>13;amy>13;amz>13;an>28;ana>o;anb>1f;anc>1;and>b;ane>19;anf>m;ang>29;anh>2;ani>k;anj>2;ank>1;anl>1l;anm>i;ann>1;ano>o;anp>1h;anq>1h;anr>1h;ans>o;ant>13;anu>1i;anv>5;anw>1;anx>2;any>d;anz>2;aoa>2a;aob>2;aoc>2b;aod>2;aoe>2;aof>2;aog>2;aoi>13;aoj>2;aok>19;aol>b;aom>2;aon>2;aor>1k;aos>b;aot>2c;aox>1w;aoz>b;apb>1j;apc>2d;apd>2e;ape>2;apf>e;apg>b;aph>2f;api>6;apj>8;apk>8;apl>8;apm>8;apn>6;apo>2;app>1k;apq>i;apr>2;aps>2;apt>i;apu>6;apv>6;apw>8;apx>b;apy>6;apz>2;aqc>k;aqd>2g;aqg>1;aqk>1;aqm>b;aqn>e;aqp>8;aqr>19;aqt>2h;aqz>6;ar>17;arc>2i;arc-Hatr>2j;arc-Nbat>2k;arc-Palm>2l;ard>13;are>13;arh>o;ari>8;arj>6;ark>6;arl>1f;arn>20;aro>2m;arp>8;arq>7;arr>6;ars>x;aru>6;arv>0;arw>1y;arx>6;ary>2n;arz>17;as>2o;asa>9;asb>f;asc>b;ase>2p;asg>1;ash>1f;asi>b;asj>5;ask>18;asl>b;asn>6;aso>2;asr>1h;ass>5;ast>28;asu>6;asv>1g;asx>2;asy>b;asz>b;ata>2;atb>s;atc>1f;atd>e;ate>2;atg>1;ati>d;atj>f;atk>e;atl>e;atm>e;atn>2q;ato>5;atp>e;atq>b;atr>6;ats>8;att>e;atu>1u;atv>k;atw>8;atx>6;aty>1k;atz>e;aua>1j;auc>w;aud>1j;aug>1v;auh>2r;aui>2;auj>2s;auk>2;aul>1k;aum>1;aun>2;auo>1;aup>2;auq>b;aur>2;aut>2t;auu>b;auw>b;auy>2;auz>2u;av>k;avb>2;avd>2q;avi>d;avk>2v;avl>17;avm>13;avn>m;avo>6;avs>1f;avt>2;avu>1u;avv>6;awa>1h;awb>2;awc>1;awe>6;awg>13;awh>b;awi>2;awk>13;awm>2;awn>1i;awo>1;awr>b;aws>b;awt>6;awu>b;awv>b;aww>2;awx>2;awy>b;axb>2w;axe>13;axg>6;axk>1t;axl>13;axm>2x;axx>19;ay>2m;aya>2;ayb>1v;ayc>1f;ayd>13;aye>1;ayg>12;ayh>t;ayi>1;ayk>1;ayl>2s;ayn>t;ayo>2h;ayp>r;ayq>2;ays>e;ayt>e;ayu>1;ayz>b;az>2y;az-Arab>2q;az-IQ>r;az-IR>2q;az-RU>k;azb>2q;azd>1e;azg>1e;azm>1e;azn>1e;azo>5;azt>e;azz>1e;ba>k;baa>1j;bab>2z;bac>b;bae>2b;baf>5;bag>5;bah>30;baj>b;bal>1b;ban>b;bao>o;bap>2f;bap-Krai>31;bar>32;bas>5;bau>1;bav>5;baw>5;bax>33;bay>b;bba>1v;bbb>2;bbc>b;bbd>2;bbe>1g;bbf>2;bbg>34;bbi>5;bbj>5;bbk>5;bbl>35;bbm>1g;bbn>2;bbo>36;bbp>1t;bbq>5;bbr>2;bbs>1;bbt>1;bbu>1;bbv>2;bbw>5;bbx>5;bby>5;bca>s;bcb>37;bcd>b;bce>5;bcf>2;bcg>38;bch>2;bci>d;bcj>13;bck>13;bcm>2;bcn>1;bco>2;bcp>1g;bcq>1i;bcr>f;bcs>1;bct>1g;bcu>2;bcv>1;bcw>5;bcy>1;bcz>37;bda>37;bdb>b;bdc>o;bdd>2;bde>1;bdf>2;bdg>g;bdh>1u;bdi>10;bdj>1u;bdk>2y;bdl>b;bdm>24;bdn>5;bdo>24;bdp>9;bdq>1a;bdr>g;bds>9;bdt>1t;bdu>5;bdv>39;bdw>b;bdx>b;bdy>13;bdz>1b;be>3a;bea>f;beb>5;bec>5;bed>b;bee>1h;bef>2;beh>1v;bei>b;bej>2e;bek>2;bem>2r;beo>2;bep>b;beq>1z;bes>24;bet>d;beu>b;bev>d;bew>b;bex>1u;bey>2;bez>9;bfa>1u;bfb>1h;bfc>s;bfd>5;bfe>b;bff>1t;bfg>b;bfh>2;bfj>5;bfl>1t;bfm>5;bfn>11;bfo>36;bfp>5;bfq>3b;bfs>s;bft>1b;bfu>3c;bfw>39;bfx>e;bfy>1h;bfz>1h;bg>3d;bga>1;bgb>b;bgc>1h;bgd>1h;bgf>5;bgg>i;bgi>e;bgj>5;bgn>1b;bgo>38;bgp>1b;bgq>1h;bgr>i;bgs>e;bgt>1j;bgu>1;bgv>b;bgw>1h;bgx>3e;bgy>b;bgz>b;bha>1h;bhb>1h;bhc>b;bhd>1h;bhe>1b;bhf>2;bhg>2;bhh>3f;bhi>1h;bhj>2f;bhl>2;bhm>y;bhn>3g;bho>1h;bhp>b;bhq>b;bhr>3h;bhs>5;bht>1h;bhu>1h;bhv>b;bhw>b;bhy>1g;bhz>b;bi>1k;bia>13;bib>36;bid>24;bie>2;bif>2z;big>2;bik>e;bil>1;bim>m;bin>1;bio>2;bip>1g;biq>2;bir>2;bit>2;biu>i;biv>m;biw>5;bix>1h;biy>1h;biz>1g;bja>1g;bjb>13;bjc>2;bjf>3i;bjg>2z;bjh>2;bji>0;bjj>1h;bjk>2;bjl>2;bjm>r;bjn>b;bjo>1t;bjp>2;bjr>2;bjs>3j;bjt>37;bju>5;bjv>24;bjw>d;bjx>e;bjy>13;bjz>2;bka>1;bkc>5;bkd>e;bkf>1g;bkg>1t;bkh>5;bki>1k;bkj>1t;bkk>3c;bkl>b;bkm>5;bkn>b;bko>5;bkp>1g;bkq>6;bkr>b;bks>e;bkt>1g;bku>e;bkv>1;bkw>1z;bkx>11;bky>1;bkz>b;bla>f;blb>1j;blc>f;bld>b;ble>2z;blf>b;blh>3k;bli>1g;blj>b;blk>3l;bll>8;blm>1u;bln>e;blo>1v;blp>1j;blq>2;blr>s;bls>b;blt>3m;blv>3n;blw>e;blx>e;bly>1v;blz>b;bm>2g;bma>1;bmb>1g;bmc>2;bmd>38;bme>1t;bmf>3o;bmg>1g;bmh>2;bmi>24;bmj>2f;bmk>2;bml>1g;bmm>3h;bmn>2;bmo>5;bmp>2;bmq>2g;bmr>o;bms>3p;bmu>2;bmv>5;bmw>1z;bmx>2;bmz>2;bn>2c;bna>b;bnb>g;bnc>e;bnd>b;bne>b;bnf>b;bng>3q;bni>1g;bnj>e;bnk>1k;bnm>3q;bnn>23;bno>e;bnp>2;bnq>b;bnr>1k;bns>1h;bnu>b;bnv>b;bnw>2;bnx>1g;bny>g;bnz>5;bo>14;boa>1f;bob>3r;boe>5;bof>36;boh>1g;boi>8;boj>2;bok>1z;bol>1;bom>1;bon>2;boo>2g;bop>2;boq>2;bor>6;bot>1u;bou>9;bov>m;bow>2;box>36;boy>1t;boz>2g;bpa>1k;bpc>5;bpd>1t;bpe>2;bpg>b;bph>k;bpi>2;bpj>1g;bpk>19;bpl>13;bpm>2;bpo>b;bpp>b;bpq>b;bpr>e;bps>e;bpt>13;bpu>2;bpv>b;bpw>2;bpx>1h;bpy>2o;bpz>b;bqa>1v;bqb>b;bqc>1v;bqd>5;bqf>38;bqg>12;bqi>2q;bqj>37;bqk>1t;bql>2;bqm>5;bqo>5;bqp>1;bqq>b;bqr>b;bqs>2;bqt>5;bqu>1g;bqv>1;bqw>1;bqx>1;bqz>5;br>3s;bra>1h;brb>3t;brc>1w;brd>2f;brf>1g;brg>2m;brh>1b;bri>5;brj>1k;brk>2e;brl>3u;brm>1g;brn>3v;bro>3w;brp>b;brq>2;brr>1j;brs>b;brt>1;bru>1a;brv>21;brw>3x;brx>1h;bry>2;brz>2;bs>3y;bsa>b;bsb>3z;bsc>37;bse>5;bsf>1;bsh>18;bsi>5;bsj>1;bsk>1b;bsl>1;bsm>b;bsn>o;bso>24;bsp>38;bsq>3k;bsr>1;bss>5;bst>1i;bsu>b;bsv>38;bsw>0;bsx>1;bsy>g;bta>1;btc>5;btd>40;bte>1;btf>24;btg>d;bth>g;bti>b;btj>b;btm>40;btn>e;bto>e;btp>2;btq>g;btr>1k;bts>b;btt>1;btu>1;btv>41;btw>e;btx>b;bty>b;btz>b;bua>k;bub>24;buc>42;bud>12;bue>f;buf>1g;bug>b;buh>s;bui>1z;buj>1;buk>2;bum>5;bun>3o;buo>2;bup>b;buq>2;bus>1;but>2;buu>1g;buv>2;buw>34;bux>1;buy>3o;buz>1;bva>24;bvb>3q;bvc>1j;bvd>1j;bve>b;bvf>24;bvg>5;bvh>1;bvi>1u;bvj>1;bvk>b;bvm>5;bvn>2;bvo>24;bvq>1t;bvr>13;bvt>b;bvu>b;bvv>2b;bvw>1;bvx>1z;bvy>e;bvz>b;bwa>19;bwb>43;bwc>2r;bwd>2;bwe>3l;bwf>2;bwg>44;bwh>5;bwi>2b;bwj>36;bwk>2;bwl>1g;bwm>2;bwo>0;bwp>b;bwq>36;bwr>1;bws>1g;bwt>5;bwu>m;bww>1g;bwx>s;bwy>36;bwz>1z;bxa>1j;bxb>1u;bxc>3q;bxf>2;bxg>1g;bxh>2;bxi>13;bxj>13;bxl>36;bxm>45;bxn>13;bxo>1;bxp>5;bxq>1;bxs>5;bxu>46;bxv>24;bxw>2g;bxz>2;bya>e;byb>5;byc>1;byd>b;bye>2;byf>1;byh>2f;byi>1g;byj>1;byk>s;byl>b;bym>13;byn>47;byp>1;byr>2;bys>1;byv>5;byw>2f;byx>2;byz>2;bza>3k;bzb>b;bzc>3h;bzd>3v;bze>2g;bzf>2;bzh>2;bzi>48;bzj>49;bzk>4a;bzl>b;bzm>1g;bzn>b;bzo>1g;bzp>b;bzq>b;bzr>13;bzt>2v;bzu>b;bzv>5;bzw>1;bzx>2g;bzy>1;bzz>1;ca>28;caa>u;cab>4b;cac>u;cad>8;cae>37;caf>f;cag>2h;cah>1f;caj>2m;cak>u;cal>4c;cam>19;can>2;cao>2m;cap>2m;caq>i;car>2b;cas>2m;cav>2m;caw>2m;cax>2m;cay>f;caz>2m;cbb>o;cbc>o;cbd>o;cbg>o;cbi>w;cbj>1v;cbk>e;cbl>1l;cbn>48;cbo>1;cbq>1;cbr>1f;cbs>1f;cbt>1f;cbu>1f;cbv>o;cbw>e;cby>o;ccc>1f;ccd>6;cce>44;ccg>1;cch>1;ccj>2z;ccl>9;ccm>g;cco>1e;ccp>4d;ccr>4e;cde>4f;cdf>i;cdh>1h;cdi>4g;cdj>1h;cdm>2f;cdn>1h;cdo>4h;cdr>1;cdz>2o;ce>k;cea>8;ceb>e;ceg>2h;cek>1l;cen>1;cet>1;cey>1l;cfa>1;cfd>1;cfg>1;cfm>1l;cga>2;cgc>e;cgg>q;cgk>3w;ch>4i;chb>o;chc>8;chd>1e;chf>1e;chg>4j;chh>8;chj>1e;chk>4k;chl>8;chm>k;chn>8;cho>8;chp>f;chq>1e;chr>4l;cht>1f;chw>44;chx>2f;chy>8;chz>1e;cia>b;cib>1v;cic>8;cid>8;cie>1;cih>1h;cim>3;cin>6;cip>1e;cir>19;ciw>8;ciy>2b;cja>4m;cje>1a;cjh>8;cji>k;cjk>3n;cjm>4n;cjn>2;cjo>1f;cjp>3v;cjs>4o;cjv>2;cjy>4h;ckb>r;ckl>1;ckm>4p;ckn>1l;cko>m;ckq>24;ckr>2;cks>19;ckt>k;cku>8;ckv>23;ckx>5;cky>1;ckz>u;cla>1;clc>f;cle>1e;clh>1b;cli>m;clj>1l;clk>i;cll>m;clm>8;clo>1e;clt>1l;clu>e;clw>k;cly>1e;cma>1a;cme>36;cmg>4q;cmi>o;cml>b;cmm>8;cmo>1a;cmr>1l;cms>3;cmt>1c;cna>3c;cnb>1l;cnc>1a;cng>s;cnh>1l;cni>1f;cnk>1l;cnl>1e;cnp>4h;cnq>5;cns>b;cnt>1e;cnu>4r;cnw>1l;cnx>29;co>3s;coa>13;cob>1e;coc>1e;cod>1f;coe>o;cof>w;cog>48;coh>3r;coj>1e;cok>1e;col>8;com>8;coo>f;cop>4s;coq>8;cot>1f;cou>37;cow>8;cox>1f;coz>1e;cpa>1e;cpb>1f;cpc>1f;cpg>a;cpi>4t;cpn>m;cpo>36;cps>e;cpu>1f;cpx>4h;cpy>1f;cqd>s;cr>4u;cra>0;crb>4v;crc>1k;crd>8;crf>o;crg>f;crh>4w;cri>2a;crj>4u;crk>4u;crl>4u;crm>4u;crn>1e;cro>8;crq>2w;crr>8;crs>4x;crt>2w;crv>i;crw>1a;crx>f;cry>1;crz>8;cs>4y;csa>1e;csb>4z;csh>3l;csi>8;csj>3l;csk>37;csm>8;cso>1e;csp>4h;css>8;cst>8;csv>1l;csw>4u;csy>1l;csz>8;cta>1e;ctc>8;ctd>50;cte>1e;ctg>2c;cth>1l;ctl>1e;ctm>8;ctn>2f;cto>o;ctp>1e;cts>e;ctt>3b;ctu>1e;cty>3b;ctz>1e;cu>k;cu-Glag>51;cua>1a;cub>o;cuc>1e;cuh>3r;cui>o;cuj>1f;cuk>52;cul>6;cuo>2b;cup>8;cut>1e;cuu>53;cuv>5;cux>1e;cuy>1e;cv>k;cvg>i;cvn>1e;cwa>9;cwb>44;cwe>9;cwg>g;cwt>37;cxh>1;cy>29;cya>1e;cyb>2m;cyo>e;czh>4h;czk>54;czn>1e;czt>1l;da>55;daa>24;dac>2;dad>2;dae>5;dag>m;dah>2;dai>24;daj>10;dak>8;dal>3r;dam>1;dao>1l;daq>1h;dar>k;das>d;dau>24;dav>3r;daw>e;dax>13;daz>b;dba>2g;dbb>1;dbd>1;dbe>b;dbf>b;dbg>2g;dbi>1;dbj>g;dbl>13;dbm>1;dbn>b;dbo>1;dbp>1;dbq>5;dbt>2g;dbu>2g;dbv>1;dbw>2g;dby>2;dcc>56;dcr>57;dda>13;ddd>1u;dde>1z;ddg>11;ddi>2;ddj>13;ddn>1v;ddo>k;ddr>13;dds>2g;ddw>b;de>58;dec>10;ded>2;dee>3k;def>2q;deg>1;deh>1b;dei>b;del>8;dem>b;den>f;dep>8;deq>1t;der>2o;des>6;dev>2;dez>1g;dga>m;dgb>2g;dgc>e;dgd>36;dge>2;dgg>2;dgh>1;dgi>36;dgk>1t;dgl>2e;dgn>13;dgr>f;dgs>36;dgt>13;dgw>13;dgx>2;dgz>2;dhg>13;dhi>2f;dhl>13;dhm>3n;dhn>4g;dho>4g;dhr>13;dhs>9;dhu>13;dhv>19;dhw>2f;dhx>13;dia>2;dib>1u;dic>d;did>1u;dif>13;dig>3r;dih>1e;dii>5;dij>b;dil>10;din>1u;dio>1;dip>1u;dir>1;dis>i;diu>59;diw>1u;dix>1k;diy>b;diz>1g;dja>13;djb>13;djc>24;djd>13;dje>3p;djf>13;dji>13;djj>13;djk>1y;djm>2g;djn>13;djo>b;djr>13;dju>2;djw>13;dka>3w;dkg>1;dkk>b;dkr>g;dks>1u;dkx>5;dlg>k;dlm>4p;dln>i;dma>34;dmb>2g;dmc>2;dmd>13;dme>5;dmf>5a;dmg>g;dmk>1b;dml>1b;dmm>5;dmo>5;dmr>b;dms>b;dmu>b;dmv>g;dmw>13;dmx>44;dmy>b;dna>b;dnd>2;dne>9;dng>5b;dni>b;dnj>d;dnk>b;dnn>36;dno>1g;dnr>2;dnt>b;dnu>3l;dnv>3l;dnw>b;dny>6;doa>2;dob>2;doc>s;doe>9;dof>2;doh>1;doi>1h;dok>b;dol>2;don>2;doo>1g;dop>1v;dor>1j;dos>36;dot>1;dov>5c;dow>5;dox>1i;doy>m;dpp>g;drc>5d;dre>5e;drg>g;dri>1;drl>13;drn>b;dro>g;drq>2f;drs>1i;drt>v;dru>23;dry>2f;dsb>58;dsh>3r;dsi>24;dsk>1;dsn>b;dso>39;dsq>2g;dta>s;dtb>g;dtd>f;dth>13;dti>2g;dtk>2g;dtm>2g;dto>2g;dtp>g;dtr>g;dts>2g;dtt>2g;dtu>2g;dty>2f;dua>5;dub>4g;duc>2;due>e;duf>19;dug>3r;duh>1h;dui>2;duk>2;dul>e;dum>v;dun>b;duo>e;dup>b;duq>b;dur>5;dus>2f;duu>s;duv>b;duw>b;dux>2g;duy>e;duz>5;dv>5f;dva>2;dwa>1;dwk>39;dwr>0;dws>2v;dwu>13;dww>2;dwy>13;dwz>2f;dya>36;dyb>13;dyd>13;dyg>e;dyi>d;dym>2g;dyn>13;dyo>37;dyr>1;dyu>36;dyy>13;dz>3w;dza>1;dzd>1;dze>13;dzg>24;dzl>3w;dzn>1g;eaa>13;ebc>b;ebg>1;ebk>e;ebo>1z;ebr>d;ebu>3r;ecr>a;ecy>5g;ee>m;efa>1;efe>1g;efi>1;ega>d;egl>3;egm>9;ego>1;egy>5h;ehu>1;eip>b;eit>2;eiv>2;eja>2z;eka>1;eke>1;ekg>b;eki>1;ekl>25;ekm>5;eko>44;ekp>1;ekr>1;eky>5i;el>a;ele>2;elk>2;elm>1;elo>3r;elu>2;ema>1;emb>b;eme>5j;emg>2f;emi>2;emm>1e;emn>5;emp>52;ems>8;emu>1h;emw>b;emx>3s;emz>5;en>8;en-Shaw>5k;ena>2;enb>3r;enc>1a;end>b;enf>k;enh>k;enl>2h;enm>29;enn>1;eno>b;enq>2;enr>b;env>1;enw>1;enx>2h;eo>2v;eot>d;epi>1;era>3b;erg>1k;erh>1;eri>2;erk>1k;err>13;ers>s;ert>b;erw>b;es>28;ese>2m;esg>5l;esh>2q;esi>8;esm>d;esq>8;ess>8;esu>8;esy>e;et>5m;etb>1;etc>8;etn>1k;eto>5;etr>2;ets>1;ett>5n;etu>1;etx>1;etz>b;eu>28;eud>1e;eve>k;evh>1;evn>k;ewo>5;ext>28;eya>8;eyo>3r;eza>1;eze>1;fa>2q;faa>2;fab>3q;fad>2;faf>1j;fag>2;fah>1;fai>2;faj>2;fak>5;fal>5;fam>1;fan>3q;fap>37;far>1j;fau>b;fax>28;fay>2q;faz>2q;fbl>e;fer>1u;ff>37;ff-Adlm>5o;ffi>2;ffm>2g;fgr>24;fi>5p;fia>2e;fie>1;fif>5q;fil>e;fip>9;fir>1;fit>5r;fiw>2;fj>43;fkk>1;fkv>5s;fla>8;flh>b;fli>1;fll>5;fln>13;flr>1g;fly>1c;fmp>5;fmu>1h;fnb>1k;fng>1c;fni>24;fo>5t;fod>1v;foi>2;fom>1g;fon>1v;for>2;fos>23;fpe>3q;fqs>2;fr>3s;frc>8;frd>b;frk>58;frm>3s;fro>3s;frp>3s;frq>2;frr>58;frs>58;frt>1k;fub>5u;fud>5v;fue>1v;fuf>38;fuh>3p;fui>24;fum>1;fun>6;fuq>3p;fur>3;fut>1k;fuu>1g;fuv>1;fuy>2;fvr>10;fwa>19;fwe>59;fy>v;ga>5w;gaa>m;gab>24;gac>i;gad>e;gae>2b;gaf>2;gag>5x;gah>2;gai>2;gaj>2;gak>b;gal>11;gam>2;gan>4h;gao>2;gap>2;gaq>39;gar>2;gas>4g;gat>2;gau>4f;gaw>2;gax>0;gay>b;gba>1t;gbb>13;gbd>13;gbe>2;gbf>2;gbg>1t;gbh>1v;gbi>b;gbj>39;gbk>1h;gbl>4g;gbm>1h;gbn>1u;gbp>1t;gbq>1t;gbr>1;gbs>1v;gbu>13;gbv>1t;gbw>13;gbx>1v;gby>1;gbz>2q;gcc>2;gcd>13;gce>8;gcf>5y;gcl>5z;gcn>2;gcr>5j;gct>2b;gd>29;gdb>39;gdc>13;gdd>2;gde>1;gdf>1;gdg>e;gdh>13;gdi>1t;gdj>13;gdk>24;gdl>0;gdm>24;gdn>2;gdo>k;gdq>60;gdr>2;gdt>13;gdu>1;gdx>1h;gea>1;geb>2;gec>3k;ged>1;gef>b;geg>1;geh>f;gei>b;gej>12;gek>1;gel>1;geq>1t;ges>b;gev>34;gew>1;gex>61;gey>1g;gez>1i;gfk>2;gga>1j;ggb>3k;ggd>13;gge>13;ggg>1b;ggk>13;ggl>2;ggt>2;ggu>d;ggw>2;gha>2s;ghc>29;ghe>2f;ghk>1l;ghn>1j;gho>62;ghr>1b;ghs>2;ght>5e;gia>13;gib>1;gic>1c;gid>5;gie>d;gig>1b;gih>13;gil>63;gim>2;gin>k;gip>2;giq>1a;gir>1a;gis>5;git>f;gix>1g;giy>13;giz>5;gjk>1b;gjm>13;gjn>m;gjr>13;gju>1b;gka>2;gkd>2;gke>5;gkn>1;gko>13;gkp>38;gku>1c;gl>28;glb>1;glc>24;gld>k;glh>18;glj>24;glk>2q;gll>13;glo>1;glr>3k;glu>24;glw>1;gma>13;gmb>1j;gmd>1;gmg>2;gmh>58;gml>64;gmm>5;gmn>5;gmr>13;gmu>2;gmv>1i;gmx>9;gmy>65;gmz>1;gn>2h;gna>36;gnb>i;gnc>28;gnd>5;gne>1;gng>12;gnh>1;gni>13;gnj>d;gnk>3u;gnl>13;gnm>2;gnn>13;gnq>g;gnr>13;gnt>2;gnu>2;gnw>2m;gnz>1t;goa>d;gob>o;goc>2;god>d;goe>3w;gof>1i;gog>9;goh>58;goi>2;goj>1h;gok>1h;gol>3k;gon>1h;goo>43;gop>b;goq>b;gor>b;gos>v;got>66;gou>5;gov>d;gow>9;gox>1g;goy>24;gpa>1;gpe>m;gpn>2;gqa>1;gqn>6;gqr>24;gra>1h;grb>3k;grc>a;grd>1;grg>2;grh>1;gri>1j;grj>3k;grm>g;grq>2;grr>7;grs>b;grt>2o;gru>1i;grv>3k;grw>2;grx>2;gry>3k;grz>2;gsl>37;gsn>2;gso>1t;gsp>2;gsw>67;gta>6;gtu>13;gu>4g;gua>1;gub>6;guc>o;gud>d;gue>13;guf>13;guh>o;gui>2m;guk>0;gul>8;gum>o;gun>2h;guo>o;gup>13;guq>2h;gur>m;gut>3v;guu>2b;guw>1v;gux>36;guz>3r;gv>68;gva>2h;gvc>6;gve>2;gvf>2;gvj>6;gvl>24;gvm>1;gvn>13;gvo>6;gvp>6;gvr>2f;gvs>2;gvy>13;gwa>d;gwb>1;gwc>1b;gwd>0;gwe>9;gwf>1b;gwg>1;gwi>f;gwj>3u;gwm>13;gwn>1;gwr>q;gwt>18;gwu>13;gww>13;gwx>m;gxx>d;gyb>2;gyd>13;gye>1;gyf>13;gyg>1t;gyi>5;gyl>0;gym>52;gyn>1w;gyo>2f;gyr>2m;gyy>13;gyz>1;gza>10;gzi>2q;gzn>b;ha>1;ha-CM>5u;ha-SD>2e;haa>8;hac>2q;had>b;hae>0;hag>m;hah>2;hai>f;haj>i;hak>4h;hak-Hant>69;hak-TW>69;hal>1a;ham>2;han>9;hao>2;hap>b;haq>9;har>1i;has>f;hav>1g;haw>8;hax>f;hay>9;haz>18;hba>1g;hbb>1;hbn>10;hbo>1q;hbu>11;hch>1e;hdy>1i;he>1q;hed>24;heg>b;heh>9;hei>f;hem>1g;hgm>59;hgw>2;hhi>2;hhr>37;hhy>2;hi>1h;hia>1;hib>1f;hid>8;hif>6a;hig>1;hih>2;hii>6b;hij>5;hik>b;hil>e;hio>3u;hir>6;hit>6c;hiw>1k;hix>6;hji>b;hka>9;hke>1g;hkh>56;hkk>2;hla>2;hlb>1h;hld>1a;hlt>1l;hlu>6d;hma>s;hmb>2g;hmd>6e;hmf>1a;hmj>6f;hmm>s;hmn>s;hmp>s;hmq>6f;hmr>i;hms>s;hmt>2;hmu>b;hmv>1a;hmw>s;hmy>s;hmz>s;hna>5;hnd>1b;hne>1h;hng>3n;hnh>3u;hni>s;hnj>6g;hnj-Hmng>6h;hnm>4h;hnn>e;hno>1b;hns>1y;ho>2;hoa>1j;hob>2;hoc>1h;hod>1;hoe>1;hoh>y;hoi>8;hoj>1h;hol>3n;hom>1u;hoo>1g;hop>8;hor>24;hot>2;hov>b;how>6i;hoy>1h;hpo>3l;hr>4p;hra>i;hrc>2;hre>1a;hrk>b;hrm>s;hro>1a;hrp>13;hrt>6j;hru>i;hrw>2;hrx>6;hrz>2q;hsb>58;hsn>4h;hss>y;ht>6k;hti>b;hto>o;hts>9;htu>b;htx>6c;hu>6l;hub>1f;huc>3u;hud>b;hue>1e;huf>2;hug>1f;huh>20;hui>2;huk>b;hul>2;hum>1g;hup>8;hur>f;hus>1e;hut>2f;huu>1f;huv>1e;huw>b;hux>1f;huy>1q;huz>k;hvc>6k;hve>1e;hvk>19;hvn>b;hvv>1e;hwa>d;hwc>8;hwo>1;hy>2x;hya>5;hyw>2x;hz>59;ia>2v;iai>19;ian>2;iar>2;iba>g;ibb>1;ibd>13;ibe>1;ibg>e;ibh>1a;ibl>e;ibm>1;ibn>1;ibr>1;ibu>b;iby>1;ica>1v;ich>1;icr>o;id>b;ida>3r;idb>i;idc>1;idd>1v;ide>1;idi>2;idr>1u;ids>1;idt>11;idu>1;ie>5m;ifa>e;ifb>e;ife>12;iff>1k;ifk>e;ifm>1z;ifu>e;ify>e;ig>1;igb>1;ige>1;igg>2;igl>1;igm>2;ign>2m;igo>2;igs>2v;igw>1;ihb>b;ihi>1;ihp>b;ihw>13;ii>6m;iin>13;ijc>1;ije>1;ijj>1v;ijn>1;ijs>1;ik>8;ikh>1;iki>1;ikk>1;ikl>1;iko>1;ikp>1;ikr>13;ikt>f;ikv>1;ikw>1;ikx>q;ikz>9;ila>b;ilb>2r;ilg>13;ili>s;ilk>e;ilm>g;ilo>e;ilp>e;ilu>b;ilv>1;imi>2;iml>8;imn>2;imo>2;imr>b;ims>3;imt>1u;imy>6n;in>b;inb>o;ing>8;inh>k;inj>o;inn>e;ino>2;inp>1f;int>3l;inz>8;io>2v;ior>1i;iou>2;iow>8;ipi>2;ipo>2;iqu>1f;iqw>1;ire>b;irh>b;iri>1;irk>9;irn>6;iru>3b;irx>b;iry>e;is>6o;isa>2;isc>1f;isd>e;ish>1;isi>1;isk>18;ism>b;isn>9;iso>1;ist>4p;isu>5;isv>2v;it>3;itb>e;itd>b;ite>2m;iti>e;itk>6p;itl>k;itm>1;ito>2m;itr>2;its>1;itt>e;itv>e;itw>1;itx>b;ity>e;itz>u;iu>4u;ium>s;ivb>e;ivv>e;iw>1q;iwk>e;iwm>2;iwo>b;iws>2;ixc>1e;ixl>u;iya>1;iyo>5;iyx>1z;izh>4o;izm>1;izr>1;izz>1;ja>26;jaa>6;jab>1;jac>u;jad>6q;jae>2;jaf>1;jah>g;jaj>1j;jak>g;jal>b;jam>6r;jan>13;jao>13;jaq>b;jas>19;jat>18;jau>b;jax>b;jay>13;jaz>19;jbe>1q;jbi>13;jbj>b;jbk>2;jbm>1;jbn>2s;jbo>2v;jbr>b;jbt>6;jbu>5;jbw>13;jct>4w;jda>3c;jdg>1b;jdt>k;jeb>1f;jee>2f;jeh>1a;jei>b;jek>d;jel>b;jen>1;jer>1;jet>2;jeu>24;jgb>1g;jge>35;jgk>1;jgo>5;jhi>g;ji>6s;jia>5;jib>1;jic>4b;jid>1;jie>1;jig>13;jil>2;jim>5;jit>9;jiu>s;jiv>w;jiy>s;jje>6t;jjr>1;jka>b;jkm>1l;jko>2;jkp>3l;jku>1;jle>10;jma>2;jmb>1;jmc>9;jmd>b;jmi>1;jml>2f;jmn>1l;jmr>m;jms>1;jmw>2;jmx>1e;jna>6b;jnd>1b;jng>13;jni>1;jnj>0;jnl>1h;jns>1h;job>1g;jod>d;jog>1b;jor>2m;jow>2g;jpa>6u;jpr>1q;jqr>1f;jra>1a;jrb>1q;jrr>1;jrt>1;jru>2b;jua>6;jub>1;juc>6v;jud>d;juh>1;jui>13;juk>1;jul>2f;jum>10;jun>39;juo>1;jup>6;jur>6;jut>55;juu>1;juw>1;juy>39;jv>b;jvd>b;jvn>1y;jw>b;jwi>m;jya>14;jye>1q;jyy>24;ka>35;kaa>6w;kab>6x;kac>1l;kad>1;kag>g;kah>1t;kai>1;kaj>1;kak>e;kam>3r;kao>2g;kap>k;kaq>1f;kav>6;kaw>6y;kax>b;kay>6;kba>13;kbb>6;kbc>6;kbd>k;kbe>13;kbg>3c;kbh>o;kbi>b;kbj>1g;kbk>2;kbl>24;kbm>2;kbn>1t;kbo>1u;kbp>12;kbq>2;kbr>0;kbs>34;kbt>2;kbu>1b;kbv>b;kbw>2;kbx>2;kby>6z;kbz>1;kca>k;kcb>2;kcc>1;kcd>b;kce>1;kcf>1;kcg>1;kch>1;kci>1;kcj>2z;kck>5c;kcl>2;kcm>1t;kcn>q;kco>2;kcp>10;kcq>1;kcs>1;kct>2;kcu>9;kcv>1g;kcw>1g;kcy>7;kcz>9;kda>13;kdc>9;kdd>13;kde>9;kdf>2;kdg>1g;kdh>12;kdi>q;kdj>q;kdk>19;kdl>1;kdm>1;kdn>5c;kdp>1;kdq>2o;kdr>70;kdt>48;kdw>b;kdx>1;kdy>b;kdz>5;kea>71;keb>34;kec>10;ked>9;kee>8;kef>12;keg>10;keh>2;kei>b;kek>u;kel>1g;kem>11;ken>5;keo>q;ker>24;kes>1;ket>k;keu>12;kev>4;kew>2;kex>1h;key>4f;kez>1;kfa>3x;kfb>1h;kfc>4f;kfd>3x;kfe>3b;kff>i;kfg>3x;kfh>4;kfi>3b;kfk>1h;kfl>5;kfm>2q;kfn>5;kfo>d;kfp>1h;kfq>1h;kfr>1h;kfs>1h;kfu>1h;kfv>i;kfw>i;kfx>1h;kfy>1h;kfz>36;kg>1g;kga>d;kgb>b;kge>b;kgf>2;kgj>2f;kgk>6;kgl>13;kgo>10;kgp>6;kgq>b;kgr>b;kgs>13;kgt>1;kgu>2;kgv>b;kgw>b;kgx>b;kgy>5e;kha>i;khb>72;khc>b;khd>b;khe>b;khf>73;khg>14;khh>b;khj>1;khl>2;khn>1h;kho>74;khp>b;khq>2g;khr>i;khs>2;kht>1s;khu>3n;khv>k;khw>1b;khx>1g;khy>1g;khz>2;ki>3r;kia>24;kib>10;kic>8;kid>5;kie>24;kif>2f;kig>b;kih>2;kii>8;kij>2;kil>1;kim>k;kio>8;kip>2f;kiq>b;kis>2;kit>2;kiu>l;kiv>9;kiw>2;kix>i;kiy>b;kiz>9;kj>59;kja>b;kjb>u;kjc>b;kjd>2;kje>b;kjg>21;kjh>k;kji>1j;kjj>2y;kjk>b;kjl>2f;kjm>1a;kjn>13;kjo>1h;kjp>3l;kjq>8;kjr>b;kjs>2;kjt>48;kju>8;kjx>2;kjy>2;kjz>3w;kk>75;kk-AF>18;kk-Arab>1n;kk-CN>1n;kk-IR>2q;kk-MN>76;kka>1;kkb>b;kkc>2;kkd>1;kke>38;kkf>3c;kkg>e;kkh>77;kki>9;kkj>5;kkk>1j;kkl>b;kkm>1;kko>10;kkp>13;kkq>1g;kkr>1;kks>1;kkt>2f;kku>1;kkv>b;kkw>1z;kkx>b;kky>13;kkz>f;kl>78;kla>8;klb>1e;klc>5;kld>13;kle>2f;klf>24;klg>e;klh>2;kli>b;klj>2q;klk>1;kll>e;klm>2;kln>3r;klo>1;klp>2;klq>2;klr>2f;kls>79;klt>2;klu>3k;klv>1k;klw>b;klx>2;kly>b;klz>b;km>3t;kma>m;kmb>3n;kmc>s;kmd>e;kme>5;kmf>2;kmg>2;kmh>2;kmi>1;kmj>1h;kmk>e;kml>e;kmm>i;kmn>2;kmo>2;kmp>5;kmq>0;kms>2;kmt>b;kmu>2;kmv>6;kmw>1g;kmx>2;kmy>1;kmz>2q;kn>3x;kna>1;knb>e;knd>b;kne>e;knf>2z;kni>1;knj>u;knk>3o;knl>b;knm>6;knn>1h;kno>3o;knp>5;knq>g;knr>2;kns>g;knt>6;knu>38;knv>2;knw>59;knx>b;kny>1g;knz>36;ko>7a;koa>2;koc>1;kod>b;koe>1u;kof>1;kog>o;koh>1z;koi>k;kok>1h;kol>2;koo>q;kop>2;koq>34;kos>4k;kot>5;kou>24;kov>1;kow>1;koy>8;koz>2;kpa>1;kpc>o;kpd>b;kpe>3k;kpf>2;kpg>4k;kph>m;kpi>b;kpj>6;kpk>1;kpl>1g;kpm>1a;kpn>6;kpo>12;kpq>b;kpr>2;kps>b;kpt>k;kpu>b;kpw>2;kpx>2;kpy>k;kpz>q;kqa>2;kqb>2;kqc>2;kqd>1p;kqe>e;kqf>2;kqg>36;kqh>9;kqi>2;kqj>2;kqk>1v;kql>2;kqm>d;kqn>2r;kqo>3k;kqp>24;kqq>6;kqr>g;kqs>38;kqt>g;kqu>1c;kqv>b;kqw>2;kqx>5;kqy>1i;kqz>1c;kr>1;kra>2f;krb>8;krc>k;krd>11;kre>6;krf>1k;krh>1;kri>3o;krj>e;krk>k;krl>4o;krn>3k;kro>3k;krp>1;krr>3t;krs>1u;krt>3p;kru>1h;krv>3t;krw>3k;krx>37;kry>2y;krz>b;ks>56;ksb>9;ksc>e;ksd>2;kse>2;ksf>5;ksg>1j;ksh>58;ksi>2;ksj>2;ksk>8;ksl>2;ksm>1;ksn>e;kso>1;ksp>1t;ksq>1;ksr>2;kss>3k;kst>36;ksu>1s;ksv>1g;ksw>3l;ksx>b;ksz>1h;kta>1a;ktb>1i;ktc>1;ktd>13;kte>2f;ktf>1g;ktg>13;kth>24;kti>b;ktj>d;ktk>2;ktl>2q;ktm>2;ktn>6;kto>2;ktp>6e;ktq>e;kts>b;ktt>b;ktu>1g;ktv>1a;ktw>8;ktx>6;kty>1g;ktz>59;ku>l;ku-AM>7b;ku-Arab>r;ku-AZ>7c;ku-Cyrl>7b;ku-GE>c;ku-IQ>r;ku-IR>2q;ku-LB>7d;ku-TM>7e;ku-Yezi>7f;kub>1;kuc>b;kud>2;kue>2;kuf>21;kug>1;kuh>1;kui>6;kuj>9;kuk>b;kul>1;kum>k;kun>7g;kuo>2;kup>2;kuq>6;kus>m;kut>f;kuu>8;kuv>b;kuw>1t;kux>13;kuy>13;kuz>20;kv>k;kva>k;kvb>b;kvc>2;kvd>b;kve>g;kvf>24;kvg>2;kvh>b;kvi>24;kvj>5;kvl>1l;kvm>5;kvn>o;kvo>b;kvp>b;kvq>3l;kvr>b;kvt>3l;kvv>b;kvw>b;kvx>1b;kvy>5i;kvz>b;kw>29;kwa>6;kwb>1;kwc>1z;kwd>1j;kwe>b;kwf>1j;kwg>24;kwh>b;kwi>o;kwj>2;kwk>f;kwl>1;kwm>59;kwn>59;kwo>2;kwp>d;kwr>b;kws>1g;kwt>b;kwu>5;kwv>24;kww>1y;kwx>1h;kwy>3n;kwz>3n;kxa>2;kxb>d;kxc>0;kxd>3z;kxf>3l;kxi>g;kxj>24;kxk>3l;kxm>48;kxn>g;kxo>6;kxp>1b;kxq>b;kxr>2;kxt>2;kxv>i;kxw>2;kxx>1z;kxy>1a;kxz>2;ky>5b;ky-Arab>1n;ky-CN>1n;ky-Latn>l;ky-TR>l;kya>9;kyb>e;kyc>2;kyd>b;kye>m;kyf>d;kyg>2;kyh>8;kyi>g;kyj>e;kyk>e;kyl>8;kym>1t;kyn>e;kyo>b;kyq>24;kyr>6;kys>g;kyt>b;kyu>5i;kyv>2f;kyw>1h;kyx>2;kyy>2;kyz>6;kza>36;kzb>b;kzc>d;kzd>b;kze>2;kzf>b;kzi>g;kzk>1j;kzl>b;kzm>b;kzn>7h;kzo>34;kzp>b;kzq>2f;kzr>5;kzs>g;kzu>b;kzv>b;kzw>6;kzx>b;kzy>1g;kzz>b;la>7i;laa>e;lab>7j;lac>1e;lad>1q;lae>1h;lag>9;lah>1b;lai>7h;laj>q;lal>1g;lam>2r;lan>1;lap>24;laq>1a;lar>m;las>12;lau>b;law>b;lax>i;laz>2;lb>7k;lbb>2;lbe>k;lbf>1h;lbi>5;lbj>3c;lbl>e;lbm>1h;lbn>7l;lbo>21;lbq>2;lbr>2f;lbt>1a;lbu>2;lbv>2;lbw>b;lbx>b;lby>13;lbz>13;lcc>b;lcd>b;lce>b;lcf>b;lch>3n;lcl>b;lcm>2;lcp>7m;lcq>b;lcs>b;lda>d;ldb>1;ldd>1;ldg>1;ldh>1;ldi>1z;ldj>1;ldk>1;ldl>1;ldm>38;ldn>2v;ldo>1;ldp>1;ldq>1;lea>1g;leb>2r;lec>2m;led>1g;lee>36;lef>m;leh>2r;lei>2;lej>1g;lek>2;lel>1g;lem>5;len>4e;leo>5;lep>7n;leq>2;ler>2;les>1g;let>2;leu>2;lev>b;lew>b;lex>b;ley>b;lez>k;lfa>5;lfb>5;lfn>2v;lg>q;lga>1j;lgb>1j;lgg>q;lgh>1a;lgi>b;lgk>1k;lgl>1j;lgm>1g;lgn>0;lgo>1u;lgq>m;lgr>1j;lgt>2;lgu>1j;lgz>1g;lha>1a;lhh>b;lhi>s;lhm>2f;lhn>g;lhs>27;lht>1k;lhu>s;li>v;lia>3o;lib>2;lic>s;lid>2;lie>1g;lif>2f;lif-Limb>7o;lig>m;lih>2;lij>3;lik>1g;lil>f;lio>b;lip>m;liq>0;lir>3k;lis>7p;liu>10;liv>7q;liw>b;lix>b;liy>1t;liz>1g;lja>13;lje>b;lji>b;ljl>b;ljp>b;ljw>13;ljx>13;lka>11;lkb>3r;lkc>1a;lkd>6;lke>q;lkh>3w;lki>2q;lkj>g;lkl>2;lkm>13;lkn>1k;lko>3r;lkr>1u;lks>3r;lkt>8;lku>13;lky>1u;lla>1;llb>44;llc>38;lld>3;lle>2;llf>2;llg>b;lli>1z;llj>13;llk>g;lll>2;llm>b;lln>24;llp>1k;llq>b;llu>1j;llx>43;lma>38;lmb>1k;lmc>13;lmd>10;lme>24;lmf>b;lmg>2;lmh>2f;lmi>1g;lmj>b;lmk>i;lml>1k;lmn>4f;lmo>3;lmp>5;lmq>b;lmr>b;lmu>1k;lmv>43;lmw>8;lmx>5;lmy>b;ln>1g;lna>1t;lnb>59;lnd>b;lng>6l;lnh>g;lni>2;lnj>13;lnl>1t;lnm>2;lnn>1k;lns>5;lnu>1;lnw>13;lnz>1g;lo>21;loa>b;lob>36;loc>e;loe>b;log>1g;loh>1u;loi>d;loj>2;lok>3o;lol>1g;lom>3k;lon>7h;loo>1g;lop>1;loq>1g;lor>d;los>2;lot>1u;lou>8;low>g;lox>b;loy>2f;loz>2r;lpa>1k;lpe>b;lpn>1l;lpo>6e;lpx>1u;lqr>1u;lra>g;lrc>2q;lre>f;lrg>13;lri>3r;lrk>1b;lrl>2q;lrm>3r;lrn>b;lro>10;lrt>b;lrv>1k;lrz>1k;lsa>2q;lsd>1q;lse>1g;lsi>1l;lsm>q;lsr>2;lss>1b;lt>70;ltc>7r;ltg>7q;lth>q;lti>b;ltn>6;lto>3r;lts>3r;ltu>b;lu>1g;lua>1g;luc>q;lud>4o;lue>2r;luf>2;luh>4h;lui>8;luj>1g;luk>3w;lul>1u;lum>3n;lun>2r;luo>3r;lup>34;luq>7s;lur>b;lus>i;lut>8;luu>2f;luv>y;luw>5;luy>3r;luz>2q;lv>7q;lva>11;lvi>7l;lvk>1j;lvl>1g;lvu>b;lwa>1g;lwe>b;lwg>3r;lwh>1a;lwl>48;lwm>7m;lwo>1u;lwt>b;lww>1k;lxm>2;lya>3w;lyn>2r;lzh>7r;lzl>1k;lzn>1l;lzz>l;lzz-GE>35;lzz-Geor>35;maa>1e;mab>1e;mad>b;mae>1;maf>5;mag>1h;mai>1h;maj>1e;mak>b;mam>u;man>7t;man-Nkoo>7u;maq>1e;mas>3r;mat>1e;mau>1e;mav>6;maw>m;max>b;maz>1e;mba>e;mbb>e;mbc>6;mbd>e;mbe>8;mbf>7v;mbh>2;mbi>e;mbj>6;mbk>2;mbl>6;mbm>1z;mbn>o;mbo>5;mbp>o;mbq>2;mbr>o;mbs>e;mbt>e;mbu>1;mbv>38;mbw>2;mbx>2;mby>1b;mbz>1e;mca>2h;mcb>1f;mcc>2;mcd>1f;mce>1e;mcf>1f;mcg>2b;mch>2b;mci>2;mcj>1;mck>3n;mcl>o;mcm>g;mcn>24;mco>1e;mcp>5;mcq>2;mcr>2;mcs>5;mct>5;mcu>5;mcv>2;mcw>24;mcx>1t;mcy>2;mcz>2;mda>1;mdb>2;mdc>2;mdd>5;mde>7w;mdf>k;mdg>24;mdh>e;mdi>1g;mdj>1g;mdk>1g;mdm>1g;mdn>1t;mdp>1g;mdq>1g;mdr>b;mds>2;mdt>1z;mdu>1z;mdv>1e;mdw>1z;mdx>1i;mdy>1i;mdz>6;mea>5;meb>2;mec>13;med>2;mee>2;meh>1e;mej>b;mek>2;mel>g;mem>13;men>3o;meo>g;mep>13;meq>5;mer>3r;mes>24;met>2;meu>2;mev>3k;mew>1;mey>7;mey-Latn>37;mey-SN>37;mez>8;mfa>7x;mfb>b;mfc>1g;mfd>5;mfe>7y;mff>5;mfg>38;mfh>5;mfi>5u;mfj>5;mfk>5;mfl>1;mfm>1;mfn>1;mfo>1;mfp>b;mfq>12;mfr>13;mft>2;mfu>3n;mfv>37;mfw>2;mfx>0;mfy>1e;mfz>1u;mg>3h;mga>7z;mgb>24;mgc>1u;mgd>1u;mge>24;mgf>b;mgg>5;mgh>44;mgi>1;mgj>1;mgk>b;mgl>2;mgm>11;mgn>1t;mgo>5;mgp>2f;mgq>9;mgr>2r;mgs>9;mgt>2;mgu>2;mgv>9;mgw>9;mgy>9;mgz>9;mh>80;mhb>34;mhc>1e;mhd>9;mhe>g;mhf>2;mhg>13;mhi>q;mhj>18;mhk>5;mhl>2;mhm>44;mhn>3;mho>2r;mhp>b;mhq>8;mhs>b;mht>2b;mhu>i;mhw>3u;mhx>1l;mhy>b;mhz>b;mi>81;mia>8;mib>1e;mic>f;mid>82;mie>1e;mif>5;mig>1e;mih>1e;mii>1e;mij>5;mik>8;mil>1e;mim>1e;min>b;mio>1e;mip>1e;miq>4a;mir>1e;mit>1e;miu>1e;miw>2;mix>1e;miy>1e;miz>1e;mjb>11;mjc>1e;mjd>8;mje>24;mjg>s;mjh>9;mji>s;mjj>2;mjk>2;mjl>1h;mjm>2;mjn>2;mjq>4;mjr>4;mjs>1;mjt>1h;mju>4f;mjv>4;mjw>i;mjx>25;mjy>8;mjz>2f;mk>83;mka>d;mkb>1h;mkc>2;mke>1h;mkf>1;mki>1b;mkj>4k;mkk>5;mkl>1v;mkm>48;mkn>b;mko>1;mkp>2;mkq>8;mkr>2;mks>1e;mkt>19;mku>38;mkv>1k;mkw>1z;mkx>e;mky>b;mkz>11;ml>4;mla>1k;mlb>5;mlc>1a;mle>2;mlf>73;mlh>2;mli>b;mlj>24;mlk>3r;mll>1k;mln>1j;mlo>37;mlp>2;mlr>5;mls>10;mlu>1j;mlv>1k;mlw>5;mlx>1k;mlz>e;mma>1;mmb>b;mmc>1e;mmd>s;mme>1k;mmf>1;mmg>1k;mmh>6;mmi>2;mmm>1k;mmn>e;mmo>2;mmp>2;mmq>2;mmr>s;mmt>2;mmu>5;mmv>6;mmw>1k;mmx>2;mmy>24;mmz>1g;mn>45;mn-CN>46;mn-Mong>46;mna>2;mnb>b;mnc>46;mnd>6;mne>24;mnf>5;mng>1a;mnh>1g;mni>2o;mnj>18;mnk>7t;mnl>1k;mnm>2;mnn>1a;mnp>4h;mnq>g;mnr>8;mns>k;mnu>b;mnv>1j;mnw>3l;mnx>b;mny>44;mnz>b;mo>84;moa>d;moc>2w;mod>8;moe>f;mog>b;moh>f;moi>1;moj>1z;mok>b;mom>4a;moo>1a;mop>49;moq>b;mor>10;mos>36;mot>o;mou>24;mov>8;mow>1z;mox>2;moy>0;moz>24;mpa>9;mpb>13;mpc>13;mpd>6;mpe>0;mpg>24;mph>13;mpi>5;mpj>13;mpk>24;mpl>2;mpm>1e;mpn>2;mpo>2;mpp>2;mpq>6;mpr>1j;mps>2;mpt>2;mpu>6;mpv>2;mpw>6;mpx>2;mpy>b;mpz>48;mqa>b;mqb>5;mqc>b;mqe>2;mqf>b;mqg>b;mqh>1e;mqi>b;mqj>b;mqk>e;mql>1v;mqm>2t;mqn>b;mqo>b;mqp>b;mqq>g;mqr>b;mqs>b;mqt>85;mqu>1u;mqv>2;mqw>2;mqx>b;mqy>b;mqz>2;mr>1h;mra>48;mrb>1k;mrc>8;mrf>b;mrg>i;mrh>i;mrj>k;mrk>19;mrl>4k;mrm>1k;mrn>1j;mro>86;mrp>1k;mrq>2t;mrr>1h;mrs>1k;mrt>1;mru>5;mrv>2t;mrw>e;mrx>b;mry>e;mrz>b;ms>g;ms-CC>87;msb>e;msc>38;mse>24;msf>b;msg>b;msh>3h;msi>g;msj>1g;msk>e;msl>b;msm>e;msn>1k;mso>b;msp>6;msq>19;mss>b;msu>2;msv>5;msw>2z;msx>2;msy>2;msz>2;mt>88;mta>e;mtb>d;mtc>2;mtd>b;mte>1j;mtf>2;mtg>b;mth>b;mti>2;mtj>b;mtk>5;mtl>1;mtm>k;mtn>4a;mto>1e;mtp>2m;mtq>1a;mtr>1h;mts>1f;mtt>1k;mtu>1e;mtv>2;mtw>e;mtx>1e;mty>2;mua>5;mub>24;muc>5;mud>k;mue>w;mug>5;muh>1u;mui>b;muj>24;muk>5e;mum>2;muo>5;muq>s;mur>1u;mus>8;mut>1h;muu>3r;muv>3b;mux>2;muy>5;muz>1i;mva>2;mvb>8;mvd>b;mve>1b;mvf>46;mvg>1e;mvh>24;mvk>2;mvl>13;mvn>2;mvo>1j;mvp>b;mvq>2;mvr>b;mvs>b;mvt>1k;mvu>24;mvv>g;mvw>9;mvx>b;mvy>1b;mvz>1i;mwa>2;mwb>2;mwc>2;mwe>9;mwf>13;mwg>2;mwh>2;mwi>1k;mwk>2g;mwl>5d;mwm>24;mwn>2r;mwo>1k;mwp>13;mwq>1l;mwr>1h;mws>3r;mwt>3l;mwu>1u;mwv>b;mww>6g;mwz>1g;mxa>1e;mxb>1e;mxc>5c;mxd>b;mxe>1k;mxf>5;mxg>3n;mxh>1g;mxi>28;mxj>i;mxk>2;mxl>1v;mxm>2;mxn>b;mxo>2r;mxp>1e;mxq>1e;mxr>g;mxs>1e;mxt>1e;mxu>5;mxv>1e;mxw>2;mxx>d;mxy>1e;mxz>b;my>3l;myb>24;myc>1g;mye>34;myf>0;myg>5;myh>8;myj>1u;myk>2g;myl>b;mym>1i;myo>0;myp>6;myr>1f;myu>6;myv>k;myw>2;myx>q;myy>o;myz>89;mza>1e;mzb>7;mzd>5;mze>2;mzh>2w;mzi>1e;mzj>3k;mzk>1;mzl>1e;mzm>1;mzn>2q;mzo>6;mzp>2m;mzq>b;mzr>6;mzt>g;mzu>2;mzv>1t;mzw>m;mzx>1w;mzz>2;na>4t;naa>b;nab>6;nac>2;nae>b;naf>2;nag>i;naj>38;nak>2;nal>2;nam>13;nan>4h;nan-Hant>69;nan-MO>8a;nan-TW>69;nao>2f;nap>3;naq>59;nar>1;nas>2;nat>1;naw>m;nax>2;nay>13;naz>1e;nb>5s;nba>3n;nbb>1;nbc>i;nbd>1g;nbe>i;nbh>1;nbi>i;nbj>13;nbk>2;nbm>1t;nbn>b;nbo>1;nbp>1;nbq>b;nbr>1;nbt>i;nbu>i;nbv>5;nbw>1g;nby>2;nca>2;ncb>i;ncc>2;ncd>2f;nce>2;ncf>2;ncg>f;nch>1e;nci>1e;ncj>1e;nck>13;ncl>1e;ncm>2;ncn>2;nco>2;ncq>21;ncr>5;nct>i;ncu>m;ncx>1e;ncz>8;nd>5c;nda>1z;ndb>5;ndc>44;ndd>1;ndf>k;ndg>9;ndh>9;ndi>1;ndj>9;ndk>1g;ndl>1g;ndm>24;ndn>1z;ndp>q;ndq>3n;ndr>1;nds>58;ndt>1g;ndu>5;ndv>37;ndw>1g;ndx>b;ndy>1t;ndz>1u;ne>2f;nea>b;neb>d;nec>b;ned>1;nee>19;neg>k;neh>3w;nei>6c;nej>2;nek>19;nem>19;nen>19;neo>1a;neq>1e;ner>b;net>2;neu>2v;nev>21;new>2f;nex>2;ney>d;nez>8;nfa>b;nfd>1;nfl>1j;nfr>m;nfu>5;ng>59;nga>1g;ngb>1g;ngc>1g;ngd>1t;nge>5;ngg>1t;ngh>1c;ngi>1;ngj>5;ngk>13;ngl>44;ngm>4k;ngn>5;ngp>9;ngq>9;ngr>1j;ngs>1;ngt>21;ngu>1e;ngv>5;ngw>1;ngx>1;ngy>5;ngz>1z;nha>13;nhb>d;nhc>1e;nhd>2h;nhe>1e;nhf>13;nhg>1e;nhi>1e;nhk>1e;nhm>1e;nhn>1e;nho>2;nhp>1e;nhq>1e;nhr>3u;nht>1e;nhu>5;nhv>1e;nhw>1e;nhx>1e;nhy>1e;nhz>1e;nia>b;nib>2;nid>13;nie>24;nif>2;nig>13;nih>9;nii>2;nij>b;nik>i;nil>b;nim>9;nin>1;nio>k;niq>3r;nir>b;nis>2;nit>4f;niu>8b;niv>k;niw>2;nix>1g;niy>1g;niz>2;nja>1;njb>i;njd>9;njh>i;nji>13;njj>5;njl>1u;njm>i;njn>i;njo>i;njr>1;njs>b;njt>1y;nju>13;njx>1z;njy>5;njz>i;nka>2r;nkb>i;nkc>5;nkd>i;nke>1j;nkf>i;nkg>2;nkh>i;nki>i;nkj>b;nkk>1k;nkm>2;nkn>3n;nko>m;nkq>m;nkr>4k;nks>b;nkt>9;nku>d;nkv>7h;nkw>1g;nkx>1;nkz>1;nl>v;nla>5;nlc>b;nle>3r;nlg>1j;nli>18;nlj>1g;nlk>b;nll>1h;nlm>1b;nlo>1g;nlq>1l;nlu>m;nlv>1e;nlw>13;nlx>1h;nly>13;nlz>1j;nma>i;nmb>1k;nmc>24;nmd>34;nme>i;nmf>i;nmg>5;nmh>i;nmi>1;nmj>1t;nmk>1k;nml>5;nmm>2f;nmn>3u;nmo>i;nmp>13;nmq>5c;nmr>5;nms>1k;nmt>4k;nmu>8;nmv>13;nmw>2;nmx>2;nmz>12;nn>5s;nna>13;nnb>1g;nnc>24;nnd>1k;nne>3n;nnf>2;nng>i;nnh>5;nni>b;nnj>0;nnk>2;nnl>i;nnm>2;nnn>24;nnp>8c;nnq>9;nnr>13;nnt>8;nnu>m;nnv>13;nnw>36;nny>13;nnz>5;no>5s;noa>o;noc>2;nod>8d;noe>1h;nof>2;nog>k;noh>2;noi>1h;noj>o;nok>8;nol>8;non>8e;nop>2;noq>1g;nos>6m;not>1f;nou>2;nov>2v;now>9;noy>24;npb>3w;npg>1l;nph>i;npl>1e;npn>2;npo>i;nps>b;npu>i;npx>1j;npy>b;nqg>1v;nqk>1v;nql>3n;nqm>b;nqn>2;nqo>7u;nqq>1l;nqt>1;nqy>1l;nr>1c;nra>34;nrb>7g;nre>i;nrf>8f;nrg>1k;nri>i;nrk>13;nrl>13;nrm>g;nrn>8g;nrp>3;nrt>8;nru>s;nrx>13;nrz>2;nsa>i;nsb>1c;nsc>1;nsd>6m;nse>2r;nsf>6m;nsg>9;nsh>5;nsk>4u;nsm>i;nsn>2;nso>1c;nsq>8;nss>2;nst>8h;nsu>1e;nsv>6m;nsw>1k;nsx>3n;nsy>b;nsz>8;ntd>g;ntg>13;nti>36;ntj>13;ntk>9;ntm>1v;nto>1g;ntp>1e;ntr>m;ntu>1j;ntw>8;ntx>1l;nty>8i;ntz>2q;nua>19;nuc>6;nud>2;nue>1t;nuf>s;nug>13;nuh>1;nui>3q;nuj>q;nuk>f;num>8j;nun>1l;nuo>1a;nup>1;nuq>2;nur>2;nus>1u;nut>1a;nuu>1g;nuv>36;nuw>4k;nux>2;nuy>13;nuz>1e;nv>8;nvh>1k;nvm>2;nvo>5;nwa>8;nwb>d;nwc>8k;nwe>5;nwg>13;nwi>1k;nwm>1u;nwo>13;nwr>2;nww>9;nwx>2f;nwy>8;nxa>11;nxd>1g;nxe>b;nxg>b;nxi>9;nxk>1l;nxl>b;nxn>13;nxo>34;nxq>s;nxr>2;nxx>b;ny>7h;nyb>m;nyc>1g;nyd>3r;nye>3n;nyf>3r;nyg>1g;nyh>13;nyi>10;nyj>1g;nyk>3n;nyl>48;nym>9;nyn>q;nyo>q;nyp>q;nyq>2q;nyr>7h;nys>13;nyt>13;nyu>44;nyv>13;nyw>48;nyx>13;nyy>9;nza>5;nzb>34;nzd>1g;nzi>m;nzk>1t;nzm>i;nzr>1;nzu>1z;nzy>24;nzz>2g;oaa>k;oac>k;oak>2c;oar>27;oav>35;obi>8;obk>e;obl>5;obm>8l;obo>e;obr>3l;obt>3s;obu>1;oc>3s;oca>1f;och>8m;oco>29;ocu>1e;oda>1;odk>1b;odt>v;odu>1;ofo>8;ofs>v;ofu>1;ogb>1;ogc>1;ogg>1;ogo>1;ogu>1;oht>6c;ohu>6l;oia>b;oie>1u;oin>2;oj>4u;ojb>f;ojc>f;ojs>4u;ojv>1j;ojw>f;oka>f;okb>1;okc>1g;okd>1;oke>1;okg>13;oki>3r;okk>2;okm>6t;oko>8n;okr>1;oks>1;oku>5;okv>2;okx>1;okz>3t;ola>2f;olb>5;old>9;ole>3w;olk>13;olm>1;olo>4o;olr>1k;olt>70;olu>3n;om>0;oma>8;omb>1k;omc>1f;omg>1f;omi>1g;omk>k;oml>1g;omo>2;omp>8o;omr>8p;omt>3r;omu>1f;omw>2;omx>3l;omy>8q;ona>2w;one>f;ong>2;oni>b;onj>2;onk>2;onn>2;ono>f;onp>i;onr>2;ons>2;ont>2;onu>1k;onx>b;ood>8;oon>1h;oor>1c;opa>1;opk>b;opm>2;opo>2;opt>1e;opy>6;or>39;ora>1j;orc>3r;ore>1f;org>1;orn>g;oro>2;orr>1;ors>g;ort>4f;oru>1b;orv>k;orw>6;orx>1;orz>b;os>c;osa>8r;osc>5n;osd>k;osi>8s;oso>1;osp>28;ost>5;osu>2;osx>58;ota>8t;otb>14;otd>b;ote>1e;oti>6;otk>8u;otl>1e;otm>1e;otn>1e;otq>1e;otr>10;ots>1e;ott>1e;otu>6;otw>f;otx>1e;oty>8v;otz>1e;oub>3k;oue>2;oui>8w;oum>2;ovd>5r;owi>2;owl>29;oyb>21;oyd>0;oym>6;oyy>2;ozm>5;pa>8x;pa-Arab>1b;pa-PK>1b;pab>6;pac>1a;pad>6;pae>1g;paf>6;pag>e;pah>6;pai>1;pak>6;pal>8y;pal-Phlp>8z;pam>e;pao>8;pap>90;paq>91;par>8;pas>b;pau>92;pav>6;paw>8;pax>6;pay>4b;paz>6;pbb>o;pbc>1w;pbe>1e;pbf>1e;pbg>2b;pbh>2b;pbi>5;pbl>1;pbm>1e;pbn>1;pbo>2z;pbp>38;pbr>9;pbs>1e;pbt>18;pbv>i;pby>2;pca>1e;pcb>3t;pcc>s;pcd>3s;pce>3l;pcf>4;pcg>4;pch>1h;pci>1h;pcj>4f;pck>i;pcm>1;pcn>1;pcp>2m;pcw>1;pda>2;pdc>8;pdn>b;pdo>b;pdt>f;pdu>1l;pea>b;peb>8;ped>2;pee>b;pef>8;peg>39;pei>1e;pej>8;pek>2;pel>b;pem>1g;peo>93;pep>2;peq>8;pev>2b;pex>2;pey>b;pez>g;pfa>4k;pfe>5;pfl>58;pga>1u;pgd>94;pgg>1h;pgi>2;pgk>1k;pgl>95;pgn>5n;pgs>1;pgu>b;phd>1h;phg>1a;phh>1a;phk>1s;phl>1b;phm>44;phn>96;pho>21;phr>1b;pht>48;phu>48;phv>18;phw>2f;pi>29;pi-Deva>1h;pi-IN>1h;pi-LK>97;pi-MM>3l;pi-Mymr>3l;pi-Sinh>97;pi-TH>48;pi-Thai>48;pia>1e;pib>1f;pic>34;pid>2b;pie>8;pif>4k;pig>1f;pih>98;pij>o;pil>1v;pim>8;pin>2;pio>o;pip>1;pir>6;pis>1j;pit>13;piu>13;piv>1j;piw>9;pix>2;piy>1;piz>19;pjt>13;pka>99;pkb>3r;pkg>2;pkh>25;pkn>13;pko>3r;pkp>9a;pkr>4;pku>b;pl>4z;pla>2;plb>1k;plc>e;pld>29;ple>b;plg>2w;plh>b;plk>1b;pll>3l;pln>o;plo>1e;plr>d;pls>1e;plu>6;plv>e;plw>e;plz>g;pma>1k;pmb>1g;pmd>13;pme>19;pmf>b;pmh>99;pmi>s;pmj>s;pml>9b;pmm>5;pmn>5;pmo>b;pmq>1e;pmr>2;pms>3;pmt>2t;pmw>8;pmx>i;pmy>b;pmz>1e;pna>g;pnc>b;pnd>3n;pne>g;png>1;pnh>9a;pni>b;pnj>13;pnk>2m;pnl>36;pnm>g;pnn>2;pno>1f;pnp>b;pnq>36;pnr>2;pns>b;pnt>a;pnt-Cyrl>k;pnt-Latn>l;pnt-RU>k;pnt-TR>l;pnv>13;pnw>13;pnx>21;pny>5;pnz>1t;poc>u;poe>1e;pof>1g;pog>6;poh>u;poi>1e;pok>6;pom>8;pon>4k;poo>8;pop>19;poq>1e;pos>1e;pot>8;pov>2z;pow>1e;poy>9;ppe>2;ppi>1e;ppk>b;ppl>4e;ppm>b;ppn>2;ppo>2;ppp>1g;ppq>2;pps>1e;ppt>2;pqa>1;pqm>f;prc>18;prd>2q;pre>2a;prf>e;prg>4z;prh>e;pri>19;prk>1l;prm>2;pro>3s;prq>1f;prr>6;prt>48;pru>b;prw>2;prx>56;ps>18;psa>b;pse>b;psh>18;psi>18;psm>2m;psn>b;psq>2;pss>2;pst>1b;psu>99;psw>1k;psy>8;pt>6;pta>2h;pth>6;pti>13;ptn>b;pto>6;ptp>2;ptr>1k;ptt>b;ptu>b;ptv>1k;ptw>f;pua>1e;pub>i;puc>b;pud>b;pue>2w;puf>b;pug>36;pui>o;puj>b;pum>2f;puo>1a;pup>2;puq>2m;pur>6;put>b;puu>34;puw>4k;pux>2;puy>8;pwa>2;pwb>1;pwg>2;pwi>8;pwm>e;pwn>23;pwo>3l;pwr>1h;pww>48;pxm>1e;pye>d;pym>1;pyn>6;pyu>23;pyx>3l;pyy>1l;pze>1;pzh>23;pzn>1l;qu>1f;qua>8;qub>1f;quc>u;qud>w;quf>1f;qug>w;qui>8;quk>1f;qul>2m;qum>u;qun>8;qup>1f;quq>28;qur>1f;qus>2w;quv>u;quw>w;qux>1f;quy>1f;qva>1f;qvc>1f;qve>1f;qvh>1f;qvi>w;qvj>w;qvl>1f;qvm>1f;qvn>1f;qvo>1f;qvp>1f;qvs>1f;qvw>1f;qvz>w;qwa>1f;qwc>1f;qwh>1f;qwm>6l;qws>1f;qwt>8;qxa>1f;qxc>1f;qxh>1f;qxl>w;qxn>1f;qxo>1f;qxp>1f;qxq>2q;qxr>w;qxt>1f;qxu>1f;qxw>1f;qya>2v;qyp>8;raa>2f;rab>2f;rac>b;rad>1a;raf>2f;rag>3r;rah>2o;rai>2;raj>1h;rak>2;ram>6;ran>b;rao>2;rap>20;rar>9a;rav>2f;raw>1l;rax>1;ray>2t;raz>b;rbb>3l;rbk>e;rbl>e;rbp>13;rcf>9c;rdb>2q;rea>2;reb>b;ree>g;reg>9;rei>39;rej>b;rel>3r;rem>1f;ren>1a;res>1;ret>b;rey>2m;rga>1k;rgn>3;rgr>1f;rgs>1a;rgu>b;rhg>9d;rhp>2;ria>i;rif>9e;ril>1l;rim>9;rin>1;rir>b;rit>13;riu>b;rjg>b;rji>2f;rjs>2f;rka>3t;rkb>6;rkh>9a;rki>3l;rkm>36;rkt>2c;rkw>13;rm>67;rma>4a;rmb>13;rmc>9f;rmd>55;rme>29;rmf>5p;rmg>5s;rmh>b;rmi>2x;rmk>2;rml>4z;rmm>b;rmn>9g;rmo>67;rmp>2;rmq>28;rmt>2q;rmu>5r;rmw>29;rmx>1a;rmz>1s;rn>9h;rnd>1g;rng>44;rnl>i;rnn>b;rnr>13;rnw>9;ro>84;rob>b;roc>1a;rod>1;roe>2;rof>9;rog>1a;rol>e;rom>84;roo>2;rop>13;ror>b;rou>24;row>b;rpn>1k;rpt>2;rri>1j;rrm>81;rro>2;rrt>13;rsb>9g;rsk>9i;rsw>1;rtc>1l;rth>b;rtm>43;rtw>1h;ru>k;rub>q;ruc>q;rue>4w;ruf>9;rug>1j;rui>9;ruk>1;ruo>4p;rup>84;ruq>9j;rut>k;ruu>g;ruy>1;ruz>1;rw>9k;rwa>2;rwk>9;rwl>9;rwm>q;rwo>2;rwr>1h;rxd>13;rxw>13;ryu>1r;sa>1h;saa>24;sab>52;sac>8;sad>9;sae>6;saf>m;sah>k;saj>b;sak>34;sam>9l;sao>b;saq>3r;sar>2m;sas>b;sat>9m;sau>b;sav>37;saw>b;sax>1k;say>1;saz>9n;sba>24;sbb>1j;sbc>2;sbd>36;sbe>2;sbg>b;sbh>2;sbi>2;sbj>24;sbk>9;sbl>e;sbm>9;sbn>1b;sbo>g;sbp>9;sbq>2;sbr>b;sbs>59;sbt>b;sbu>3c;sbv>3;sbw>34;sbx>b;sby>2r;sbz>1t;sc>3;scb>1a;sce>s;scf>52;scg>b;sch>i;sci>9o;sck>1h;scl>1b;scn>3;sco>29;scp>2f;scs>f;sct>21;scu>6b;scv>1;scw>1;scx>9p;sd>1b;sd-Deva>1h;sd-IN>1h;sd-Khoj>9q;sd-Sind>9r;sda>b;sdb>r;sdc>3;sde>1;sdf>r;sdg>18;sdh>2q;sdj>1z;sdk>2;sdn>3;sdo>g;sdq>b;sdr>2c;sds>16;sdu>b;sdx>g;se>5s;sea>g;seb>d;sec>f;sed>1a;see>8;sef>d;seg>9;seh>44;sei>1e;sej>2;sek>f;sel>k;sen>36;seo>2;sep>36;seq>36;ser>8;ses>2g;set>b;seu>b;sev>d;sew>2;sey>w;sez>1l;sfe>e;sfm>6e;sfw>m;sg>1t;sga>5w;sgb>e;sgc>3r;sgd>e;sge>b;sgh>91;sgi>5;sgj>1h;sgm>3r;sgp>i;sgr>2q;sgs>70;sgt>3w;sgu>b;sgw>1i;sgy>18;sgz>2;sha>1;shb>6;shc>1g;shd>1b;she>0;shg>3u;shh>8;shi>62;shj>10;shk>1u;shm>2q;shn>3l;sho>1;shp>1f;shq>2r;shr>1g;shs>f;sht>8;shu>7w;shv>y;shw>10;shy>6x;shz>2g;si>97;sia>k;sib>g;sid>0;sie>2r;sif>36;sig>m;sih>19;sii>i;sij>2;sik>6;sil>m;sim>2;sip>3c;siq>2;sir>1;sis>8;siu>2;siv>2;siw>2;six>2;siy>2q;siz>17;sja>o;sjb>b;sjc>4h;sjd>k;sje>5r;sjg>24;sjl>i;sjm>e;sjp>1h;sjr>2;sjt>k;sju>5r;sjw>8;sk>9f;ska>8;skb>48;skc>2;skd>8;ske>1k;skf>6;skg>3h;skh>b;ski>b;skj>2f;skm>2;skn>e;sko>b;skp>g;skq>36;skr>1b;sks>2;skt>1g;sku>1k;skv>b;skw>1w;skx>b;sky>1j;skz>b;sl>9s;slc>o;sld>36;sle>3x;slg>b;slh>8;sli>4z;slj>6;sll>2;slm>e;sln>8;slp>b;slr>s;slu>b;slw>2;slx>1g;sly>b;slz>b;sm>9t;sma>5r;smb>2;smc>2;smf>2;smg>2;smh>6m;smj>5r;smk>e;sml>e;smn>5p;smp>9u;smq>2;smr>b;sms>5p;smt>i;smu>3t;smw>b;smx>1g;smy>2q;smz>2;sn>5c;snc>2;sne>g;snf>37;sng>1g;sni>1f;snj>1t;snk>2g;snl>e;snm>q;snn>o;sno>8;snp>2;snq>34;snr>2;sns>1k;snu>b;snv>g;snw>m;snx>2;sny>2;snz>2;so>61;soa>9v;sob>b;soc>1g;sod>1g;soe>1g;sog>9w;soi>2f;sok>24;sol>2;soo>1g;sop>1g;soq>2;sor>24;sos>36;sou>48;sov>92;sow>2;sox>5;soy>1v;soz>9;spb>b;spc>2b;spd>2;spe>2;spg>g;spi>b;spk>2;spl>2;spm>2;spn>2h;spo>8;spp>2g;spq>1f;spr>b;sps>2;spt>3c;spv>39;sq>9x;sqa>1;sqh>1;sqm>1t;sqo>2q;sqq>21;sqt>t;squ>f;sr>9i;sr-ME>9y;sr-RO>84;sr-TR>l;sra>2;srb>9z;sre>b;srf>2;srg>e;srh>1n;sri>o;srk>g;srl>b;srm>1y;srn>1y;sro>3;srq>2m;srr>37;srs>f;srt>b;sru>6;srv>e;srw>b;srx>1h;sry>2;srz>2q;ss>1c;ssb>e;ssc>9;ssd>2;sse>e;ssf>23;ssg>2;ssh>a0;ssj>2;ssl>m;ssm>g;ssn>3r;sso>2;ssq>b;sss>21;sst>2;ssu>2;ssv>1k;ssx>2;ssy>7g;ssz>2;st>1c;sta>2r;stb>e;std>i;ste>b;stf>2;stg>1a;sth>5w;sti>1a;stj>36;stk>2;stl>v;stm>2;stn>1j;sto>f;stp>1e;stq>58;str>f;sts>18;stt>1a;stu>77;stu-CN>a1;stu-Tale>a1;stv>1i;stw>4k;sty>k;su>b;sua>2;sub>1g;suc>e;sue>2;sug>2;sui>2;suj>9;suk>9;suo>2;suq>0;sur>1;sus>38;sut>4a;suv>i;suw>9;suy>6;suz>2f;sv>5r;sva>35;svb>2;svc>4v;sve>b;svm>3;svs>1j;sw>9;swb>a2;swf>1g;swg>58;swi>6i;swj>34;swk>7h;swm>2;swo>6;swp>2;swq>5;swr>b;sws>b;swt>b;swu>b;swv>1h;sww>1k;swx>6;swy>24;sxb>3r;sxe>34;sxn>b;sxr>23;sxs>1;sxu>a3;sxw>1v;sya>b;syb>e;syc>6j;syi>34;syk>1;syl>2c;sym>36;syn>a4;syo>a5;syr>1p;sys>24;syw>2f;syx>34;sza>g;szb>b;szc>g;szg>1g;szl>4z;szn>b;szp>b;szv>5;szw>b;szy>23;ta>3b;taa>8;tab>k;tac>1e;tad>b;tae>6;taf>6;tag>10;taj>2f;tak>1;tal>1;tan>1;tao>23;tap>1g;taq>2g;tar>1e;tas>1a;tau>8;tav>o;taw>2;tax>24;tay>23;taz>10;tba>6;tbc>2;tbd>2;tbe>1j;tbf>2;tbg>2;tbh>13;tbi>10;tbj>2;tbk>a6;tbl>e;tbm>1g;tbn>o;tbo>2;tbp>b;tbs>2;tbt>1g;tbu>1e;tbv>2;tbw>e;tbx>2;tby>b;tbz>1v;tca>6;tcb>8;tcc>9;tcd>m;tce>f;tcf>1e;tcg>b;tch>a7;tci>2;tck>34;tcm>b;tcn>2f;tco>3l;tcp>1l;tcq>b;tcs>13;tcu>1e;tcw>1e;tcx>3b;tcy>3x;tcz>i;tda>a8;tdb>1h;tdc>o;tdd>a1;tde>2g;tdg>2f;tdh>2f;tdi>b;tdj>b;tdk>1;tdl>1;tdm>1w;tdn>b;tdo>1;tdq>1;tdr>1a;tds>b;tdt>11;tdv>1;tdx>3h;tdy>e;te>4f;tea>g;teb>w;tec>3r;ted>d;tee>1e;tef>i;teg>34;teh>2w;tei>2;tek>1g;tem>3o;ten>o;teo>q;tep>1e;teq>10;ter>6;tes>8s;tet>11;teu>q;tev>b;tew>8;tex>1u;tey>10;tez>3p;tfi>1v;tfn>8;tfo>b;tfr>52;tft>b;tg>91;tg-Arab>1b;tg-PK>1b;tga>3r;tgb>g;tgc>2;tgd>1;tge>2f;tgf>3w;tgh>a9;tgi>2;tgj>i;tgn>e;tgo>2;tgp>1k;tgq>g;tgs>1k;tgt>e;tgu>2;tgv>6;tgw>d;tgx>f;tgy>1u;tgz>13;th>48;thd>13;the>2f;thf>2f;thh>1e;thi>aa;thk>3r;thl>2f;thm>48;thp>f;thq>2f;thr>2f;ths>2f;tht>f;thu>1u;thv>6x;thy>1;thz>3p;ti>1i;tic>10;tif>2;tig>47;tih>g;tii>1g;tij>2f;tik>5;til>8;tim>2;tin>k;tio>2;tip>b;tiq>36;tis>e;tit>o;tiu>e;tiv>1;tiw>13;tix>8;tiy>e;tja>3k;tjg>b;tji>s;tjj>13;tjl>3l;tjn>d;tjo>7;tjp>13;tjs>s;tju>13;tjw>13;tk>ab;tka>6;tkb>1h;tkd>11;tke>44;tkf>6;tkg>3h;tkl>ac;tkp>1j;tkq>1;tkr>2y;tks>2q;tkt>2f;tku>1e;tkv>2;tkw>1j;tkx>b;tkz>1a;tl>e;tla>1e;tlb>b;tlc>1e;tld>b;tlf>2;tlg>b;tli>8;tlj>q;tlk>b;tll>1g;tlm>1k;tln>b;tlp>1e;tlq>1l;tlr>1j;tls>1k;tlt>b;tlu>b;tlv>b;tlx>2;tly>2y;tma>24;tmb>1k;tmc>24;tmd>2;tme>6;tmf>2h;tmg>b;tmh>3p;tmi>1k;tmj>b;tml>b;tmm>1a;tmn>b;tmo>g;tmq>2;tmr>3i;tmt>1k;tmu>b;tmv>1g;tmw>g;tmy>2;tmz>2b;tn>1c;tna>2m;tnb>o;tnc>o;tnd>o;tng>24;tnh>2;tni>b;tnk>1k;tnl>1k;tnm>b;tnn>1k;tno>2m;tnp>1k;tnq>ad;tnr>37;tns>2;tnt>b;tnv>4d;tnw>b;tnx>1j;tny>9;to>8j;tob>2w;toc>1e;tod>38;tof>2;tog>7h;toh>44;toi>2r;toj>1e;tok>2v;tol>8;tom>b;too>1e;top>1e;toq>1u;tor>1g;tos>1e;tou>1a;tov>2q;tow>8;tox>92;toy>b;toz>5;tpa>2;tpc>1e;tpe>25;tpf>b;tpg>b;tpi>2;tpj>2h;tpk>6;tpl>1e;tpm>m;tpn>6;tpp>1e;tpr>6;tpt>1e;tpu>3t;tpv>4c;tpx>1e;tpy>6;tpz>2;tqb>6;tql>1k;tqm>2;tqn>8;tqo>2;tqp>2;tqt>1e;tqu>1j;tqw>8;tr>l;tra>18;trb>2;trc>1e;tre>b;trf>a9;trg>1q;trh>2;tri>1y;trj>24;trl>29;trm>18;trn>2m;tro>i;trp>i;trq>1e;trr>1f;trs>1e;trt>b;tru>l;trv>23;trw>1b;trx>g;try>i;trz>6;ts>1c;tsa>1z;tsb>0;tsc>44;tsd>a;tsg>e;tsh>5;tsi>f;tsj>3w;tsl>1a;tsp>36;tsr>1k;tst>2g;tsu>23;tsv>34;tsw>1;tsx>2;tsz>1e;tt>k;tta>f;ttb>1;ttc>u;ttd>2;tte>2;ttf>5;tth>21;tti>b;ttj>q;ttk>o;ttl>2r;ttm>f;ttn>b;tto>21;ttp>b;ttr>1;tts>48;ttt>2y;ttu>2;ttv>2;ttw>g;tty>b;ttz>2f;tua>2;tub>8;tuc>2;tud>6;tue>o;tuf>o;tug>24;tuh>2;tui>5;tuj>b;tul>1;tum>7h;tun>8;tuo>6;tuq>24;tus>f;tuu>8;tuv>3r;tux>6;tuy>3r;tuz>36;tva>1j;tvd>1;tve>b;tvi>1;tvk>1k;tvl>ae;tvm>b;tvn>3l;tvo>b;tvs>3r;tvt>i;tvu>5;tvw>b;tvx>23;twa>8;twb>e;twd>v;twe>b;twf>8;twg>b;twh>1a;twl>44;twm>3c;twn>5;two>3u;twp>2;twq>3p;twr>1e;twt>6;twu>b;tww>2;twx>44;twy>b;txa>g;txe>b;txg>af;txi>6;txj>1;txm>b;txn>b;txo>ag;txq>b;txs>b;txt>b;txu>6;txx>g;txy>3h;ty>2t;tya>2;tye>1;tyh>1a;tyi>1z;tyj>1a;tyl>1a;tyn>b;typ>13;tyr>3m;tys>1a;tyt>1a;tyu>3u;tyv>k;tyx>1z;tyy>1;tyz>1a;tzh>1e;tzj>u;tzl>2v;tzm>9e;tzn>b;tzo>1e;tzx>2;uam>6;uar>2;uba>1;ubi>24;ubl>e;ubr>2;ubu>2;uby>l;uda>1;ude>k;udg>4;udi>k;udj>b;udl>5;udm>k;udu>10;ues>b;ufi>2;ug>1n;ug-Cyrl>75;ug-KZ>75;ug-MN>45;uga>ah;ugb>13;uge>1j;ugh>k;ugo>48;uha>1;uhn>b;uis>2;uiv>5;uji>1;uk>4w;uka>b;ukg>2;ukh>1t;uki>39;ukk>1l;ukp>1;ukq>1;uku>1;ukv>1u;ukw>1;uky>13;ula>1;ulb>1;ulc>k;ule>2w;ulf>b;uli>4k;ulk>13;ulm>b;uln>2;ulu>b;ulw>4a;uly>1;uma>8;umb>3n;umd>13;umg>13;umi>g;umm>1;umn>1l;umo>6;ump>13;umr>13;ums>b;una>2;und>en:8;und-419>es:ai;und-AD>ca:aj;und-Adlm>ff:5o;und-AE>ar:a0;und-AF>fa:18;und-Aghb>xag:ak;und-Ahom>aho:1m;und-AL>sq:9x;und-AM>hy:2x;und-AO>pt:3n;und-AR>es:2w;und-Arab>ar:17;und-Arab-AF>fa:18;und-Arab-AZ>az:al;und-Arab-BN>ms:am;und-Arab-CC>ms:87;und-Arab-CN>ug:1n;und-Arab-GB>ur:an;und-Arab-ID>ms:ao;und-Arab-IN>ur:56;und-Arab-IR>fa:2q;und-Arab-KH>cja:4m;und-Arab-MM>rhg:ap;und-Arab-MN>kk:76;und-Arab-MU>ur:aq;und-Arab-NG>ha:ar;und-Arab-PK>ur:1b;und-Arab-TH>mfa:7x;und-Arab-TJ>fa:h;und-Arab-TR>apc:8t;und-Arab-YT>swb:a2;und-Armi>arc:2i;und-Armn>hy:2x;und-AS>sm:as;und-AT>de:32;und-Avst>ae:15;und-AW>nl:at;und-AX>sv:au;und-AZ>az:2y;und-BA>bs:3y;und-Bali>ban:6y;und-Bamu>bax:33;und-Bass>bsq:av;und-Batk>bbc:40;und-BD>bn:2c;und-BE>nl:aw;und-Beng>bn:2c;und-Berf>zag:ax;und-BF>fr:36;und-BG>bg:3d;und-BH>ar:n;und-Bhks>sa:ay;und-BI>rn:9h;und-BJ>fr:1v;und-BL>fr:az;und-BN>ms:3z;und-BO>es:2m;und-Bopo>zh:b0;und-BQ>pap:b1;und-BR>pt:6;und-Brah>pka:99;und-Brai>fr:b2;und-BT>dz:3w;und-Bugi>bug:b3;und-Buhd>bku:b4;und-BV>no:b5;und-BY>ru:3a;und-Cakm>ccp:4d;und-Cans>iu:4u;und-Cari>xcr:b6;und-CC>ms:87;und-CD>fr:1g;und-CF>sg:1t;und-CG>fr:1z;und-CH>de:67;und-Cham>cjm:4n;und-Cher>chr:4l;und-Chrs>xco:b7;und-CI>fr:d;und-CL>es:20;und-CM>fr:5;und-CN>zh:4h;und-CO>es:o;und-Copt>cop:4s;und-Cpmn>b8;und-Cprt>ecy:5g;und-CR>es:3v;und-CU>es:7s;und-CV>pt:71;und-CW>pap:90;und-CY>el:b9;und-Cyrl>ru:k;und-Cyrl-AF>kaa:ba;und-Cyrl-AL>mk:bb;und-Cyrl-AZ>az:7c;und-Cyrl-BA>sr:bc;und-Cyrl-BG>bg:3d;und-Cyrl-GE>ab:c;und-Cyrl-GR>mk:bd;und-Cyrl-IR>kaa:be;und-Cyrl-JO>ady:bf;und-Cyrl-KG>ky:5b;und-Cyrl-MD>uk:bg;und-Cyrl-ME>sr:bh;und-Cyrl-MK>mk:83;und-Cyrl-MN>mn:45;und-Cyrl-RO>bg:bi;und-Cyrl-RS>sr:9i;und-Cyrl-SK>uk:bj;und-Cyrl-TJ>tg:91;und-Cyrl-TR>kbd:bk;und-Cyrl-UA>uk:4w;und-Cyrl-UZ>uz:6w;und-Cyrl-XK>sr:bl;und-CZ>cs:4y;und-DE>de:58;und-Deva>hi:1h;und-Deva-BT>ne:bm;und-Deva-FJ>hif:6a;und-Deva-MU>bho:bn;und-Deva-NP>ne:2f;und-Deva-PK>btv:41;und-Diak>dv:bo;und-DJ>fr:bp;und-DK>da:55;und-DO>es:bq;und-Dogr>doi:br;und-Dupl>fr:bs;und-DZ>ar:7;und-EA>es:bt;und-EC>es:w;und-EE>et:5m;und-EG>ar:17;und-Egyp>egy:5h;und-EH>ar:bu;und-Elba>sq:bv;und-Elym>arc:bw;und-ER>ti:47;und-ES>es:28;und-ET>am:1i;und-Ethi>am:1i;und-Ethi-ER>ti:47;und-FI>fi:5p;und-FO>fo:5t;und-FR>fr:3s;und-GA>fr:34;und-Gara>wo:bx;und-GE>ka:35;und-Geor>ka:35;und-GF>fr:5j;und-GH>ak:m;und-GL>kl:78;und-Glag>cu:51;und-GN>fr:38;und-Gong>wsg:by;und-Gonm>esg:5l;und-Goth>got:66;und-GP>fr:5y;und-GQ>es:3q;und-GR>el:a;und-Gran>sa:8v;und-Grek>el:a;und-Grek-TR>bgx:3e;und-GT>es:u;und-Gujr>gu:4g;und-Gukh>gvr:bz;und-Guru>pa:8x;und-GW>pt:2z;und-Hanb>zh:c0;und-Hang>ko:6t;und-Hani>zh:6i;und-Hano>hnn:c1;und-Hans>zh:4h;und-Hant>zh:69;und-Hant-CA>yue:c2;und-Hant-CN>yue:7r;und-Hatr>arc:2j;und-Hebr>he:1q;und-Hebr-SE>yi:c3;und-Hebr-UA>yi:6s;und-Hebr-US>yi:c4;und-Hira>ja:c5;und-HK>zh:c6;und-Hluw>hlu:6d;und-Hmng>hnj:6h;und-Hmnp>mww:6g;und-Hmnp-AU>hnj:c7;und-Hmnp-FR>hnj:c8;und-Hmnp-GF>hnj:c9;und-Hmnp-LA>hnj:ca;und-Hmnp-MM>hnj:cb;und-Hmnp-SR>hnj:cc;und-Hmnp-TH>hnj:cd;und-HN>es:4b;und-HR>hr:4p;und-HT>ht:6k;und-HU>hu:6l;und-Hung>hu:ce;und-IC>es:cf;und-ID>id:b;und-IL>he:1q;und-IN>hi:1h;und-IQ>ar:r;und-IR>fa:2q;und-IS>is:6o;und-IT>it:3;und-Ital>ett:5n;und-Jamo>ko:cg;und-Java>jv:8s;und-JO>ar:ch;und-JP>ja:26;und-Jpan>ja:26;und-Jurc>juc:6v;und-Kali>eky:5i;und-Kana>ja:1r;und-Kawi>kaw:ci;und-KE>sw:3r;und-KG>ky:5b;und-KH>km:3t;und-Khar>pgd:94;und-Khmr>km:3t;und-Khoj>sd:9q;und-Kits>zkt:cj;und-KM>ar:ck;und-Knda>kn:3x;und-Kore>ko:7a;und-KP>ko:cl;und-KR>ko:7a;und-Krai>bap:31;und-Kthi>bho:cm;und-KW>ar:1d;und-KZ>ru:75;und-LA>lo:21;und-Lana>nod:8d;und-Lana-MM>stu:77;und-Laoo>lo:21;und-Latn-AE>en:cn;und-Latn-AF>tk:co;und-Latn-AM>ku:cp;und-Latn-BD>en:25;und-Latn-BG>en:cq;und-Latn-BT>en:cr;und-Latn-CC>en:cs;und-Latn-CN>za:s;und-Latn-CY>tr:z;und-Latn-DZ>fr:6x;und-Latn-EG>en:ct;und-Latn-ER>en:7g;und-Latn-ET>en:0;und-Latn-GR>en:9j;und-Latn-HK>en:cu;und-Latn-IL>en:cv;und-Latn-IN>en:i;und-Latn-IQ>en:cw;und-Latn-IR>tk:cx;und-Latn-JO>en:cy;und-Latn-KM>fr:cz;und-Latn-KZ>en:d0;und-Latn-LB>en:d1;und-Latn-LK>en:9o;und-Latn-MA>fr:9e;und-Latn-MK>sq:d2;und-Latn-MM>kac:1l;und-Latn-MO>en:d3;und-Latn-MR>fr:d4;und-Latn-MV>en:d5;und-Latn-NP>en:d6;und-Latn-PK>en:79;und-Latn-RU>en:4o;und-Latn-SD>en:10;und-Latn-SS>en:1u;und-Latn-SY>ku:d7;und-Latn-TD>fr:24;und-Latn-TH>en:85;und-Latn-TN>fr:9b;und-Latn-TW>trv:23;und-Latn-UA>pl:d8;und-Latn-YE>en:60;und-LB>ar:7d;und-Lepc>lep:7n;und-LI>de:d9;und-Limb>lif:7o;und-Lina>lab:7j;und-Linb>gmy:65;und-Lisu>lis:7p;und-LK>si:97;und-LS>st:da;und-LT>lt:70;und-LU>fr:7k;und-LV>lv:7q;und-LY>ar:2s;und-Lyci>xlc:6n;und-Lydi>xld:db;und-MA>ar:2n;und-Mahj>hi:dc;und-Maka>mak:dd;und-Mand>myz:89;und-Mani>xmn:de;und-Marc>bo:df;und-MC>fr:dg;und-MD>ro:5x;und-ME>sr:9y;und-Medf>dmf:5a;und-Mend>men:dh;und-Merc>xmr:di;und-Mero>xmr:dj;und-MF>fr:dk;und-MG>mg:3h;und-MK>mk:83;und-ML>bm:2g;und-Mlym>ml:4;und-MM>my:3l;und-MN>mn:45;und-MO>zh:8a;und-Modi>mr:8p;und-Mong>mn:46;und-MQ>fr:dl;und-MR>ar:dm;und-Mroo>mro:86;und-MT>mt:88;und-Mtei>mni:8o;und-MU>fr:7y;und-Mult>skr:dn;und-MV>dv:5f;und-MX>es:1e;und-MY>ms:g;und-Mymr>my:3l;und-Mymr-IN>kht:1s;und-Mymr-TH>mnw:do;und-MZ>pt:44;und-NA>af:59;und-Nagm>unr:dp;und-Nand>sa:dq;und-Narb>xna:dr;und-Nbat>arc:2k;und-NC>fr:19;und-NE>ha:3p;und-Newa>new:8k;und-NI>es:4a;und-Nkoo>man:7u;und-Nkoo-ML>bm:ds;und-NL>nl:v;und-NO>nb:5s;und-NP>ne:2f;und-Ogam>sga:95;und-Olck>sat:9m;und-OM>ar:y;und-Onao>unr:dt;und-Orkh>otk:8u;und-Orya>or:39;und-Osge>osa:8r;und-Osma>so:du;und-Ougr>oui:8w;und-PA>es:52;und-Palm>arc:2l;und-Pauc>ctd:50;und-Pcun>dv;und-PE>es:1f;und-Perm>kv:dw;und-PF>fr:2t;und-PG>tpi:2;und-PH>fil:e;und-Phag>lzh:dx;und-Phli>pal:8y;und-Phlp>pal:8z;und-Phnx>phn:96;und-PK>ur:1b;und-PL>pl:4z;und-Plrd>hmd:6e;und-PM>fr:dy;und-PR>es:ad;und-Prti>xpr:dz;und-PS>ar:e0;und-PT>pt:5d;und-PW>pau:92;und-PY>gn:2h;und-QA>ar:e1;und-RE>fr:9c;und-Rjng>rej:j;und-RO>ro:84;und-Rohg>rhg:9d;und-RS>sr:9i;und-RU>ru:k;und-Runr>non:8e;und-RW>rw:9k;und-SA>ar:x;und-Samr>smp:9u;und-Sarb>xsa:e2;und-Saur>saz:9n;und-SC>fr:4x;und-SD>ar:2e;und-SE>sv:5r;und-Seal>och:8m;und-Sgnw>ase:2p;und-Shaw>en:5k;und-Shrd>sa:e3;und-SI>sl:9s;und-Sidd>sa:e4;und-Sidt>xsd:e5;und-Sind>sd:9r;und-Sinh>si:97;und-SJ>nb:e6;und-SK>sk:9f;und-SM>it:e7;und-SN>wo:37;und-SO>so:61;und-Sogd>sog:9w;und-Sogo>sog:e8;und-Sora>srb:9z;und-Soyo>cmg:4q;und-SR>nl:1y;und-SS>ar:e9;und-ST>pt:2a;und-Sund>su:ea;und-Sunu>suz:eb;und-SV>es:4e;und-SY>ar:2d;und-Sylo>syl:ec;und-Syrc>syr:1p;und-Tagb>tbw:a6;und-Takr>doi:6b;und-Tale>tdd:a1;und-Talu>khb:72;und-Taml>ta:3b;und-Tang>txg:af;und-Tavt>blt:3m;und-Tayo>tyj:ed;und-TD>ar:7w;und-Telu>te:4f;und-TF>fr:ee;und-Tfng>zgh:62;und-TG>fr:12;und-Tglg>fil:ef;und-TH>th:48;und-Thaa>dv:5f;und-Thai>th:48;und-Thai-CN>lcp:7m;und-Thai-KH>kdt:eg;und-Thai-LA>kdt:73;und-Tibt>bo:14;und-Tibt-BT>dz:3w;und-Tirh>mai:eh;und-TJ>tg:91;und-TK>tkl:ac;und-TL>pt:11;und-TM>tk:ab;und-TN>ar:16;und-Tnsa>nst:8h;und-TO>to:8j;und-Todr>sq:ei;und-Tols>kru:ej;und-Toto>txo:ag;und-TR>tr:l;und-Tutg>sa:ek;und-TV>tvl:ae;und-TW>zh:69;und-TZ>sw:9;und-UA>uk:4w;und-UG>sw:q;und-Ugar>uga:ah;und-UY>es:el;und-UZ>uz:em;und-VA>it:7i;und-Vaii>vai:en;und-VE>es:2b;und-Vith>sq:eo;und-VN>vi:1a;und-VU>bi:1k;und-Wara>hoc:ep;und-Wcho>nnp:8c;und-WF>fr:5v;und-WS>sm:9t;und-XK>sq:22;und-Xpeo>peo:93;und-Xsux>akk:1x;und-YE>ar:t;und-Yezi>ku:7f;und-Yiii>ii:6m;und-YT>fr:42;und-Zanb>cmg:eq;und-ZW>sn:5c;une>1;ung>13;uni>2;unk>6;unm>8;unn>13;unr>2o;unr-Deva>2f;unr-NP>2f;unu>2;unx>2o;unz>b;uon>23;upi>2;upv>1k;ur>1b;ura>1f;urb>6;urc>13;ure>2m;urf>13;urg>2;urh>1;uri>2;urk>48;urm>2;urn>b;uro>2;urp>6;urr>1k;urt>2;uru>6;urv>2;urw>2;urx>2;ury>b;urz>6;usa>2;ush>1b;usi>25;usk>5;usp>u;uss>1;usu>2;uta>1;ute>8;uth>1;utp>1j;utr>1;utu>2;uum>er;uur>1k;uve>19;uvh>2;uvl>2;uwa>13;uya>1;uz>em;uz-AF>18;uz-Arab>18;uz-CN>es;uzs>18;vaa>3b;vae>1t;vaf>2q;vag>m;vah>1h;vai>en;vaj>59;val>2;vam>2;van>2;vao>1k;vap>i;var>1e;vas>1h;vau>1g;vav>1h;vay>2f;vbb>b;vbk>e;ve>1c;vec>3;vem>1;veo>8;vep>4o;ver>1;vgr>1b;vi>1a;vic>et;vid>9;vif>1z;vig>36;vil>2w;vin>9;vit>1;viv>2;vjk>1h;vka>13;vkj>24;vkk>b;vkl>b;vkm>6;vkn>1;vko>b;vkp>i;vkt>b;vku>13;vkz>1;vlp>1k;vls>aw;vma>13;vmb>13;vmc>1e;vmd>3x;vme>b;vmf>58;vmg>2;vmh>2q;vmi>13;vmj>1e;vmk>44;vml>13;vmm>1e;vmp>1e;vmq>1e;vmr>44;vms>b;vmu>13;vmv>8;vmw>44;vmx>1e;vmy>1e;vmz>1e;vnk>1j;vnm>1k;vnp>1k;vo>2v;vor>1;vot>4o;vra>1k;vro>5m;vrs>1j;vrt>1k;vto>b;vum>34;vun>9;vut>5;vwa>s;wa>aw;waa>8;wab>2;wac>8;wad>b;wae>67;waf>6;wag>2;wah>b;wai>b;waj>2;wal>1i;wam>8;wan>d;wao>8;wap>1w;waq>13;war>e;was>8;wat>2;wau>6;wav>1;waw>6;wax>2;way>1y;waz>2;wba>2b;wbb>b;wbe>b;wbf>36;wbh>9;wbi>9;wbj>9;wbk>18;wbl>79;wbm>s;wbp>13;wbq>4f;wbr>1h;wbt>13;wbv>13;wbw>b;wca>6;wci>12;wdd>34;wdg>2;wdj>13;wdk>13;wdt>f;wdu>13;wdy>13;wec>d;wed>2;weg>13;weh>5;wei>2;wem>1v;weo>b;wep>58;wer>2;wes>5;wet>b;weu>1l;wew>b;wfg>b;wga>13;wgb>2;wgg>13;wgi>2;wgo>b;wgu>13;wgy>13;wha>b;whg>2;whk>b;whu>b;wib>36;wic>8;wie>13;wif>13;wig>13;wih>13;wii>2;wij>13;wik>13;wil>13;wim>13;win>8;wir>6;wiu>2;wiv>2;wiy>8;wja>1;wji>1;wka>9;wkd>b;wkr>13;wkw>13;wky>13;wla>2;wle>1i;wlg>13;wlh>11;wli>b;wlk>8;wlm>29;wlo>b;wlr>1k;wls>5v;wlu>13;wlv>2w;wlw>b;wlx>m;wly>2f;wma>1;wmb>13;wmc>2;wmd>6;wme>2f;wmh>11;wmi>13;wmm>b;wmn>19;wmo>2;wms>b;wmt>13;wmw>44;wmx>2;wnb>2;wnc>2;wnd>13;wne>1b;wng>b;wni>ck;wnk>b;wnm>13;wnn>13;wno>b;wnp>2;wnu>2;wnw>8;wny>13;wo>37;woa>13;wob>d;woc>2;wod>b;woe>4k;wof>7t;wog>2;woi>b;wok>5;wom>1;won>1g;woo>b;wor>b;wos>2;wow>b;wpc>2b;wrb>13;wrg>13;wrh>13;wri>13;wrk>13;wrl>13;wrm>13;wro>13;wrp>b;wrr>13;wrs>2;wru>b;wrv>2;wrw>13;wrx>b;wrz>13;wsa>b;wsg>4f;wsi>1k;wsk>2;wsr>2;wss>m;wsu>6;wsv>18;wtb>9;wtf>2;wth>13;wti>0;wtk>2;wtm>1h;wtw>b;wua>13;wub>13;wud>12;wul>b;wum>34;wun>9;wur>13;wut>2;wuu>4h;wuv>2;wux>13;wuy>b;wwa>1v;wwb>13;wwo>1k;wwr>13;www>5;wxw>13;wyb>13;wyi>13;wym>4z;wyn>8;wyr>6;wyy>43;xaa>28;xab>1;xag>ak;xai>6;xaj>6;xak>2b;xal>k;xam>1c;xan>1i;xao>1a;xar>2;xas>k;xat>6;xau>b;xav>6;xaw>8;xay>b;xbb>13;xbd>13;xbe>13;xbg>13;xbi>2;xbj>13;xbm>3s;xbn>g;xbp>13;xbr>b;xbw>6;xby>13;xch>8;xco>b7;xcr>b6;xda>13;xdk>13;xdo>3n;xdq>k;xdy>b;xed>5;xeg>1c;xem>b;xer>6;xes>2;xet>6;xeu>2;xgb>d;xgd>13;xgg>13;xgi>13;xgm>13;xgu>13;xgw>13;xh>1c;xhe>1b;xhm>3t;xhv>1a;xii>1c;xin>u;xir>6;xis>39;xiy>6;xjb>13;xjt>13;xka>1b;xkb>1v;xkc>2q;xkd>b;xke>b;xkf>3w;xkg>2g;xkj>2q;xkk>3t;xkl>b;xkn>b;xkp>2q;xkq>b;xkr>6;xks>b;xkt>m;xku>1z;xkv>3u;xkw>b;xkx>2;xky>g;xkz>cr;xla>2;xlc>6n;xld>db;xly>bw;xma>61;xmb>5;xmc>44;xmd>5;xmf>35;xmg>5;xmh>13;xmj>5;xmm>b;xmn>de;xmo>6;xmp>13;xmq>13;xmr>di;xmt>b;xmu>13;xmv>3h;xmw>3h;xmx>b;xmy>13;xmz>b;xna>dr;xnb>23;xni>13;xnj>9;xnk>13;xnm>13;xnn>e;xnq>44;xnr>1h;xnt>8;xnu>13;xny>13;xnz>ct;xoc>1;xod>b;xog>q;xoi>2;xok>6;xom>10;xon>m;xoo>6;xop>2;xor>6;xow>2;xpa>13;xpb>13;xpd>13;xpf>13;xpg>3e;xph>13;xpi>eu;xpj>13;xpk>6;xpl>13;xpm>k;xpn>6;xpo>1e;xpq>8;xpr>dz;xpt>13;xpv>13;xpw>13;xpx>13;xpz>13;xra>6;xrb>36;xrd>13;xre>6;xrg>13;xri>6;xrm>k;xrn>k;xrr>3;xrt>8;xru>13;xrw>2;xsa>e2;xsb>e;xsd>e5;xse>b;xsh>1;xsi>2;xsm>m;xsn>1;xsp>2;xsq>44;xsr>2f;xsu>2b;xsy>23;xta>1e;xtb>1e;xtc>10;xtd>1e;xte>b;xth>13;xti>1e;xtj>1e;xtl>1e;xtm>1e;xtn>1e;xtp>1e;xtq>74;xts>1e;xtt>1e;xtu>1e;xtv>13;xtw>6;xty>1e;xua>3b;xub>3b;xud>13;xuj>3b;xul>13;xum>3;xun>13;xuo>24;xup>8;xut>13;xuu>59;xve>5n;xvi>18;xvn>28;xvo>3;xvs>3;xwa>6;xwc>8;xwd>13;xwe>1v;xwj>13;xwk>13;xwl>1v;xwo>k;xwr>b;xwt>13;xww>13;xxb>m;xxk>b;xxm>13;xxr>6;xxt>b;xya>13;xyb>13;xyj>13;xyk>13;xyl>6;xyt>13;xyy>13;xzh>df;xzp>1e;yaa>1f;yab>6;yac>b;yad>1f;yae>2b;yaf>1g;yag>20;yah>ev;yai>91;yaj>1t;yak>8;yal>38;yam>5;yan>4a;yao>44;yap>4k;yaq>1e;yar>2b;yas>5;yat>5;yau>2b;yav>5;yaw>6;yax>3n;yay>1;yaz>1;yba>1;ybb>5;ybe>s;ybh>2f;ybi>2f;ybj>1;ybl>1;ybm>2;ybn>6;ybo>2;ybx>2;yby>2;ycl>s;ycn>o;ycr>23;yda>13;yde>2;ydg>1b;ydk>2;yea>4;yec>58;yee>2;yei>5;yej>a;yel>1g;yer>1;yes>1;yet>b;yeu>4f;yev>2;yey>3u;yga>13;ygi>13;ygl>2;ygm>2;ygp>6e;ygr>2;ygu>13;ygw>2;yhd>1q;yi>6s;yia>13;yig>6m;yih>ew;yii>13;yij>13;yil>13;yim>i;yin>3l;yir>b;yis>2;yiv>6m;yka>e;ykg>k;ykh>45;yki>b;ykk>2;ykm>2;yko>5;ykr>2;yky>1t;yla>2;ylb>2;yle>2;ylg>2;yli>b;yll>2;ylr>13;ylu>2;yly>19;ymb>2;yme>1f;ymg>1g;ymk>44;yml>2;ymm>61;ymn>b;ymo>2;ymp>2;yna>6e;ynb>2;ynd>13;yng>1g;ynk>k;ynl>2;ynn>8;ynq>1;yns>1g;ynu>o;yo>1;yob>2;yog>e;yoi>26;yok>8;yom>1g;yon>2;yot>1;yoy>48;yra>2;yrb>2;yre>d;yrk>k;yrl>6;yrm>13;yro>6;yrs>b;yrw>2;yry>13;ysd>6m;ysn>6m;ysp>6m;ysr>k;yss>2;ysy>6e;ytw>2;yty>13;yua>1e;yub>13;yuc>8;yud>1q;yue>c6;yue-CN>4h;yue-Hans>4h;yuf>8;yug>k;yui>o;yuj>2;yuk>8;yul>1t;yum>8;yun>1;yup>o;yuq>2m;yur>8;yut>2;yuw>2;yux>k;yuz>2m;yva>b;yvt>2b;ywa>2;ywg>13;ywn>6;ywq>6e;ywr>13;ywu>6e;yww>13;yxa>13;yxg>13;yxl>13;yxm>13;yxu>13;yxy>13;yyr>13;yyu>2;za>s;zaa>1e;zab>1e;zac>1e;zad>1e;zae>1e;zaf>1e;zag>10;zah>1;zaj>9;zak>9;zam>1e;zao>1e;zap>1e;zaq>1e;zar>1e;zas>1e;zat>1e;zau>3c;zav>1e;zaw>1e;zax>1e;zay>0;zaz>1;zba>ex;zbc>g;zbe>g;zbt>b;zbu>1;zbw>g;zca>1e;zch>6i;zdj>ck;zea>v;zeg>2;zeh>6i;zem>1;zen>ey;zga>9;zgb>6i;zgh>62;zgm>6i;zgn>6i;zgr>2;zh>4h;zh-AU>ez;zh-BN>f0;zh-Bopo>b0;zh-GB>f1;zh-GF>f2;zh-Hanb>c0;zh-Hant>69;zh-HK>c6;zh-ID>f3;zh-MO>8a;zh-PA>f4;zh-PF>f5;zh-PH>f6;zh-SR>f7;zh-TH>f8;zh-TW>69;zh-US>f9;zh-VN>fa;zhd>6i;zhi>1;zhn>s;zhw>5;zia>2;zik>2;zil>38;zim>24;zin>9;ziw>9;ziz>1;zka>b;zkd>1l;zkk>8;zkn>3l;zko>k;zkp>6;zkt>cj;zku>13;zkz>k;zla>1g;zlj>6i;zlm>g;zln>6i;zlq>6i;zlu>1;zma>13;zmb>1g;zmc>13;zmd>13;zme>13;zmf>1g;zmg>13;zmh>2;zmi>g;zmj>13;zmk>13;zml>13;zmm>13;zmn>34;zmo>10;zmp>1g;zmq>1g;zmr>13;zms>1g;zmt>13;zmu>13;zmv>13;zmw>1g;zmx>1z;zmy>13;zmz>1g;zna>24;zne>1g;zng>1a;znk>13;zns>1;zoc>1e;zoh>1e;zom>i;zoo>1e;zoq>1e;zor>1e;zos>1e;zpa>1e;zpb>1e;zpc>1e;zpd>1e;zpe>1e;zpf>1e;zpg>1e;zph>1e;zpi>1e;zpj>1e;zpk>1e;zpl>1e;zpm>1e;zpn>1e;zpo>1e;zpp>1e;zpq>1e;zpr>1e;zps>1e;zpt>1e;zpu>1e;zpv>1e;zpw>1e;zpx>1e;zpy>1e;zpz>1e;zqe>6i;zrg>39;zrn>24;zro>w;zrp>fb;zrs>b;zsa>2;zsr>1e;zsu>2;zte>1e;ztg>1e;ztl>1e;ztm>1e;ztn>1e;ztp>1e;ztq>1e;zts>1e;ztt>1e;ztu>1e;ztx>1e;zty>1e;zu>1c;zuh>2;zum>y;zun>8;zuy>5;zwa>1i;zyg>6i;zyj>s;zyn>6i;zyp>1l;zza>l;zzj>6i';
+var U_VALUE_ALIAS = 'ca:ethiopic-amete-alem>ethioaa,islamicc>islamic-civil;kb:yes>true;kc:yes>true;kh:yes>true;kk:yes>true;kn:yes>true;ks:primary>level1,tertiary>level3;ms:imperial>uksystem;tz:aqams>aqmcm,aukns>auhba,cet>bebru,met>bebru,caffs>cawnp,camtr>cator,canpg>cator,capnt>caiql,cathu>cator,cayzf>caedm,cnckg>cnsha,cnhrb>cnsha,cnkhg>cnurc,prc>cnsha,cuba>cuhav,egypt>egcai,gaza>gazastrp,gmt0>gmt,eet>grath,hongkong>hkhkg,eire>iedub,iran>irthr,iceland>isrey,israel>jeruslm,jamaica>jmkin,japan>jptyo,rok>krsel,libya>lytip,mncoq>mnuln,mxstis>mxtij,est>papty,poland>plwaw,portugal>ptlis,wet>ptlis,turkey>trist,roc>twtpe,uaozh>uaiev,uauzh>uaiev,umjon>ushnl,factory>unk,navajo>usden,hst>ushnl,usnavajo>usden,mst>usphx,uct>utc,zulu>utc';
+var T_VALUE_ALIAS = 'd0:name>charname;m0:beta-metsehaf>betamets,ies-jes>iesjes,names>prprname,tekie-alibekit>tekieali';
+var SUBDIVISION_ALIAS = 'cn11>cnbj;cn12>cntj;cn13>cnhe;cn14>cnsx;cn15>cnmn;cn21>cnln;cn22>cnjl;cn23>cnhl;cn31>cnsh;cn32>cnjs;cn33>cnzj;cn34>cnah;cn35>cnfj;cn36>cnjx;cn37>cnsd;cn41>cnha;cn42>cnhb;cn43>cnhn;cn44>cngd;cn45>cngx;cn46>cnhi;cn50>cncq;cn51>cnsc;cn52>cngz;cn53>cnyn;cn54>cnxz;cn61>cnsn;cn62>cngs;cn63>cnqh;cn64>cnnx;cn65>cnxj;cn71>TW;cn91>HK;cn92>MO;cz10a>cz110;cz10b>cz111;cz10c>cz112;cz10d>cz113;cz10e>cz114;cz10f>cz115;cz611>cz663;cz612>cz632;cz613>cz633;cz614>cz634;cz615>cz635;cz621>cz641;cz622>cz642;cz623>cz643;cz624>cz644;cz626>cz646;cz627>cz647;czjc>cz31;czjm>cz64;czka>cz41;czkr>cz52;czli>cz51;czmo>cz80;czol>cz71;czpa>cz53;czpl>cz32;czpr>cz10;czst>cz20;czus>cz42;czvy>cz63;czzl>cz72;fi01>AX;fra>frges;frb>frnaq;frbl>BL;frc>frara;frcp>CP;frd>frbfc;fre>frbre;frf>frcvl;frg>frges;frgf>GF;frgp>GP;frgua>GP;frh>frcor;fri>frbfc;frj>fridf;frk>frocc;frl>frnaq;frlre>RE;frm>frges;frmay>YT;frmf>MF;frmq>MQ;frn>frocc;frnc>NC;fro>frhdf;frp>frnor;frpf>PF;frpm>PM;frq>frnor;frr>frpdl;frre>RE;frs>frhdf;frt>frnaq;frtf>TF;fru>frpac;frv>frara;frwf>WF;fryt>YT;laxn>laxs;lud>lucl;lug>luec;lul>luca;mrnkc>mr13;nlaw>AW;nlcw>CW;nlsx>SX;no23>no50;nzn>nzauk;nzs>nzcan;omba>ombj;omsh>omsj;plds>pl02;plkp>pl04;pllb>pl08;plld>pl10;pllu>pl06;plma>pl12;plmz>pl14;plop>pl16;plpd>pl20;plpk>pl18;plpm>pl22;plsk>pl26;plsl>pl24;plwn>pl28;plwp>pl30;plzp>pl32;shta>TA;tteto>tttob;ttrcm>ttmrc;ttwto>tttob;twkhq>twkhh;twtnq>twtnn;twtpq>twnwt;twtxq>twtxg;usas>AS;usgu>GU;usmp>MP;uspr>PR;usum>UM;usvi>VI';
+var CAL_PREF = '001:gregory;AE:gregory,islamic-umalqura,islamic,islamic-civil,islamic-tbla;AF:persian,gregory,islamic,islamic-civil,islamic-tbla;AL:gregory,islamic-civil,islamic-tbla;AZ:gregory,islamic-civil,islamic-tbla;BD:gregory,islamic,islamic-civil,islamic-tbla;BH:gregory,islamic-umalqura,islamic,islamic-civil,islamic-tbla;CN:gregory,chinese;CX:gregory,chinese;DJ:gregory,islamic,islamic-civil,islamic-tbla;DZ:gregory,islamic,islamic-civil,islamic-tbla;EG:gregory,coptic,islamic,islamic-civil,islamic-tbla;EH:gregory,islamic,islamic-civil,islamic-tbla;ER:gregory,islamic,islamic-civil,islamic-tbla;ET:gregory,ethiopic;HK:gregory,chinese;ID:gregory,islamic,islamic-civil,islamic-tbla;IL:gregory,hebrew,islamic,islamic-civil,islamic-tbla;IN:gregory,indian;IQ:gregory,islamic,islamic-civil,islamic-tbla;IR:persian,gregory,islamic,islamic-civil,islamic-tbla;JO:gregory,islamic,islamic-civil,islamic-tbla;JP:gregory,japanese;KM:gregory,islamic,islamic-civil,islamic-tbla;KR:gregory,dangi;KW:gregory,islamic-umalqura,islamic,islamic-civil,islamic-tbla;LB:gregory,islamic,islamic-civil,islamic-tbla;LY:gregory,islamic,islamic-civil,islamic-tbla;MA:gregory,islamic,islamic-civil,islamic-tbla;MO:gregory,chinese;MR:gregory,islamic,islamic-civil,islamic-tbla;MV:gregory,islamic-civil,islamic-tbla;MY:gregory,islamic,islamic-civil,islamic-tbla;NE:gregory,islamic,islamic-civil,islamic-tbla;OM:gregory,islamic,islamic-civil,islamic-tbla;PK:gregory,islamic,islamic-civil,islamic-tbla;PS:gregory,islamic,islamic-civil,islamic-tbla;QA:gregory,islamic-umalqura,islamic,islamic-civil,islamic-tbla;SA:gregory,islamic-umalqura,islamic,islamic-rgsa;SD:gregory,islamic,islamic-civil,islamic-tbla;SG:gregory,chinese;SY:gregory,islamic,islamic-civil,islamic-tbla;TD:gregory,islamic,islamic-civil,islamic-tbla;TH:buddhist,gregory;TJ:gregory,islamic-civil,islamic-tbla;TM:gregory,islamic-civil,islamic-tbla;TN:gregory,islamic,islamic-civil,islamic-tbla;TR:gregory,islamic-civil,islamic-tbla;TW:gregory,roc,chinese;UZ:gregory,islamic-civil,islamic-tbla;XK:gregory,islamic-civil,islamic-tbla;YE:gregory,islamic,islamic-civil,islamic-tbla';
+var TIME_DATA = '419:h;AX:H;BQ:H;CP:H;CZ:H;DK:H;FI:H;ID:H;IS:H;ML:H;NE:H;RU:H;SE:H;SJ:H;SK:H;AS:h;BT:h;DJ:h;ER:h;GH:h;IN:h;LS:h;PG:h;PW:h;SO:h;TO:h;VU:h;WS:h;001:H;BI:H;BY:H;FO:H;GL:H;HU:H;MG:H;MT:H;MU:H;MV:H;NO:H;PL:H;TH:H;TJ:H;TM:H;VN:H;ZW:H;AL:h;TD:h;ca-ES:H;CF:H;CM:H;fr-CA:H;gl-ES:H;it-CH:H;it-IT:H;LU:H;NP:H;PF:H;SC:H;SM:H;SN:H;TF:H;VA:H;CY:h;GR:h;BO:h;CO:h;CR:h;CU:h;DO:h;EC:h;GT:h;HN:h;KP:h;KR:h;MX:h;NA:h;NI:h;PA:h;PE:h;PR:h;SV:h;VE:h;AC:H;AI:H;BW:H;BZ:H;CC:H;CK:H;CX:H;DG:H;en-IL:H;FK:H;GB:H;GG:H;GI:H;GS:H;IE:H;IM:H;IO:H;JE:H;LT:H;MK:H;MN:H;MS:H;NF:H;NG:H;NR:H;NU:H;PN:H;SH:H;SX:H;TA:H;ZA:H;af-ZA:H;AR:H;CL:H;EA:H;es-BR:H;es-ES:H;es-GQ:H;IC:H;KG:H;KM:H;LK:H;MA:H;PY:H;UY:H;AD:H;AM:H;AO:H;AT:H;AW:H;BE:H;BF:H;BJ:H;BL:H;BR:H;CG:H;CI:H;CV:H;CW:H;DE:H;EE:H;FR:H;GA:H;GF:H;GN:H;GP:H;GW:H;HR:H;HT:H;IL:H;IT:H;ku-SY:H;KZ:H;MC:H;MD:H;MF:H;MQ:H;MZ:H;NC:H;NL:H;PM:H;PT:H;RE:H;RO:H;SI:H;SR:H;ST:H;TG:H;TR:H;WF:H;YT:H;ZM:H;BD:h;PK:h;AZ:H;BA:H;BG:H;CH:H;GE:H;LI:H;ME:H;RS:H;UA:H;UZ:H;XK:H;AG:h;AU:h;BB:h;BM:h;BS:h;CA:h;DM:h;en-001:h;en-HK:h;en-MY:h;FJ:h;FM:h;GD:h;GM:h;GU:h;GY:h;JM:h;KI:h;KN:h;KY:h;LC:h;LR:h;MH:h;MP:h;MW:h;NZ:h;SB:h;SG:h;SL:h;SS:h;SZ:h;TC:h;TT:h;UM:h;US:h;VC:h;VG:h;VI:h;ES:H;GQ:H;AE:h;ar-001:h;BH:h;DZ:h;EG:h;EH:h;HK:h;IQ:h;JO:h;KW:h;LB:h;LY:h;MO:h;MR:h;OM:h;PH:h;PS:h;QA:h;SA:h;SD:h;SY:h;TN:h;YE:h;AF:H;LA:H;CN:H;LV:H;TL:H;zu-ZA:H;JP:H;CD:H;IR:H;hi-IN:h;kn-IN:h;ml-IN:h;te-IN:h;KH:h;ta-IN:h;BN:h;MY:h;ET:h;gu-IN:h;mr-IN:h;pa-IN:h;TW:h;KE:H;MM:H;RW:H;TZ:H;UG:H';
+var WEEK_DATA = '001:1,AD:1,AE:1,AF:6,AG:7,AI:1,AL:1,AM:1,AN:1,AR:1,AS:7,AT:1,AU:1,AX:1,AZ:1,BA:1,BD:7,BE:1,BG:1,BH:6,BM:1,BN:1,BR:7,BS:7,BT:7,BW:7,BY:1,BZ:7,CA:7,CH:1,CL:1,CM:1,CN:1,CO:7,CR:1,CY:1,CZ:1,DE:1,DJ:6,DK:1,DM:7,DO:7,DZ:6,EC:1,EE:1,EG:6,ES:1,ET:7,FI:1,FJ:1,FO:1,FR:1,GB:1,GE:1,GF:1,GP:1,GR:1,GT:7,GU:7,HK:7,HN:7,HR:1,HU:1,ID:7,IE:1,IL:7,IN:7,IQ:6,IR:6,IS:7,IT:1,JM:7,JO:6,JP:7,KE:7,KG:1,KH:7,KR:7,KW:6,KZ:1,LA:7,LB:1,LI:1,LK:1,LT:1,LU:1,LV:1,LY:6,MC:1,MD:1,ME:1,MH:7,MK:1,MM:7,MN:1,MO:7,MQ:1,MT:7,MV:5,MX:7,MY:1,MZ:7,NI:7,NL:1,NO:1,NP:7,NZ:1,OM:6,PA:7,PE:7,PH:7,PK:7,PL:1,PR:7,PT:7,PY:7,QA:6,RE:1,RO:1,RS:1,RU:1,SA:7,SD:6,SE:1,SG:7,SI:1,SK:1,SM:1,SV:7,SY:6,TH:7,TJ:1,TM:1,TR:1,TT:7,TW:7,UA:1,UM:7,US:7,UY:1,UZ:1,VA:1,VE:7,VI:7,VN:1,WS:7,XK:1,YE:7,ZA:7,ZW:7;001:6,AF:4,BH:5,DZ:5,EG:5,IL:5,IN:7,IQ:5,IR:5,JO:5,KW:5,LY:5,OM:5,QA:5,SA:5,SD:5,SY:5,UG:7,YE:5;001:7,AF:5,BH:6,DZ:6,EG:6,IL:6,IQ:6,IR:5,JO:6,KW:6,LY:6,OM:6,QA:6,SA:6,SD:6,SY:6,YE:6;001:1,AD:4,AN:4,AT:4,AX:4,BE:4,BG:4,CH:4,CZ:4,DE:4,DK:4,EE:4,ES:4,FI:4,FJ:4,FO:4,FR:4,GB:4,GF:4,GG:4,GI:4,GP:4,GR:4,GU:1,HU:4,IE:4,IM:4,IS:4,IT:4,JE:4,LI:4,LT:4,LU:4,MC:4,MQ:4,NL:4,NO:4,PL:4,PT:4,RE:4,RU:4,SE:4,SJ:4,SK:4,SM:4,UM:1,US:1,VA:4,VI:1';
+var RTL_SCRIPTS = 'Adlm,Arab,Armi,Avst,Chrs,Cprt,Elym,Gara,Hatr,Hebr,Hung,Khar,Lydi,Mand,Mani,Mend,Merc,Mero,Narb,Nbat,Nkoo,Orkh,Ougr,Palm,Phli,Phlp,Phnx,Prti,Rohg,Samr,Sarb,Sidt,Sogd,Sogo,Syrc,Thaa,Yezi';
+var LTR_SCRIPTS = 'Aghb,Ahom,Armn,Bali,Bamu,Bass,Batk,Beng,Berf,Bhks,Bopo,Brah,Bugi,Buhd,Cakm,Cans,Cari,Cham,Cher,Copt,Cpmn,Cyrl,Deva,Diak,Dogr,Dsrt,Dupl,Egyp,Elba,Ethi,Geor,Glag,Gong,Gonm,Goth,Gran,Grek,Gujr,Gukh,Guru,Hanb,Hang,Hani,Hano,Hans,Hant,Hira,Hluw,Hmng,Hmnp,Ital,Jamo,Java,Jpan,Jurc,Kali,Kana,Kawi,Khmr,Khoj,Kits,Knda,Kore,Krai,Kthi,Lana,Laoo,Latn,Lepc,Limb,Lina,Linb,Lisu,Lyci,Mahj,Maka,Marc,Medf,Mlym,Modi,Mong,Mroo,Mtei,Mult,Mymr,Nagm,Nand,Newa,Nshu,Ogam,Olck,Onao,Orya,Osge,Osma,Pauc,Pcun,Perm,Phag,Plrd,Rjng,Runr,Saur,Seal,Sgnw,Shaw,Shrd,Sidd,Sind,Sinh,Sora,Soyo,Sund,Sunu,Sylo,Tagb,Takr,Tale,Talu,Taml,Tang,Tavt,Tayo,Telu,Tfng,Tglg,Thai,Tibt,Tirh,Tnsa,Todr,Tols,Toto,Tutg,Ugar,Vaii,Vith,Wara,Wcho,Xpeo,Xsux,Yiii,Zanb';
+var TZ_BY_REGION = 'AD:Europe/Andorra;AE:Asia/Dubai;AF:Asia/Kabul;AG:America/Antigua;AI:America/Anguilla;AL:Europe/Tirane;AM:Asia/Yerevan;AN:America/Curacao;AO:Africa/Luanda;AQ:Antarctica/Casey,Antarctica/Davis,Antarctica/DumontDUrville,Antarctica/Mawson,Antarctica/McMurdo,Antarctica/Palmer,Antarctica/Rothera,Antarctica/Syowa,Antarctica/Troll,Antarctica/Vostok;AR:America/Argentina/Buenos_Aires,America/Argentina/Catamarca,America/Argentina/Cordoba,America/Argentina/Jujuy,America/Argentina/La_Rioja,America/Argentina/Mendoza,America/Argentina/Rio_Gallegos,America/Argentina/Salta,America/Argentina/San_Juan,America/Argentina/San_Luis,America/Argentina/Tucuman,America/Argentina/Ushuaia;AS:Pacific/Pago_Pago;AT:Europe/Vienna;AU:Antarctica/Macquarie,Australia/Adelaide,Australia/Brisbane,Australia/Broken_Hill,Australia/Darwin,Australia/Eucla,Australia/Hobart,Australia/Lindeman,Australia/Lord_Howe,Australia/Melbourne,Australia/Perth,Australia/Sydney;AW:America/Aruba;AZ:Asia/Baku;BA:Europe/Sarajevo;BB:America/Barbados;BD:Asia/Dhaka;BE:Europe/Brussels;BF:Africa/Ouagadougou;BG:Europe/Sofia;BH:Asia/Bahrain;BI:Africa/Bujumbura;BJ:Africa/Porto-Novo;BM:Atlantic/Bermuda;BN:Asia/Brunei;BO:America/La_Paz;BQ:America/Kralendijk;BR:America/Araguaina,America/Bahia,America/Belem,America/Boa_Vista,America/Campo_Grande,America/Cuiaba,America/Eirunepe,America/Fortaleza,America/Maceio,America/Manaus,America/Noronha,America/Porto_Velho,America/Recife,America/Rio_Branco,America/Santarem,America/Sao_Paulo;BS:America/Nassau;BT:Asia/Thimphu;BW:Africa/Gaborone;BY:Europe/Minsk;BZ:America/Belize;CA:America/Atikokan,America/Blanc-Sablon,America/Cambridge_Bay,America/Creston,America/Dawson,America/Dawson_Creek,America/Edmonton,America/Fort_Nelson,America/Glace_Bay,America/Goose_Bay,America/Halifax,America/Inuvik,America/Iqaluit,America/Moncton,America/Rankin_Inlet,America/Regina,America/Resolute,America/St_Johns,America/Swift_Current,America/Toronto,America/Vancouver,America/Whitehorse,America/Winnipeg;CC:Indian/Cocos;CD:Africa/Kinshasa,Africa/Lubumbashi;CF:Africa/Bangui;CG:Africa/Brazzaville;CH:Europe/Zurich;CI:Africa/Abidjan;CK:Pacific/Rarotonga;CL:America/Coyhaique,America/Punta_Arenas,America/Santiago,Pacific/Easter;CM:Africa/Douala;CN:Asia/Shanghai,Asia/Urumqi;CO:America/Bogota;CR:America/Costa_Rica;CS:CST6CDT;CU:America/Havana;CV:Atlantic/Cape_Verde;CX:Indian/Christmas;CY:Asia/Famagusta,Asia/Nicosia;CZ:Europe/Prague;DE:Europe/Berlin,Europe/Busingen;DJ:Africa/Djibouti;DK:Europe/Copenhagen;DM:America/Dominica;DO:America/Santo_Domingo;DZ:Africa/Algiers;EC:America/Guayaquil,Pacific/Galapagos;EE:Europe/Tallinn;EG:Africa/Cairo;EH:Africa/El_Aaiun;ER:Africa/Asmara;ES:Africa/Ceuta,Atlantic/Canary,EST5EDT,Europe/Madrid;ET:Africa/Addis_Ababa;FI:Europe/Helsinki,Europe/Mariehamn;FJ:Pacific/Fiji;FK:Atlantic/Stanley;FM:Pacific/Chuuk,Pacific/Kosrae,Pacific/Pohnpei;FO:Atlantic/Faroe;FR:Europe/Paris;GA:Africa/Libreville,Asia/Gaza;GB:Europe/London;GD:America/Grenada;GE:Asia/Tbilisi;GF:America/Cayenne;GG:Europe/Guernsey;GH:Africa/Accra;GI:Europe/Gibraltar;GL:America/Danmarkshavn,America/Nuuk,America/Scoresbysund,America/Thule;GM:Africa/Banjul;GN:Africa/Conakry;GP:America/Guadeloupe,America/Marigot,America/St_Barthelemy;GQ:Africa/Malabo;GR:Europe/Athens;GS:Atlantic/South_Georgia;GT:America/Guatemala;GU:Pacific/Guam;GW:Africa/Bissau;GY:America/Guyana;HE:Asia/Hebron;HK:Asia/Hong_Kong;HN:America/Tegucigalpa;HR:Europe/Zagreb;HT:America/Port-au-Prince;HU:Europe/Budapest;ID:Asia/Jakarta,Asia/Jayapura,Asia/Makassar,Asia/Pontianak;IE:Europe/Dublin;IM:Europe/Isle_of_Man;IN:Asia/Kolkata;IO:Indian/Chagos;IQ:Asia/Baghdad;IR:Asia/Tehran;IS:Atlantic/Reykjavik;IT:Europe/Rome;JE:Asia/Jerusalem,Europe/Jersey;JM:America/Jamaica;JO:Asia/Amman;JP:Asia/Tokyo;KE:Africa/Nairobi;KG:Asia/Bishkek;KH:Asia/Phnom_Penh;KI:Pacific/Kanton,Pacific/Kiritimati,Pacific/Tarawa;KM:Indian/Comoro;KN:America/St_Kitts;KP:Asia/Pyongyang;KR:Asia/Seoul;KW:Asia/Kuwait;KY:America/Cayman;KZ:Asia/Almaty,Asia/Aqtau,Asia/Aqtobe,Asia/Atyrau,Asia/Oral,Asia/Qostanay,Asia/Qyzylorda;LA:Asia/Vientiane;LB:Asia/Beirut;LC:America/St_Lucia;LI:Europe/Vaduz;LK:Asia/Colombo;LR:Africa/Monrovia;LS:Africa/Maseru;LT:Europe/Vilnius;LU:Europe/Luxembourg;LV:Europe/Riga;LY:Africa/Tripoli;MA:Africa/Casablanca;MC:Europe/Monaco;MD:Europe/Chisinau;ME:Europe/Podgorica;MG:Indian/Antananarivo;MH:Pacific/Kwajalein,Pacific/Majuro;MK:Europe/Skopje;ML:Africa/Bamako;MM:Asia/Yangon;MN:Asia/Hovd,Asia/Ulaanbaatar;MO:Asia/Macau;MP:Pacific/Saipan;MQ:America/Martinique;MR:Africa/Nouakchott;MS:America/Montserrat,MST7MDT;MT:Europe/Malta;MU:Indian/Mauritius;MV:Indian/Maldives;MW:Africa/Blantyre;MX:America/Bahia_Banderas,America/Cancun,America/Chihuahua,America/Ciudad_Juarez,America/Hermosillo,America/Matamoros,America/Mazatlan,America/Merida,America/Mexico_City,America/Monterrey,America/Ojinaga,America/Tijuana;MY:Asia/Kuala_Lumpur,Asia/Kuching;MZ:Africa/Maputo;NA:Africa/Windhoek;NC:Pacific/Noumea;NE:Africa/Niamey;NF:Pacific/Norfolk;NG:Africa/Lagos;NI:America/Managua;NL:Europe/Amsterdam;NO:Europe/Oslo;NP:Asia/Kathmandu;NR:Pacific/Nauru;NU:Pacific/Niue;NZ:Pacific/Auckland,Pacific/Chatham;OM:Asia/Muscat;PA:America/Panama;PE:America/Lima;PF:Pacific/Gambier,Pacific/Marquesas,Pacific/Tahiti;PG:Pacific/Bougainville,Pacific/Port_Moresby;PH:Asia/Manila;PK:Asia/Karachi;PL:Europe/Warsaw;PM:America/Miquelon;PN:Pacific/Pitcairn;PR:America/Puerto_Rico;PS:PST8PDT;PT:Atlantic/Azores,Atlantic/Madeira,Europe/Lisbon;PW:Pacific/Palau;PY:America/Asuncion;QA:Asia/Qatar;RE:Indian/Reunion;RO:Europe/Bucharest;RS:Europe/Belgrade;RU:Asia/Anadyr,Asia/Barnaul,Asia/Chita,Asia/Irkutsk,Asia/Kamchatka,Asia/Khandyga,Asia/Krasnoyarsk,Asia/Magadan,Asia/Novokuznetsk,Asia/Novosibirsk,Asia/Omsk,Asia/Sakhalin,Asia/Srednekolymsk,Asia/Tomsk,Asia/Ust-Nera,Asia/Vladivostok,Asia/Yakutsk,Asia/Yekaterinburg,Europe/Astrakhan,Europe/Kaliningrad,Europe/Kirov,Europe/Moscow,Europe/Samara,Europe/Saratov,Europe/Ulyanovsk,Europe/Volgograd;RW:Africa/Kigali;SA:Asia/Riyadh;SB:Pacific/Guadalcanal;SC:Indian/Mahe;SD:Africa/Khartoum;SE:Europe/Stockholm;SG:Asia/Singapore;SH:Atlantic/St_Helena;SI:Europe/Ljubljana;SJ:Arctic/Longyearbyen;SK:Europe/Bratislava;SL:Africa/Freetown;SM:Europe/San_Marino;SN:Africa/Dakar;SO:Africa/Mogadishu;SR:America/Paramaribo;SS:Africa/Juba;ST:Africa/Sao_Tome;SV:America/El_Salvador;SX:America/Lower_Princes;SY:Asia/Damascus;SZ:Africa/Mbabane;TC:America/Grand_Turk;TD:Africa/Ndjamena;TF:Indian/Kerguelen;TG:Africa/Lome;TH:Asia/Bangkok;TJ:Asia/Dushanbe;TK:Pacific/Fakaofo;TL:Asia/Dili;TM:Asia/Ashgabat;TN:Africa/Tunis;TO:Pacific/Tongatapu;TR:Europe/Istanbul;TT:America/Port_of_Spain;TV:Pacific/Funafuti;TW:Asia/Taipei;TZ:Africa/Dar_es_Salaam;UA:Europe/Kyiv,Europe/Simferopol;UG:Africa/Kampala;UM:Pacific/Midway,Pacific/Wake;US:America/Adak,America/Anchorage,America/Boise,America/Chicago,America/Denver,America/Detroit,America/Indiana/Indianapolis,America/Indiana/Knox,America/Indiana/Marengo,America/Indiana/Petersburg,America/Indiana/Tell_City,America/Indiana/Vevay,America/Indiana/Vincennes,America/Indiana/Winamac,America/Juneau,America/Kentucky/Louisville,America/Kentucky/Monticello,America/Los_Angeles,America/Menominee,America/Metlakatla,America/New_York,America/Nome,America/North_Dakota/Beulah,America/North_Dakota/Center,America/North_Dakota/New_Salem,America/Phoenix,America/Sitka,America/Yakutat,Pacific/Honolulu;UY:America/Montevideo;UZ:Asia/Samarkand,Asia/Tashkent;VA:Europe/Vatican;VC:America/St_Vincent;VE:America/Caracas;VG:America/Tortola;VI:America/St_Thomas;VN:Asia/Ho_Chi_Minh;VU:Pacific/Efate;WF:Pacific/Wallis;WS:Pacific/Apia;YE:Asia/Aden;YT:Indian/Mayotte;ZA:Africa/Johannesburg;ZM:Africa/Lusaka;ZW:Africa/Harare';
+var NUMBERING = 'ar:latn,arab;ar-AE:latn,arab;ar-BH:arab;ar-DJ:arab;ar-DZ:latn,arab;ar-EG:arab;ar-EH:latn,arab;ar-ER:arab;ar-IL:arab;ar-IQ:arab;ar-JO:arab;ar-KM:arab;ar-KW:arab;ar-LB:arab;ar-LY:latn,arab;ar-MA:latn,arab;ar-MR:arab;ar-OM:arab;ar-PS:arab;ar-QA:arab;ar-SA:arab;ar-SD:arab;ar-SO:arab;ar-SS:arab;ar-SY:arab;ar-TD:arab;ar-TN:latn,arab;ar-YE:arab;as:beng;bgc:deva,latn;bho:deva,latn;bn:beng;bn-IN:latn,beng;bo:latn,tibt;bo-IN:latn,tibt;brx:latn,deva;ccp:cakm;ccp-IN:cakm;ckb:arab;ckb-IR:arab;doi:latn,deva;dz:tibt;fa:arabext;fa-AF:arabext;ff-Adlm:adlm;ff-Adlm-BF:adlm;ff-Adlm-CM:adlm;ff-Adlm-GH:adlm;ff-Adlm-GM:adlm;ff-Adlm-GW:adlm;ff-Adlm-LR:adlm;ff-Adlm-MR:adlm;ff-Adlm-NE:adlm;ff-Adlm-NG:adlm;ff-Adlm-SL:adlm;ff-Adlm-SN:adlm;gu:latn,gujr;hi:latn,deva;km:latn,khmr;kn:latn,knda;kok:latn,deva;kok-Deva:latn,deva;ks:arabext;ks-Arab:arabext;kxv-Deva:latn,deva;kxv-Orya:latn,orya;kxv-Telu:latn,telu;lo:latn,laoo;lrc:arabext;lrc-IQ:arabext;mai:latn,deva;ml:latn,mlym;mni:beng,latn;mni-Beng:beng,latn;mr:deva;my:mymr;mzn:arabext;ne:deva;ne-IN:deva;nqo:nkoo;or:latn,orya;pa:latn,guru;pa-Arab:arabext;pa-Guru:latn,guru;ps:arabext;ps-PK:arabext;raj:deva,latn;sa:deva;sat:olck,latn;sat-Olck:olck,latn;sd:arab;sd-Arab:arab;ta:latn,tamldec;ta-LK:latn,tamldec;ta-MY:latn,tamldec;ta-SG:latn,tamldec;te:latn,telu;th:latn,thai;ug:latn,arabext;ur:latn,arabext;ur-IN:arabext;uz-Arab:arabext;vai:latn,vaii;vai-Latn:latn,vaii;vai-Vaii:latn,vaii;xnr:latn,deva;yue:latn,hanidec;yue-Hans:latn,hanidec;yue-Hant:latn,hanidec;yue-Hant-CN:latn,hanidec;yue-Hant-MO:latn,hanidec;zh:latn,hanidec;zh-Hans:latn,hanidec;zh-Hans-HK:latn,hanidec;zh-Hans-MO:latn,hanidec;zh-Hans-MY:latn,hanidec;zh-Hans-SG:latn,hanidec;zh-Hant:latn,hanidec;zh-Hant-HK:latn,hanidec;zh-Hant-MO:latn,hanidec;zh-Hant-MY:latn,hanidec';
+var COLLATIONS = 'ar:compat,emoji,eor;bn:emoji,eor,trad;de:emoji,eor,phonebk;es:emoji,eor,trad;fi:emoji,eor,trad;ja:emoji,eor,unihan;kn:emoji,eor,trad;ko:emoji,eor,searchjl,unihan;ln:emoji,eor,phonetic;si:dict,emoji,eor;sv:emoji,eor,trad;vi:emoji,eor,trad;zh:emoji,eor,pinyin,stroke,unihan,zhuyin';
+
 var LD = null;
 function ld() {
   if (LD) return LD;
@@ -32,35 +654,6 @@ function ld() {
 }
 var NARROW_CURRENCY = { USD: '$', EUR: '€', GBP: '£', JPY: '¥', CNY: '¥', KRW: '₩', INR: '₹', RUB: '₽', SEK: 'kr', NOK: 'kr', DKK: 'kr', ISK: 'kr', PLN: 'zł', CZK: 'Kč', HUF: 'Ft', TRY: '₺', UAH: '₴', ILS: '₪', THB: '฿', VND: '₫', BRL: 'R$', CAD: '$', AUD: '$', CHF: 'CHF' };
 var CURRENCY_DIGITS = { JPY: 0, KRW: 0, ISK: 0, VND: 0, CLP: 0, PYG: 0, UGX: 0, XAF: 0, XOF: 0, BHD: 3, KWD: 3, OMR: 3, JOD: 3, TND: 3 };
-function canonLocale(tag) {
-  if (typeof tag !== 'string' && !(isObject(tag) && typeof tag.toString === 'function')) throw new TypeError('Incorrect locale information provided');
-  var s = String(tag);
-  if (!/^[A-Za-z]{2,3}([-_][A-Za-z0-9]{1,8})*$/.test(s) && !/^[A-Za-z]{5,8}([-_][A-Za-z0-9]{1,8})*$/.test(s)) throw new RangeError('Incorrect locale information provided');
-  var parts = s.replace(/_/g, '-').split('-');
-  parts[0] = parts[0].toLowerCase();
-  var ext = false;
-  for (var i = 1; i < parts.length; i++) {
-    if (parts[i].length === 1) ext = true;
-    if (ext) parts[i] = parts[i].toLowerCase();
-    else if (parts[i].length === 2) parts[i] = parts[i].toUpperCase();
-    else if (parts[i].length === 4 && /^[A-Za-z]+$/.test(parts[i])) parts[i] = parts[i].charAt(0).toUpperCase() + parts[i].slice(1).toLowerCase();
-    else parts[i] = parts[i].toLowerCase();
-  }
-  return parts.join('-');
-}
-function localeList(locales) {
-  if (locales === undefined) return [];
-  if (typeof locales === 'string') return [canonLocale(locales)];
-  var out = [], o = Object(locales), n = toIntegerOrInfinity(o.length);
-  for (var i = 0; i < n; i++) if (i in o) { var c = canonLocale(o[i]); if (out.indexOf(c) < 0) out.push(c); }
-  return out;
-}
-// a tag without its extensions (-u-…, -x-…)
-function baseTag(tag) {
-  var parts = tag.split('-');
-  for (var i = 1; i < parts.length; i++) if (parts[i].length === 1) return parts.slice(0, i).join('-');
-  return tag;
-}
 // The row of the tables a tag reads: the tag itself ("en-GB", "pt-BR"),
 // language and region without the script, Traditional Chinese for zh-Hant,
 // Norwegian Bokmål for no, the language; -1 when none is carried.
@@ -98,8 +691,7 @@ function numOption(o, name, min, max, dflt) {
   if (v !== v || v < min || v > max) throw new RangeError(name + ' value is out of range.');
   return Math.floor(v);
 }
-function optionsObject(o) { return o === undefined ? create(null) : Object(o); }
-function supportedLocalesOf(locales, supports) { return localeList(locales).filter(supports || function (l) { return localeIndex(l) >= 0; }); }
+function supportedLocalesOf(locales, supports, options) { return filterLocales(supports || function (l) { return localeIndex(l) >= 0; }, locales, options); }
 function intlBrand(o, brand, what) { if (!isObject(o) || o.__intl !== brand) throw new TypeError('Method ' + what + ' called on incompatible receiver'); }
 function str22(loc, k) { return ld().num_strings[loc * 22 + k]; }
 function int5(loc, k) { return ld().num_ints[loc * 5 + k]; }
@@ -724,9 +1316,10 @@ hide(ListFormat.prototype, 'formatToParts', function formatToParts(list) { intlB
 hide(ListFormat.prototype, 'resolvedOptions', function resolvedOptions() { var r = {}; for (var k in this.__o) r[k] = this.__o[k]; return r; });
 
 var Intl = {};
+hide(Intl, 'Locale', Locale);
 [['NumberFormat', NumberFormat], ['PluralRules', PluralRules], ['DateTimeFormat', DateTimeFormat], ['Collator', Collator], ['RelativeTimeFormat', RelativeTimeFormat], ['ListFormat', ListFormat]].forEach(function (e) {
   var supports = e[0] === 'Collator' ? collatorSupports : undefined;
-  hide(e[1], 'supportedLocalesOf', function supportedLocalesOf_(l) { return supportedLocalesOf(l, supports); });
+  hide(e[1], 'supportedLocalesOf', function supportedLocalesOf(l) { return filterLocales(supports || function (t) { return localeIndex(t) >= 0; }, l, arguments[1]); });
   tag(e[1].prototype, 'Intl.' + e[0]);
   hide(Intl, e[0], e[1]);
 });
@@ -773,5 +1366,6 @@ return {
   collate: function (a, b, locales, options) { return new Collator(locales, options).compare(a, b); },
   dateLocale: dateLocale
 };
+
 })
 "###;
