@@ -1167,6 +1167,7 @@ impl Vm {
         self.setup_dom();
         self.setup_intl();
         self.setup_bigint();
+        self.setup_wasm();
     }
 
     // ---- helpers
@@ -5697,6 +5698,9 @@ impl Vm {
         }
         self.nat_top = self.nat_ff && self.native_depth == self.gc_free_depth + 1;
         self.nat_ff = false;
+        if id == crate::wasm::NF_WASM_FN || id == crate::wasm::NF_WASM {
+            return self.call_native_wasm(id, fobj, args);
+        }
         if id == crate::dom::NF_DOM {
             let op = self.objs[fobj as usize].pos as int;
             return self.dom_call(op, this, args);

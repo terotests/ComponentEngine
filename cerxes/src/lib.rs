@@ -67,6 +67,12 @@ pub mod unit;
 pub mod types;
 pub mod value;
 pub mod vm;
+/// WebAssembly (../cer/src/wasm*.rs): the interpreter on the Rust and C++ targets
+pub mod wasm;
+#[ranger::target(rust, cpp)]
+pub mod wasm_num;
+#[ranger::target(rust, cpp)]
+pub mod wasmx;
 /// a HashMap with a cheaper hash for the Map / Set index (fxmap.rs):
 /// Rust only, the other targets keep their maps
 #[ranger::target(rust)]

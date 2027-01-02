@@ -212,7 +212,8 @@ pub fn snapshot(vm: &Vm) -> String {
     // idle, or stopped where a slice ran out (Engine::set_slice): then the
     // frames, the stack and the handlers are written too
     let idle = vm.stack.is_empty() && vm.frames.is_empty() && vm.handlers.is_empty();
-    if !(idle || vm.suspended) || vm.throwing || vm.native_depth != 0 || !vm.temp_roots.is_empty() {
+    // WebAssembly modules and instances are not written: refuse once there are any
+    if !(idle || vm.suspended) || vm.throwing || vm.native_depth != 0 || !vm.temp_roots.is_empty() || !vm.wasm.modules.is_empty() {
         return String::new();
     }
     let mut st = Strings { by_handle: HashMap::new(), index: HashMap::new(), list: Vec::new() };
@@ -415,6 +416,12 @@ pub fn snapshot(vm: &Vm) -> String {
         if vm.pcomp { 1 } else { 0 },
         vm.priv_seq,
         vm.glex_rec,
+        vm.wasm.keep,
+        vm.wasm.nkeep,
+        vm.wasm.compile_error,
+        vm.wasm.link_error,
+        vm.wasm.runtime_error,
+        vm.wasm_ab_proto,
     ];
     put_ints(&mut b, &ints);
     // the table of large BigInts (objects) by their text
@@ -779,7 +786,7 @@ fn restore_as(vm: &mut Vm, text: &str, check: bool, keep_tables: bool) -> bool {
     }
     vm.free_list = free_list;
     let ints = get_ints(&mut r);
-    if ints.len() != 46 {
+    if ints.len() != 52 {
         return false;
     }
     vm.global = ints[0];
@@ -833,6 +840,14 @@ fn restore_as(vm: &mut Vm, text: &str, check: bool, keep_tables: bool) -> bool {
     vm.pcomp = ints[43] == 1;
     vm.priv_seq = ints[44];
     vm.glex_rec = ints[45];
+    // WebAssembly: only the namespace's setup is kept (modules and instances are not)
+    vm.wasm = crate::wasm::WStore::new();
+    vm.wasm.keep = ints[46];
+    vm.wasm.nkeep = ints[47];
+    vm.wasm.compile_error = ints[48];
+    vm.wasm.link_error = ints[49];
+    vm.wasm.runtime_error = ints[50];
+    vm.wasm_ab_proto = ints[51];
     vm.bigints = HashMap::new();
     let nb = r.num();
     i = 0;
