@@ -7,6 +7,9 @@
 //! defined non-enumerable, and reports `[native code]` from `toString`.
 
 pub const PRELUDE: &str = r#"(function () {
+// the built-ins this code names, as they are now: a page (or a
+// ShadowRealm's code) may delete or replace the globals
+var Array = globalThis.Array, Object = globalThis.Object, Math = globalThis.Math, TypeError = globalThis.TypeError, RangeError = globalThis.RangeError, SyntaxError = globalThis.SyntaxError, ReferenceError = globalThis.ReferenceError, Error = globalThis.Error, AggregateError = globalThis.AggregateError, Symbol = globalThis.Symbol, String = globalThis.String, Number = globalThis.Number, Reflect = globalThis.Reflect, Promise = globalThis.Promise, Map = globalThis.Map, Set = globalThis.Set, WeakMap = globalThis.WeakMap, WeakSet = globalThis.WeakSet, JSON = globalThis.JSON, Function = globalThis.Function, BigInt = globalThis.BigInt, RegExp = globalThis.RegExp, Date = globalThis.Date, Proxy = globalThis.Proxy, isFinite = globalThis.isFinite, parseInt = globalThis.parseInt, parseFloat = globalThis.parseFloat;
 var defineProperty = Object.defineProperty;
 var getPrototypeOf = Object.getPrototypeOf;
 var create = Object.create;
@@ -3181,7 +3184,7 @@ var usingApi = {
   dispose: function (list, has, err) { disposeSync(list, has, err); },
   disposeAsync: function (list, has, err) { return disposeAsync(list, has, err); }
 };
-defineProperty(globalThis, '__cerxesUsing', { value: usingApi, writable: false, enumerable: false, configurable: false });
+defineProperty(globalThis, '__cerxesUsing', { value: usingApi, writable: false, enumerable: false, configurable: true });
 
 var dsSlots = new WeakMap();
 function slots(o, cls, name) {
@@ -3274,6 +3277,8 @@ var preventExt = Object.preventExtensions, rGet = Reflect.get, rHas = Reflect.ha
 var rGopd = Reflect.getOwnPropertyDescriptor, rDef = Reflect.defineProperty, rKeys = Reflect.ownKeys;
 var aSort = Array.prototype.sort, objKeys = Object.keys, SyntaxErrorC = SyntaxError, TypeErrorC = TypeError;
 var sources = create(null), records = create(null), AMB = {}, evalMark = 0;
+// (a ShadowRealm's loader: the sources its creator's host handed in)
+var outerSources = null;
 function own(o, k) { return hasOwnN.call(o, k); }
 function promise(f) { return new PromiseC(f); }
 function later(f) { pThen.call(pResolve.call(PromiseC, undefined), f); }
@@ -3299,6 +3304,7 @@ function load(path) {
   var r = records[path];
   if (r) return r;
   var src = sources[path];
+  if (src === undefined && outerSources) src = outerSources(path);
   if (src === undefined) throw new TypeErrorC("Cannot find module '" + path + "'");
   var info = jsonParse(esmCompile(src, path, false)), make, async = false;
   try { make = indirectEval(info.text); } catch (e) {
@@ -3521,6 +3527,17 @@ var api = {
     if (p) pThen.call(p, undefined, function (e) { api.failed = true; api.failure = e; });
   },
   check: function () { if (api.failed) throw api.failure; },
+  sourceText: function (path) { return sources[path]; },
+  importNow: function (spec, ref, outer) {
+    if (outer) outerSources = outer;
+    // (ShadowRealm.prototype.importValue, the realm's side) the module
+    // loaded, linked and run now; its namespace
+    var r = load(resolve(`${spec}`, ref));
+    link(r);
+    var q = evaluate(r);
+    if (q) return pThen.call(q, function () { return namespace(r); });
+    return namespace(r);
+  },
   dynImportSource: function (spec, ref) {
     var ok, fail;
     var p = promise(function (a, b) { ok = a; fail = b; });
@@ -3557,7 +3574,68 @@ var api = {
     return p;
   }
 };
-defineProperty(globalThis, '__cerxesESM', { value: api, writable: false, enumerable: false, configurable: false });
+defineProperty(globalThis, '__cerxesESM', { value: api, writable: false, enumerable: false, configurable: true });
 defineProperty(globalThis, '__cerxesRef', { value: undefined, writable: true, enumerable: false, configurable: true });
+})();
+
+// ---- ShadowRealm: each instance a realm of its own (dynamic.rs: its own
+// global object and intrinsics, the prelude run there, in this heap); only
+// primitives and callables (wrapped) cross its boundary
+(function () {
+var realmNew = globalThis.__cerxesRealmNew, realmEval = globalThis.__cerxesRealmEval;
+var realmImport = globalThis.__cerxesRealmImport, realmWrap = globalThis.__cerxesRealmWrap;
+delete globalThis.__cerxesRealmNew;
+delete globalThis.__cerxesRealmEval;
+delete globalThis.__cerxesRealmImport;
+delete globalThis.__cerxesRealmWrap;
+var defineProperty = Object.defineProperty, create = Object.create, TypeErrorC = TypeError;
+var PromiseC = Promise, pThen = Promise.prototype.then;
+var wmGet = WeakMap.prototype.get, wmSet = WeakMap.prototype.set, wmHas = WeakMap.prototype.has;
+var REALMS = new WeakMap();
+function isObject(v) { return (typeof v === 'object' && v !== null) || typeof v === 'function'; }
+function realmOf(o, what) {
+  if (!isObject(o) || !wmHas.call(REALMS, o)) throw new TypeErrorC(what + ' called on an object that is not a ShadowRealm');
+  return wmGet.call(REALMS, o);
+}
+var ShadowRealmC = function ShadowRealm() {
+  if (new.target === undefined) throw new TypeErrorC("Constructor ShadowRealm requires 'new'");
+  var p = new.target.prototype;
+  var o = create(isObject(p) ? p : ShadowRealmProto);
+  wmSet.call(REALMS, o, realmNew());
+  return o;
+};
+var ShadowRealmProto = ShadowRealmC.prototype;
+defineProperty(ShadowRealmC, 'prototype', { writable: false, enumerable: false, configurable: false });
+var methods = {
+  evaluate(sourceText) {
+    var r = realmOf(this, 'ShadowRealm.prototype.evaluate');
+    if (typeof sourceText !== 'string') throw new TypeErrorC('ShadowRealm.prototype.evaluate: the source must be a string');
+    return realmEval(r, sourceText);
+  },
+  importValue(specifier, exportName) {
+    var r = realmOf(this, 'ShadowRealm.prototype.importValue');
+    var s = `${specifier}`;
+    if (typeof exportName !== 'string') throw new TypeErrorC('ShadowRealm.prototype.importValue: the export name must be a string');
+    var ok, fail;
+    var p = new PromiseC(function (a, b) { ok = a; fail = b; });
+    pThen.call(PromiseC.resolve(), function () {
+      var ns = realmImport(r, s);
+      function done(ns) {
+        if (!(exportName in ns)) throw new TypeErrorC("ShadowRealm.prototype.importValue: the module has no export named '" + exportName + "'");
+        return realmWrap(ns[exportName], r);
+      }
+      if (ns !== null && typeof ns === 'object' && typeof ns.then === 'function' && !(Symbol.toStringTag in ns && ns[Symbol.toStringTag] === 'Module')) {
+        pThen.call(ns, function (n) { try { ok(done(n)); } catch (e) { fail(e); } }, function () { fail(new TypeErrorC('ShadowRealm.prototype.importValue: the module could not be evaluated')); });
+        return;
+      }
+      ok(done(ns));
+    }).then(undefined, function (e) { fail(e instanceof TypeErrorC ? e : new TypeErrorC('ShadowRealm.prototype.importValue failed')); });
+    return p;
+  }
+};
+defineProperty(ShadowRealmProto, 'evaluate', { value: methods.evaluate, writable: true, enumerable: false, configurable: true });
+defineProperty(ShadowRealmProto, 'importValue', { value: methods.importValue, writable: true, enumerable: false, configurable: true });
+defineProperty(ShadowRealmProto, Symbol.toStringTag, { value: 'ShadowRealm', writable: false, enumerable: false, configurable: true });
+defineProperty(globalThis, 'ShadowRealm', { value: ShadowRealmC, writable: true, enumerable: false, configurable: true });
 })();
 })();"#;
