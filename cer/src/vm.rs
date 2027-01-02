@@ -307,6 +307,11 @@ pub struct Vm {
     /// name; -1 before the first. Code of the script that declares one
     /// reads it in its env; other code, as a global it does not find.
     pub glex_rec: int,
+    /// the realms (ShadowRealm): each one's intrinsics as realm_record
+    /// lists them; empty until the first ShadowRealm
+    pub realms: Vec<Vec<int>>,
+    /// the running realm's index in `realms`
+    pub cur_realm: int,
     pub throwing: bool,
     pub exc: Val,
     pub out: Vec<String>,
@@ -946,6 +951,8 @@ impl Vm {
             array_values_fn: -1,
             roots: Vec::new(),
             glex_rec: -1,
+            realms: Vec::new(),
+            cur_realm: 0,
             throwing: false,
             exc: Val::Undef(),
             out: Vec::new(),
@@ -10577,6 +10584,15 @@ impl Vm {
             self.array_values_fn,
         ];
         for x in fields {
+            self.mark_obj(x, work);
+        }
+        let mut in_realms: Vec<int> = Vec::new();
+        for rec in self.realms.iter() {
+            for x in rec.iter() {
+                in_realms.push(*x);
+            }
+        }
+        for x in in_realms {
             self.mark_obj(x, work);
         }
         let mut held: Vec<int> = Vec::new();
