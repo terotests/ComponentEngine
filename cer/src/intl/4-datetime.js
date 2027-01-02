@@ -165,7 +165,10 @@ function subset(req, types) {
   return any ? out : null;
 }
 // the pattern's fields at the requested widths, the hour at the hour cycle
-function adjustPattern(toks, req, hc) {
+// skel: the fields of the matched skeleton; a numeric field keeps the
+// pattern's width where the skeleton's is the one asked for (ICU's
+// adjustFieldTypes: en-GB's yMd is dd/MM/y)
+function adjustPattern(toks, req, hc, skel) {
   var out = [];
   for (var i = 0; i < toks.length; i++) {
     var t = toks[i];
@@ -180,6 +183,7 @@ function adjustPattern(toks, req, hc) {
       if (type === 'm' || type === 's') n = Math.max(n, r.n);
       else if (type === 'z') { f = r.f; n = r.n; }
       // a month the pattern spells out stays spelled out (Hebrew's never is numeric)
+      else if ((type === 'M' || type === 'd' || type === 'y') && skel && skel[type] && skel[type].n === r.n && n < 3 && r.n < 3) { /* as the pattern has it */ }
       else if (type === 'M') { if ((n >= 3) === (r.n >= 3)) n = r.n; }
       else if (type === 'E' || type === 'G' || type === 'd' || type === 'B') n = r.n;
       else if (type === 'y' && f === 'y') n = r.n;
@@ -213,14 +217,14 @@ function patternFor(cd, req, hc, dec) {
     var dr = subset(req, DATE_TYPES), tr = subset(req, TIME_TYPES);
     if (dr && tr) {
       var dm = bestSkeleton(cd, dr), tm = bestSkeleton(cd, tr);
-      var dt = dm.key !== null ? adjustPattern(parsePattern(cd.af[dm.key]), dr, hc) : plainFields(dr, hc);
-      var tt = tm.key !== null ? adjustPattern(parsePattern(cd.af[tm.key]), tr, hc) : plainFields(tr, hc);
+      var dt = dm.key !== null ? adjustPattern(parsePattern(cd.af[dm.key]), dr, hc, skeletonFields(dm.key)) : plainFields(dr, hc);
+      var tt = tm.key !== null ? adjustPattern(parsePattern(cd.af[tm.key]), tr, hc, skeletonFields(tm.key)) : plainFields(tr, hc);
       toks = gluePatterns(cd.dt[glueIndex(dr)], dt, tt);
       key = null;
       split = { date: dt, time: tt, glue: cd.dt[glueIndex(dr)], tkey: tm.key };
     }
   }
-  if (!toks) toks = key !== null ? adjustPattern(parsePattern(cd.af[key]), req, hc) : plainFields(req, hc);
+  if (!toks) toks = key !== null ? adjustPattern(parsePattern(cd.af[key]), req, hc, skeletonFields(key)) : plainFields(req, hc);
   // fields no pattern carries: fractional seconds after the seconds, the rest appended
   var have = create(null);
   for (var i = 0; i < toks.length; i++) if (toks[i].f) have[FIELD_TYPE[toks[i].f] === 'a' && toks[i].f === 'B' ? 'B' : FIELD_TYPE[toks[i].f]] = true;

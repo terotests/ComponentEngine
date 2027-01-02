@@ -18,6 +18,8 @@ function dataTag(table, t) {
   if (table[t] !== undefined) return t;
   var r = parseLocale(t);
   if (!r) return undefined;
+  // Norwegian is Bokmål's data (ICU's no)
+  if (r.lang === 'no' && table.nb !== undefined) return dataTag(table, 'nb' + t.slice(2));
   var m = addLikely({ lang: r.lang, script: r.script, region: r.region });
   if (!m) return undefined;
   var lr = m.lang + '-' + m.region, x = addLikely({ lang: m.lang, script: '', region: m.region });
