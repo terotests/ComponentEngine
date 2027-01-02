@@ -4893,6 +4893,16 @@ impl<'a> Cg<'a> {
                 self.mem(I32_LOAD, 2, 2 * VS + l.off_int);
                 self.obj_addr();
                 self.mem(I32_LOAD, 2, l.off_class);
+                self.w.byte(LOCAL_TEE);
+                self.w.u(L_T2 as u64);
+                if class == C_ARRAY {
+                    // a Proxy's target is asked: the whole call
+                    self.i32c(crate::value::C_PROXY as i64);
+                    self.op(I32_EQ);
+                    self.op(BR_IF);
+                    self.w.u(1);
+                    self.get(L_T2);
+                }
                 self.i32c(class as i64);
                 self.op(I32_EQ);
                 done(self);
