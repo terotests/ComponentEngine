@@ -20,9 +20,10 @@ pub const NF_SYMP_VALUEOF: int = 944;
 pub const NF_PROTO_GET: int = 945;
 pub const NF_PROTO_SET: int = 946;
 pub const NF_RE_COMPILE: int = 947;
-/// %ThrowTypeError%, and the Function.prototype caller / arguments getter
+/// %ThrowTypeError%, also Function.prototype's caller / arguments accessor
 pub const NF_THROWER: int = 948;
-pub const NF_FN_CALLER: int = 949;
+/// Function.prototype[Symbol.hasInstance]
+pub const NF_FN_HASINSTANCE: int = 949;
 /// __cerxesESMCompile(source, path, async): a module's entries and script
 /// as JSON (esm.rs), for the module loader in prelude.rs
 pub const NF_ESM_COMPILE: int = 955;
@@ -47,11 +48,14 @@ impl Vm {
         let th = self.native_fn("", NF_THROWER, 0);
         self.roots.push(th);
         self.thrower = th;
+        self.freeze_obj(th);
         let tz = self.alloc(C_OBJECT, -1);
         self.roots.push(tz);
         self.tdz_obj = tz;
         let fp = self.function_proto;
-        let cg = self.native_fn("caller", NF_FN_CALLER, 0);
+        let cg = th;
+        let hif = self.native_fn("[Symbol.hasInstance]", NF_FN_HASINSTANCE, 1);
+        self.add_prop(fp, crate::vm::A_HASINSTANCE, Val::Obj(hif), P_HIDDEN | P_READONLY | P_FIXED);
         let a_caller = self.intern("caller");
         let a_arguments = self.intern("arguments");
         self.define_accessor(fp, a_caller, Val::Obj(cg), 0, true);
@@ -421,23 +425,24 @@ impl Vm {
         if id == NF_SYMP_VALUEOF {
             return self.this_symbol(&this);
         }
-        if id == NF_THROWER {
-            self.throw_type("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them");
-            return Val::Undef();
+        if id == NF_FN_HASINSTANCE {
+            let r = self.ordinary_has_instance(&this, &a0);
+            return Val::Bool(r);
         }
-        if id == NF_FN_CALLER {
-            // a sloppy function's caller / arguments: null here; a strict,
-            // arrow, class or method function has none
+        if id == NF_THROWER {
+            // %ThrowTypeError%, also Function.prototype's caller / arguments
+            // accessor: a plain sloppy function reads null there (as the web
+            // expects); anything else throws
             let f = obj_of(&this);
             if f >= 0 && self.objs[f as usize].class == C_FUNCTION {
                 let pi = self.objs[f as usize].func as usize;
                 let p = &self.protos[pi];
-                if p.strict || p.arrow || p.method || p.class_ctor || p.generator || p.is_async {
-                    self.throw_type("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them");
-                    return Val::Undef();
+                if !(p.strict || p.arrow || p.method || p.class_ctor || p.generator || p.is_async) {
+                    return Val::Null();
                 }
             }
-            return Val::Null();
+            self.throw_type("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them");
+            return Val::Undef();
         }
         if id == NF_PROTO_GET {
             let o = self.to_object(&this);

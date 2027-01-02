@@ -5376,15 +5376,23 @@ impl Vm {
         // neither had one (same shapes, same shape_epoch): no lookup
         let fp = self.function_proto;
         let op = self.object_proto;
+        // (Function.prototype's own @@hasInstance is fixed: the ordinary one)
         let direct = fp >= 0 && op >= 0 && self.objs[fo as usize].proto as int == fp && self.objs[fp as usize].proto as int == op && self.find(fo, A_HASINSTANCE) < 0;
         let plain = direct && self.hi_epoch == self.shape_epoch && self.hi_fp == self.objs[fp as usize].shape as int && self.hi_op == self.objs[op as usize].shape as int;
         let hi = if plain { Val::Undef() } else { self.get_obj(fo, A_HASINSTANCE, f) };
-        if direct && !plain && hi.is_undef() && self.find(fp, A_HASINSTANCE) < 0 && self.find(op, A_HASINSTANCE) < 0 {
+        if direct && !plain && self.is_ordinary_hi(&hi) && self.find(op, A_HASINSTANCE) < 0 {
             self.hi_epoch = self.shape_epoch;
             self.hi_fp = self.objs[fp as usize].shape as int;
             self.hi_op = self.objs[op as usize].shape as int;
         }
-        if self.is_callable(&hi) && self.objs[obj_of(&hi) as usize].class != C_NATIVE {
+        if self.throwing {
+            return false;
+        }
+        if !hi.is_undef() && !hi.is_null() && !self.is_ordinary_hi(&hi) {
+            if !self.is_callable(&hi) {
+                self.throw_type("Symbol.hasInstance is not callable");
+                return false;
+            }
             let r = self.call_fixed(hi, f.clone(), 1, v.clone(), Val::Undef(), Val::Undef());
             return self.truthy_v(&r);
         }
@@ -5392,11 +5400,30 @@ impl Vm {
             self.throw_type("Right-hand side of 'instanceof' is not callable");
             return false;
         }
-        let mut target = fo;
-        while self.objs[target as usize].class == C_BOUND {
-            target = self.objs[target as usize].env as int;
+        self.ordinary_has_instance(f, v)
+    }
+
+    /// Function.prototype[Symbol.hasInstance] itself
+    pub fn is_ordinary_hi(&self, hi: &Val) -> bool {
+        let h = obj_of(hi);
+        h >= 0 && self.objs[h as usize].class == C_NATIVE && self.objs[h as usize].func as int == crate::dynamic::NF_FN_HASINSTANCE
+    }
+
+    /// OrdinaryHasInstance(f, v)
+    pub fn ordinary_has_instance(&mut self, f: &Val, v: &Val) -> bool {
+        if !self.is_callable(f) {
+            return false;
         }
+        let fo = obj_of(f);
+        if self.objs[fo as usize].class == C_BOUND {
+            let t = self.objs[fo as usize].env as int;
+            return self.instance_of(v, &Val::Obj(t));
+        }
+        let target = fo;
         let o = if let Some(o) = v.as_obj() { o } else { return false };
+        if self.class_of(v) == C_SYMBOL || self.class_of(v) == C_BIGINT {
+            return false;
+        }
         // a script function's own data `prototype` read from its slot
         let ps = if self.objs[target as usize].class == C_FUNCTION { self.find(target, A_PROTOTYPE) } else { -1 };
         let p = if ps >= 0 && (self.attr_at(target, ps) & (P_ACCESSOR | P_MAPPED)) == 0 {
@@ -5404,7 +5431,10 @@ impl Vm {
         } else {
             self.get_obj(target, A_PROTOTYPE, &Val::Obj(target))
         };
-        let proto = if let Some(p) = p.as_obj() { p } else {
+        if self.throwing {
+            return false;
+        }
+        let proto = if let (Some(p), false) = (p.as_obj(), self.class_of(&p) == C_SYMBOL || self.class_of(&p) == C_BIGINT) { p } else {
                 self.throw_type("Function has non-object prototype in instanceof check");
                 return false;
             };

@@ -635,7 +635,7 @@ delete globalThis.__isPromise;
 var promiseOf = globalThis.__promiseOf, PromiseI = Promise;
 delete globalThis.__promiseOf;
 function isPromise(x) { return isPromiseObj(x); }
-var SymSpecies = Symbol.species;
+var SymSpecies = Symbol.species, SymIterator = Symbol.iterator;
 function speciesOf(o, d) {
   var C = o.constructor;
   if (C === undefined) return d;
@@ -649,7 +649,7 @@ function speciesOf(o, d) {
 function capability(C) {
   if (!isCallable(C)) throw new TypeError('Promise resolver is not a constructor');
   var res, rej;
-  var p = new C(function (a, b) {
+  var p = new C((a, b) => {
     if (res !== undefined || rej !== undefined) throw new TypeError('Promise executor has already been invoked');
     res = a; rej = b;
   });
@@ -668,20 +668,20 @@ hide(PP, 'then', promiseFastWrap(nativeThen, function then(ok, err) {
   return cap.promise;
 }, 'then', 2));
 hide(PP, 'catch', promiseFastWrap(nativeCatch, function (err) { return this.then(undefined, err); }, 'catch', 1));
-hide(PP, 'finally', function (f) {
+hide(PP, 'finally', ({ finally: function (onFinally) {
   if (!isObject(this)) throw new TypeError('Promise.prototype.finally called on a non-object');
   var C = speciesOf(this, Promise);
-  if (!isCallable(f)) return this.then(f, f);
+  if (!isCallable(onFinally)) return this.then(onFinally, onFinally);
   return this.then(
-    function (v) { return C.resolve(f()).then(function () { return v; }); },
-    function (e) { return C.resolve(f()).then(function () { throw e; }); });
-});
+    (value) => { var r = onFinally(); return promiseResolveFn.call(C, r).then(() => value); },
+    (reason) => { var r = onFinally(); return promiseResolveFn.call(C, r).then(() => { throw reason; }); });
+} })['finally']);
 var promiseResolveFn = function resolve(x) {
   if (!isObject(this)) throw new TypeError('PromiseResolve called on non-object');
   if (isPromise(x) && x.constructor === this) return x;
   // the intrinsic Promise: the same steps natively (no capability)
   if (this === PromiseI) return promiseOf(x);
-  var cap = capability(this); cap.resolve(x); return cap.promise;
+  var cap = capability(this), rs = cap.resolve; rs(x); return cap.promise;
 };
 var promiseResolveW = promiseFastWrap(nativeResolve, promiseResolveFn, 'resolve', 1);
 hide(Promise, 'resolve', promiseResolveW);
@@ -692,66 +692,124 @@ function resolveVia(C, resolveFn, v) {
   return resolveFn.call(C, v);
 }
 hide(Promise, 'reject', function reject(e) {
-  var cap = capability(this); cap.reject(e); return cap.promise;
+  var cap = capability(this), rj = cap.reject; rj(e); return cap.promise;
 });
-hide(Promise, 'all', function all(items) {
-  var C = this; var cap = capability(C);
+// the combinators as the specification writes them (PerformPromiseAll and
+// the rest): the iterator stepped by hand, closed on an abrupt completion,
+// the values kept in a list no setter of Array.prototype sees
+function promiseIter(items) {
+  var m = items[SymIterator];
+  if (!isCallable(m)) throw new TypeError('object is not iterable');
+  var it = m.call(items);
+  if (!isObject(it)) throw new TypeError('Result of the Symbol.iterator method is not an object');
+  return { it: it, next: it.next, done: false };
+}
+// IteratorStepValue: { done } or { value }; a throw marks the record done
+function promiseStep(rec) {
+  var r;
   try {
-    var resolveFn = C.resolve; if (!isCallable(resolveFn)) throw new TypeError('Promise.resolve is not a function');
-    var out = [], left = 1, i = 0;
-    for (var v of items) {
-      (function (k) {
-        left++; out[k] = undefined; var called = false;
-        resolveVia(C, resolveFn, v).then(function (x) { if (called) return; called = true; out[k] = x; if (--left === 0) cap.resolve(out); }, cap.reject);
-      })(i++);
-    }
-    if (--left === 0) cap.resolve(out);
-  } catch (e) { cap.reject(e); }
-  return cap.promise;
-});
-hide(Promise, 'race', function race(items) {
-  var C = this; var cap = capability(C);
+    r = rec.next.call(rec.it);
+    if (!isObject(r)) throw new TypeError('Iterator result ' + r + ' is not an object');
+    if (r.done) { rec.done = true; return null; }
+    return { value: r.value };
+  } catch (e) { rec.done = true; throw e; }
+}
+function promiseIterClose(rec) {
+  var ret;
+  try { ret = rec.it['return']; if (ret !== undefined && ret !== null) ret.call(rec.it); } catch (e) { }
+}
+function listToArray(list, n) {
+  var a = [];
+  for (var i = 0; i < n; i++) defineProperty(a, i, { value: list[i], writable: true, enumerable: true, configurable: true });
+  return a;
+}
+function promiseCombinator(C, items, perform) {
+  var cap = capability(C), rec;
   try {
     var resolveFn = C.resolve;
-    for (var v of items) resolveVia(C, resolveFn, v).then(cap.resolve, cap.reject);
-  } catch (e) { cap.reject(e); }
+    if (!isCallable(resolveFn)) throw new TypeError('Promise resolve is not a function');
+    rec = promiseIter(items);
+  } catch (e) { var rj0 = cap.reject; rj0(e); return cap.promise; }
+  try { perform(rec, C, cap, resolveFn); }
+  catch (e2) {
+    if (!rec.done) promiseIterClose(rec);
+    var rj = cap.reject; rj(e2);
+  }
   return cap.promise;
+}
+function allElement(state, list, index, kind) {
+  // kind 0 all (value), 1 allSettled fulfilled, 2 allSettled rejected, 3 any
+  return (x) => {
+    if (state.called[index]) return undefined;
+    state.called[index] = true;
+    if (kind === 1) list[index] = { status: 'fulfilled', value: x };
+    else if (kind === 2) list[index] = { status: 'rejected', reason: x };
+    else list[index] = x;
+    if (--state.left === 0) return state.finish();
+    return undefined;
+  };
+}
+function performAll(kind) {
+  return function (rec, C, cap, resolveFn) {
+    var list = create(null), index = 0;
+    var state = { left: 1, called: create(null), finish: null };
+    state.finish = function () {
+      var arr = listToArray(list, index);
+      if (kind === 3) {
+        var err = new AggregateError([], 'All promises were rejected');
+        defineProperty(err, 'errors', { value: arr, writable: true, enumerable: false, configurable: true });
+        var rj = cap.reject; return rj(err);
+      }
+      var rs = cap.resolve; return rs(arr);
+    };
+    for (;;) {
+      var next = promiseStep(rec);
+      if (next === null) {
+        if (--state.left === 0) state.finish();
+        return;
+      }
+      list[index] = undefined;
+      var p = resolveVia(C, resolveFn, next.value);
+      if (kind === 0) { state.left++; p.then(allElement(state, list, index, 0), cap.reject); }
+      else if (kind === 1) {
+        state.left++;
+        var both = { called: create(null) };
+        var onOk = settledElement(state, list, index, 1, both), onErr = settledElement(state, list, index, 2, both);
+        p.then(onOk, onErr);
+      } else { state.left++; p.then(cap.resolve, allElement(state, list, index, 3)); }
+      index++;
+    }
+  };
+}
+function settledElement(state, list, index, kind, both) {
+  return (x) => {
+    if (both.done) return undefined;
+    both.done = true;
+    list[index] = kind === 1 ? { status: 'fulfilled', value: x } : { status: 'rejected', reason: x };
+    if (--state.left === 0) return state.finish();
+    return undefined;
+  };
+}
+hide(Promise, 'all', function all(iterable) { return promiseCombinator(this, iterable, performAll(0)); });
+hide(Promise, 'race', function race(iterable) {
+  return promiseCombinator(this, iterable, function (rec, C, cap, resolveFn) {
+    for (;;) {
+      var next = promiseStep(rec);
+      if (next === null) return;
+      resolveVia(C, resolveFn, next.value).then(cap.resolve, cap.reject);
+    }
+  });
 });
-hide(Promise, 'try', function (f) {
+hide(Promise, 'try', ({ try: function (f) {
   // (PromiseResolve: a promise of this constructor is answered itself)
   if (!isObject(this)) throw new TypeError('Promise.try called on non-object');
   var args = [], v;
   for (var i = 1; i < arguments.length; i++) args.push(arguments[i]);
-  try { v = f.apply(undefined, args); } catch (e) { var cap = capability(this); cap.reject(e); return cap.promise; }
+  try { v = f.apply(undefined, args); } catch (e) { var cap = capability(this), rj = cap.reject; rj(e); return cap.promise; }
   return promiseResolveFn.call(this, v);
-});
-hide(Promise, 'allSettled', function allSettled(items) {
-  var C = this;
-  return new C(function (resolve, reject) {
-    var out = [], left = 1, i = 0;
-    for (var v of items) {
-      (function (k) {
-        left++;
-        C.resolve(v).then(function (x) { out[k] = { status: 'fulfilled', value: x }; if (--left === 0) resolve(out); },
-                          function (e) { out[k] = { status: 'rejected', reason: e }; if (--left === 0) resolve(out); });
-      })(i++);
-    }
-    if (--left === 0) resolve(out);
-  });
-});
-hide(Promise, 'any', function any(items) {
-  var C = this;
-  return new C(function (resolve, reject) {
-    var errs = [], left = 1, i = 0;
-    for (var v of items) {
-      (function (k) {
-        left++;
-        C.resolve(v).then(resolve, function (e) { errs[k] = e; if (--left === 0) reject(new AggregateError(errs, 'All promises were rejected')); });
-      })(i++);
-    }
-    if (--left === 0) reject(new AggregateError(errs, 'All promises were rejected'));
-  });
-});
+} })['try']);
+hide(Promise, 'allSettled', function allSettled(iterable) { return promiseCombinator(this, iterable, performAll(1)); });
+hide(Promise, 'any', function any(iterable) { return promiseCombinator(this, iterable, performAll(3)); });
 // Promise.allKeyed / allSettledKeyed (Await Dictionary): an object's own
 // enumerable values awaited, the result a null-prototype object of the keys
 function awaitKeyed(C, promises, settled) {
