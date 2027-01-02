@@ -748,7 +748,60 @@ fn cp_slice(s: &str, a: int, b: int, marks: &Vec<int>) -> String {
     r
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, dart, scala, php, swift6)]
+/// C++: the same marks over the UTF-8 bytes (char_range made the whole text
+/// before b into chars, for every function compiled at its first call).
+#[ranger::target(cpp)]
+pub fn char_range_marked(s: &str, a: int, b: int, marks: &mut Vec<int>) -> String {
+    if a >= b {
+        return String::new();
+    }
+    if marks.is_empty() {
+        let n = s.as_bytes().len() as int;
+        let mut i: int = 0;
+        let mut ci: int = 0;
+        while i < n {
+            if (byte_at(s, i) & 0xc0) != 0x80 {
+                if (ci & 1023) == 0 {
+                    marks.push(i);
+                }
+                ci += 1;
+            }
+            i += 1;
+        }
+        if ci == n {
+            marks.clear();
+            marks.push(-1);
+        }
+    }
+    let x = byte_of_char(s, marks, a);
+    let y = byte_of_char(s, marks, b);
+    byte_slice(s, x, y)
+}
+
+/// The byte where char `ci` starts (char_range_marked's marks).
+#[ranger::target(cpp)]
+fn byte_of_char(s: &str, marks: &Vec<int>, ci: int) -> int {
+    let n = s.as_bytes().len() as int;
+    if marks[0] < 0 {
+        return if ci > n { n } else { ci };
+    }
+    let k = (ci >> 10) as usize;
+    if k >= marks.len() {
+        return n;
+    }
+    let mut i = marks[k];
+    let mut left = ci & 1023;
+    while left > 0 && i < n {
+        i += 1;
+        while i < n && (byte_at(s, i) & 0xc0) == 0x80 {
+            i += 1;
+        }
+        left -= 1;
+    }
+    i
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, dart, scala, php, swift6)]
 pub fn char_range_marked(s: &str, a: int, b: int, marks: &mut Vec<int>) -> String {
     char_range(s, a, b)
 }

@@ -813,6 +813,7 @@ fn restore_as(vm: &mut Vm, text: &str, check: bool, keep_tables: bool) -> bool {
     vm.callee_pair = -1;
     vm.args_shapes = vec![-1, -1];
     vm.regex_shape = -1;
+    vm.rx_exec_shape = -1;
     vm.tdz_obj = ints[31];
     vm.bigint_proto = ints[32];
     vm.array_values_fn = ints[33];

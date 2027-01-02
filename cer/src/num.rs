@@ -83,10 +83,30 @@ pub fn nan() -> double {
     0.0 / 0.0
 }
 
+/// The shortest digits that read back as x, with or without an exponent.
+#[ranger::target(es6, python, go, rust, java7, kotlin, csharp, dart, scala, php, swift6)]
+fn shortest_text(x: double) -> String {
+    format!("{}", x)
+}
+
+/// C++: with an exponent always. Without one std::to_chars may answer all
+/// of a large whole number's exact digits (12345678901234567168).
+#[ranger::target(cpp)]
+fn shortest_text(x: double) -> String {
+    let r: String = ranger::native!(
+        rust: { format!("{}", x) },
+        cpp: "r_num_sci({x})",
+        cpp_polyfill: r#"#include <charconv>
+static inline std::string r_num_sci(double x) { char b[64]; auto r = std::to_chars(b, b + 64, x, std::chars_format::scientific); return std::string(b, r.ptr); }
+"#
+    );
+    r
+}
+
 /// The shortest decimal digits of `x` (> 0, finite) and the exponent `n`
 /// with x = 0.d1d2… × 10^n.
 fn shortest(x: double) -> (String, int) {
-    let text = format!("{}", x);
+    let text = shortest_text(x);
     // Rust writes 1e21 as 1000000000000000000000 and 1e-7 as 0.0000001; a
     // target's own printer may write an exponent -- read both.
     let mut mant = String::new();
@@ -241,7 +261,49 @@ pub fn trim_needed(_s: &str, _start: bool, _end: bool) -> bool {
     true
 }
 
+/// The bytes [a, b) of `s` without the white space at its ends: false when
+/// a character that is not ASCII is at one (the callers then look at
+/// chars). No char vector for the usual text.
+#[ranger::target(rust, cpp)]
+fn trim_bytes(s: &str, start: bool, end: bool, a: &mut int, b: &mut int) -> bool {
+    let mut x: int = 0;
+    let mut y = s.as_bytes().len() as int;
+    while start && x < y {
+        let c = crate::jsstr::byte_at(s, x);
+        if c > 127 {
+            return false;
+        }
+        if c != 32 && (c < 9 || c > 13) {
+            break;
+        }
+        x += 1;
+    }
+    while end && y > x {
+        let c = crate::jsstr::byte_at(s, y - 1);
+        if c > 127 {
+            return false;
+        }
+        if c != 32 && (c < 9 || c > 13) {
+            break;
+        }
+        y -= 1;
+    }
+    *a = x;
+    *b = y;
+    true
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
+fn trim_bytes(_s: &str, _start: bool, _end: bool, _a: &mut int, _b: &mut int) -> bool {
+    false
+}
+
 pub fn js_trim(s: &str) -> String {
+    let mut x: int = 0;
+    let mut y: int = 0;
+    if trim_bytes(s, true, true, &mut x, &mut y) {
+        return crate::jsstr::byte_slice(s, x, y);
+    }
     let cs = s.chars().collect::<Vec<char>>();
     let mut a: int = 0;
     let mut b: int = cs.len() as int;
@@ -261,6 +323,11 @@ pub fn js_trim(s: &str) -> String {
 }
 
 pub fn js_trim_start(s: &str) -> String {
+    let mut x: int = 0;
+    let mut y: int = 0;
+    if trim_bytes(s, true, false, &mut x, &mut y) {
+        return crate::jsstr::byte_slice(s, x, y);
+    }
     let cs = s.chars().collect::<Vec<char>>();
     let mut a: int = 0;
     while a < cs.len() as int && is_js_space(cs[a as usize]) {
@@ -276,6 +343,11 @@ pub fn js_trim_start(s: &str) -> String {
 }
 
 pub fn js_trim_end(s: &str) -> String {
+    let mut x: int = 0;
+    let mut y: int = 0;
+    if trim_bytes(s, false, true, &mut x, &mut y) {
+        return crate::jsstr::byte_slice(s, x, y);
+    }
     let cs = s.chars().collect::<Vec<char>>();
     let mut b: int = cs.len() as int;
     while b > 0 && is_js_space(cs[(b - 1) as usize]) {
