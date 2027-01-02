@@ -71,6 +71,9 @@ function pluralCategory(tag, digits) { return pluralSelect(tag, false, digits, 0
 function pluralHas(t) { return PLURAL_CARDINAL[t.split('-')[0]] !== undefined; }
 
 function PluralRules() {
+  // the legacy RegExp statics stay as the caller left them
+  intlTz(9);
+  try {
   needNew(new.target, 'PluralRules');
   var pr = newIntl(new.target, PluralRulesP), s = slotRec('PluralRules');
   var requested = localeList(arguments[0]), o = coerceOptions(arguments[1]);
@@ -86,18 +89,22 @@ function PluralRules() {
   s.useGrouping = false;
   SLOTS.set(pr, s);
   return pr;
+  } finally { intlTz(10); }
 }
 var PluralRulesP = sealProto(PluralRules);
 function resolvePlural(s, n) {
-  if (n !== n || n === Infinity || n === -Infinity) return { cat: 'other', str: String(n) };
-  var x = numberMV(n), e = 0;
+  var x;
+  if (typeof n === 'string') { x = toIntlMV(n); if (x.nan || x.inf) return { cat: 'other', str: x.nan ? 'NaN' : 'Infinity' }; }
+  else if (n !== n || n === Infinity || n === -Infinity) return { cat: 'other', str: String(n) };
+  else x = numberMV(n);
+  var e = 0;
   if (s.notation !== 'standard') e = computeExponent(s, x)[0];
   var f = formatDigits(s, scaled(x, e)), digits = f.int + (f.frac ? '.' + f.frac : '');
   return { cat: pluralSelect(s.locale, s.type === 'ordinal', digits, s.notation === 'compact' ? e : 0), str: (x.n ? '-' : '') + digits + 'e' + e };
 }
 hide(PluralRulesP, 'select', function select(n) {
   var s = slotsOf(this, 'PluralRules', 'Intl.PluralRules.prototype.select');
-  return resolvePlural(s, Number(n)).cat;
+  return resolvePlural(s, typeof n === 'string' ? n : Number(n)).cat;
 });
 hide(PluralRulesP, 'selectRange', function selectRange(a, b) {
   var s = slotsOf(this, 'PluralRules', 'Intl.PluralRules.prototype.selectRange');
@@ -134,6 +141,9 @@ tag(PluralRulesP, 'Intl.PluralRules');
 // ---- lists
 function miscHas(table) { return function (t) { return dataTag(table, t) !== undefined; }; }
 function ListFormat() {
+  // the legacy RegExp statics stay as the caller left them
+  intlTz(9);
+  try {
   needNew(new.target, 'ListFormat');
   var lf = newIntl(new.target, ListFormatP), s = slotRec('ListFormat');
   var requested = localeList(arguments[0]), o = getOptionsObject(arguments[1]);
@@ -145,6 +155,7 @@ function ListFormat() {
   s.style = getOption(o, 'style', 'string', ['long', 'short', 'narrow'], 'long');
   SLOTS.set(lf, s);
   return lf;
+  } finally { intlTz(10); }
 }
 var ListFormatP = sealProto(ListFormat);
 // StringListFromIterable
@@ -202,6 +213,9 @@ function nuAllowed(key, loc) {
   return list;
 }
 function RelativeTimeFormat() {
+  // the legacy RegExp statics stay as the caller left them
+  intlTz(9);
+  try {
   needNew(new.target, 'RelativeTimeFormat');
   var rf = newIntl(new.target, RelativeTimeFormatP), s = slotRec('RelativeTimeFormat');
   var requested = localeList(arguments[0]), o = coerceOptions(arguments[1]);
@@ -217,6 +231,7 @@ function RelativeTimeFormat() {
   s.nf = new NumberFormat(s.locale.indexOf('-u-') < 0 && s.nu !== 'latn' ? s.locale + '-u-nu-' + s.nu : s.locale);
   SLOTS.set(rf, s);
   return rf;
+  } finally { intlTz(10); }
 }
 var RelativeTimeFormatP = sealProto(RelativeTimeFormat);
 function relParts(s, value, unit) {
@@ -265,6 +280,9 @@ tag(RelativeTimeFormatP, 'Intl.RelativeTimeFormat');
 
 // ---- collation: the native comparison (intl.rs) with the locale's tailoring
 function Collator() {
+  // the legacy RegExp statics stay as the caller left them
+  intlTz(9);
+  try {
   var nt = new.target === undefined ? Collator : new.target;
   var c = newIntl(nt, CollatorP), s = slotRec('Collator');
   var requested = localeList(arguments[0]), o = coerceOptions(arguments[1]);
@@ -277,8 +295,7 @@ function Collator() {
   var kf = getOption(o, 'caseFirst', 'string', ['upper', 'lower', 'false'], undefined);
   var r = resolveLocale(collatorSupports, requested, { co: co === undefined ? undefined : co.toLowerCase(), kn: kn, kf: kf }, ['co', 'kf', 'kn'], function (key, loc) {
     if (key === 'co') {
-      // every collation: those without a tailoring of their own sort as the root does
-      return [null].concat(allCollations());
+      return [null].concat(localeCollations(loc));
     }
     if (key === 'kf') return loc.split('-')[0] === 'da' ? ['upper', 'false', 'lower'] : ['false', 'lower', 'upper'];
     return ['false', 'true'];
@@ -300,8 +317,14 @@ function Collator() {
   s.flags = flags;
   SLOTS.set(c, s);
   return c;
+  } finally { intlTz(10); }
 }
 var CollatorP = sealProto(Collator);
+function localeCollations(loc) {
+  var lang = loc.split('-')[0], e = COLLATIONS.split(';');
+  for (var i = 0; i < e.length; i++) if (e[i].split(':')[0] === lang) return e[i].split(':')[1].split(',');
+  return ['emoji', 'eor'];
+}
 function allCollations() {
   var all = [];
   COLLATIONS.split(';').forEach(function (e) { e.split(':')[1].split(',').forEach(function (c) { if (all.indexOf(c) < 0) all.push(c); }); });

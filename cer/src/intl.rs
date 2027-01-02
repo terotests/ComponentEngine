@@ -576,9 +576,29 @@ impl Vm {
     /// [long, short] names of a zone's offset at t, 5 a zone name's primary
     /// name ("" none), 6 / 7 the next / previous change of a zone's offset
     /// after / before t seconds (NaN none), 8 a zone name as the database
-    /// spells it ("" none)
+    /// spells it ("" none), 9 / 10 keep / put back the last RegExp match
+    /// behind RegExp's legacy statics (Intl's own regexps leave them as
+    /// they were)
     pub fn call_native_tz(&mut self, args: &Vec<Val>) -> Val {
         let op = if args.is_empty() { 0 } else { self.to_number(&args[0]) as int };
+        if op == 9 {
+            self.rx_kept_s.push(self.rx_last_s.clone());
+            self.rx_kept_caps.push(self.rx_last_caps.clone());
+            self.rx_kept_uo.push(self.rx_last_uo);
+            return Val::Undef();
+        }
+        if op == 10 {
+            if let Some(s) = self.rx_kept_s.pop() {
+                self.rx_last_s = s;
+            }
+            if let Some(c) = self.rx_kept_caps.pop() {
+                self.rx_last_caps = c;
+            }
+            if let Some(u) = self.rx_kept_uo.pop() {
+                self.rx_last_uo = u;
+            }
+            return Val::Undef();
+        }
         if op == 2 {
             let n = self.time_zone();
             return self.string_val(n);

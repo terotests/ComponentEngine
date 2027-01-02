@@ -909,6 +909,20 @@ hide(Promise, 'withResolvers', function withResolvers() {
 });
 
 // ---- Array.prototype.toSpliced (ES2023)
+// Array.prototype.toLocaleString (ECMA-402): each element's own
+// toLocaleString with the locales and options
+hide(Array.prototype, 'toLocaleString', function toLocaleString() {
+  var locales = arguments[0], options = arguments[1];
+  if (this === null || this === undefined) throw new TypeError('Array.prototype.toLocaleString called on null or undefined');
+  var a = Object(this), n = toIntegerOrInfinity(a.length), r = '';
+  if (n > 9007199254740991) n = 9007199254740991;
+  for (var k = 0; k < n; k++) {
+    if (k > 0) r += ',';
+    var e = a[k];
+    if (e !== undefined && e !== null) { var v = e.toLocaleString(locales, options); if (typeof v === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string'); r += v; }
+  }
+  return r;
+});
 hide(Array.prototype, 'toSpliced', function toSpliced(start, skip) {
   'use strict';
   if (this === null || this === undefined) throw new TypeError('Array.prototype.toSpliced called on null or undefined');
@@ -1619,8 +1633,8 @@ hide(TAP, 'subarray', function subarray(start, end) {
   return speciesCreate(this, [info[1], info[2] + s * SIZES[info[0]], Math.max(e - s, 0)]);
 });
 hide(TAP, 'toLocaleString', function toLocaleString() {
-  var n = len(this, 'TypedArray.prototype.toLocaleString'); var out = '';
-  for (var i = 0; i < n; i++) { if (i) out += ','; out += this[i].toLocaleString(); }
+  var n = len(this, 'TypedArray.prototype.toLocaleString'); var out = '', locales = arguments[0], options = arguments[1];
+  for (var i = 0; i < n; i++) { if (i) out += ','; var e = this[i]; if (e !== undefined && e !== null) out += e.toLocaleString(locales, options); }
   return out;
 });
 hide(TAP, 'toString', Array.prototype.toString);
@@ -2877,18 +2891,21 @@ function intl() {
 defineProperty(globalThis, 'Intl', { enumerable: false, configurable: true,
   get: function () { return intl().Intl; },
   set: function (v) { defineProperty(globalThis, 'Intl', { value: v, writable: true, enumerable: false, configurable: true }); } });
-hide(Number.prototype, 'toLocaleString', function toLocaleString(locales, options) {
+hide(Number.prototype, 'toLocaleString', function toLocaleString() {
+  var locales = arguments[0], options = arguments[1];
   var x = typeof this === 'number' ? this : Number.prototype.valueOf.call(this);
   return intl().numberLocale(x, locales, options);
 });
-if (typeof BigInt === 'function') hide(BigInt.prototype, 'toLocaleString', function toLocaleString(locales, options) {
+if (typeof BigInt === 'function') hide(BigInt.prototype, 'toLocaleString', function toLocaleString() {
+  var locales = arguments[0], options = arguments[1];
   var x = typeof this === 'bigint' ? this : BigInt.prototype.valueOf.call(this);
   return intl().numberLocale(x, locales, options);
 });
 // canonically equivalent strings collate equal: non-ASCII ones compare in NFC
 function nfcText(s) { for (var i = 0; i < s.length; i++) if (s.charCodeAt(i) > 127) return s.normalize('NFC'); return s; }
-hide(String.prototype, 'localeCompare', function localeCompare(that, locales, options) {
+hide(String.prototype, 'localeCompare', function localeCompare(that) {
   'use strict';
+  var locales = arguments[1], options = arguments[2];
   if (locales === undefined && options === undefined) {
     if (typeof this === 'string' && typeof that === 'string') return intlCollate(nfcText(this), nfcText(that), '', 3);
     if (this === null || this === undefined) throw new TypeError('String.prototype.localeCompare called on null or undefined');
@@ -2898,9 +2915,21 @@ hide(String.prototype, 'localeCompare', function localeCompare(that, locales, op
   if (this === null || this === undefined) throw new TypeError('String.prototype.localeCompare called on null or undefined');
   return intl().collate(String(this), String(that), locales, options);
 });
-hide(DP, 'toLocaleString', function toLocaleString(locales, options) { return intl().dateLocale(this, locales, options, 'all'); });
-hide(DP, 'toLocaleDateString', function toLocaleDateString(locales, options) { return intl().dateLocale(this, locales, options, 'date'); });
-hide(DP, 'toLocaleTimeString', function toLocaleTimeString(locales, options) { return intl().dateLocale(this, locales, options, 'time'); });
+hide(DP, 'toLocaleString', function toLocaleString() { return intl().dateLocale(this, arguments[0], arguments[1], 'all'); });
+hide(DP, 'toLocaleDateString', function toLocaleDateString() { return intl().dateLocale(this, arguments[0], arguments[1], 'date'); });
+hide(DP, 'toLocaleTimeString', function toLocaleTimeString() { return intl().dateLocale(this, arguments[0], arguments[1], 'time'); });
+
+var SP_LOWER = String.prototype.toLowerCase, SP_UPPER = String.prototype.toUpperCase;
+hide(String.prototype, 'toLocaleLowerCase', function toLocaleLowerCase() {
+  if (this === null || this === undefined) throw new TypeError('String.prototype.toLocaleLowerCase called on null or undefined');
+  if (arguments[0] === undefined) return SP_LOWER.call(this);
+  return intl().caseMap(String(this), arguments[0], false, SP_LOWER, SP_UPPER);
+});
+hide(String.prototype, 'toLocaleUpperCase', function toLocaleUpperCase() {
+  if (this === null || this === undefined) throw new TypeError('String.prototype.toLocaleUpperCase called on null or undefined');
+  if (arguments[0] === undefined) return SP_UPPER.call(this);
+  return intl().caseMap(String(this), arguments[0], true, SP_LOWER, SP_UPPER);
+});
 
 // ---- Temporal: temporal.rs's TEMPORAL, compiled the first time a script
 // reaches for Temporal or Date.prototype.toTemporalInstant

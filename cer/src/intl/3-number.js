@@ -422,6 +422,9 @@ function digitOptions(s, o, mnfdDefault, mxfdDefault, notation) {
   }
 }
 function NumberFormat() {
+  // the legacy RegExp statics stay as the caller left them
+  intlTz(9);
+  try {
   var locales = arguments[0], options = arguments[1], nt = new.target;
   var proto = nt === undefined ? NumberFormatP : nt.prototype;
   if (!isObject(proto)) proto = NumberFormatP;
@@ -433,6 +436,7 @@ function NumberFormat() {
     return this;
   }
   return nf;
+  } finally { intlTz(10); }
 }
 function initNumberFormat(s, locales, options) {
   var requested = localeList(locales), o = coerceOptions(options);

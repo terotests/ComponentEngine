@@ -667,6 +667,10 @@ pub struct Vm {
     /// > 0: the last match's input is rx_last_s from that unit on (a
     /// slice view's, regexp_exec_view)
     pub rx_last_uo: int,
+    /// rx_last_* kept by __cerTz(9) for __cerTz(10)
+    pub rx_kept_s: Vec<Rc<String>>,
+    pub rx_kept_caps: Vec<Vec<int>>,
+    pub rx_kept_uo: Vec<int>,
     /// longer texts used before (most recent first, at most RX_KEEP;
     /// rx_cache swaps a hit to the front): a tokenizer that runs a sticky
     /// regexp over its whole input and others over short words or other
@@ -1085,6 +1089,9 @@ impl Vm {
             rx_last_s: Rc::new(String::new()),
             rx_last_caps: Vec::new(),
             rx_last_uo: 0,
+            rx_kept_s: Vec::new(),
+            rx_kept_caps: Vec::new(),
+            rx_kept_uo: Vec::new(),
             rx_ss: Vec::new(),
             rx_us: Vec::new(),
             rx_regs: Vec::new(),

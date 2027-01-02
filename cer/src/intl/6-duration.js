@@ -38,6 +38,9 @@ function durationUnitOptions(unit, o, baseStyle, styles, digitalBase, prevStyle)
   return { style: style, display: display };
 }
 function DurationFormat() {
+  // the legacy RegExp statics stay as the caller left them
+  intlTz(9);
+  try {
   needNew(new.target, 'DurationFormat');
   var df = newIntl(new.target, DurationFormatP), s = slotRec('DurationFormat');
   var requested = localeList(arguments[0]), o = getOptionsObject(arguments[1]);
@@ -61,6 +64,7 @@ function DurationFormat() {
   s.fractionalDigits = defaultNumberOption(o.fractionalDigits, 0, 9, undefined);
   SLOTS.set(df, s);
   return df;
+  } finally { intlTz(10); }
 }
 var DurationFormatP = sealProto(DurationFormat);
 

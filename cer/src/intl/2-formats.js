@@ -36,7 +36,9 @@ function localeIndex(tag) {
 function collatorSupports(tag) {
   if (localeIndex(tag) >= 0) return true;
   var want = baseTag(tag).toLowerCase(), t = ld().tailored;
-  return t.indexOf(want) >= 0 || t.indexOf(want.split('-')[0]) >= 0;
+  if (t.indexOf(want) >= 0 || t.indexOf(want.split('-')[0]) >= 0) return true;
+  // the root order serves the languages with number data and those with a collation of their own
+  return numHas(tag) || (';' + COLLATIONS).indexOf(';' + want.split('-')[0] + ':') >= 0;
 }
 // the first requested tag there are tables for, without extensions, else en-US
 function pickLocale(locales, supports) {
@@ -130,6 +132,9 @@ function keepFields(pat, keep) {
   return out;
 }
 function DateTimeFormat(locales, options) {
+  // the legacy RegExp statics stay as the caller left them
+  intlTz(9);
+  try {
   if (!(this instanceof DateTimeFormat) || this.__intl) return new DateTimeFormat(locales, options);
   var o = optionsObject(options);
   var loc = pickLocale(locales);
@@ -219,6 +224,7 @@ function DateTimeFormat(locales, options) {
   hide(this, '__loc', li);
   hide(this, '__plan', plan);
   hide(this, '__dfltHour', !!ts || (!any && !ds && (dflt === 'time' || dflt === 'all')));
+  } finally { intlTz(10); }
 }
 // a zone's name: en-US's from the database (tz.rs), else its offset
 // (GMT+2, GMT+02:00); UTC as ICU names it

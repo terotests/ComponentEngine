@@ -350,6 +350,9 @@ function weekdayToString(fw) {
 }
 function asciiTest(re, v) { return !/[^A-Za-z0-9-]/.test(v) && re.test(v.toLowerCase()); }
 function Locale(tagArg) {
+  // the legacy RegExp statics stay as the caller left them
+  intlTz(9);
+  try {
   var options = arguments[1];
   if (new.target === undefined) throw new TypeError("Constructor Intl.Locale requires 'new'");
   var proto = new.target.prototype;
@@ -420,6 +423,7 @@ function Locale(tagArg) {
   var o = create(proto);
   SLOTS.set(o, s);
   return o;
+  } finally { intlTz(10); }
 }
 var LocaleP = Locale.prototype;
 defineProperty(Locale, 'prototype', { writable: false, enumerable: false, configurable: false });
