@@ -94,6 +94,7 @@ pub const DF_KID: int = 72;
 pub const DF_HAS: int = 73;
 pub const DF_PAIRS: int = 74;
 pub const DF_SELECT: int = 75;
+pub const DF_ATTR_VALUES: int = 76;
 
 // what a tag's bits say (the DOM sets them, __dom.tagBits)
 /// its elements do something when put in the page or taken out of it
@@ -288,7 +289,7 @@ impl Vm {
         let fns = vec![
             "make", "init", "insert", "remove", "move", "contains", "root", "attr", "setAttr", "delAttr", "attrName", "attrValue", "setData",
             "setDoc", "hooks", "after", "afterEl", "byId", "find", "build", "tell", "untell", "setHost", "setName", "tagBits", "content",
-            "setContent", "clone", "nextId", "elements", "kidElements", "stats", "kid", "has", "pairs", "select",
+            "setContent", "clone", "nextId", "elements", "kidElements", "stats", "kid", "has", "pairs", "select", "attrValues",
         ];
         i = DF_MAKE;
         for name in fns {
@@ -1168,6 +1169,31 @@ impl Vm {
         list
     }
 
+    /// the values attribute a has on s and the elements under it, each once
+    fn dom_attr_values(&mut self, s: int, a: int) -> Val {
+        let mut seen: HashMap<String, bool> = HashMap::new();
+        let mut vs: Vec<Val> = Vec::new();
+        let mut k = s;
+        while k >= 0 {
+            if self.dom.nodes[k as usize].kind == 1 {
+                let at = self.dom_attr_at(k, a);
+                if at >= 0 {
+                    let v = self.dom.nodes[k as usize].av[at as usize];
+                    if v.as_str().is_some() {
+                        let h = str_of(&v);
+                        if !seen.contains_key(self.sref(h)) {
+                            let t = self.sref(h).to_string();
+                            seen.insert(t, true);
+                            vs.push(v);
+                        }
+                    }
+                }
+            }
+            k = self.dom_after(k, s);
+        }
+        Val::Obj(self.new_array(vs))
+    }
+
     fn dom_list(&mut self, l: &Vec<int>) -> Val {
         let mut vs: Vec<Val> = Vec::new();
         for s in l.iter() {
@@ -1289,6 +1315,10 @@ impl Vm {
             }
             let a = self.dom.nodes[s as usize].an[i as usize] as int;
             return self.atom_val(a);
+        }
+        if op == DF_ATTR_VALUES {
+            let a = self.dom_atom(&a1);
+            return self.dom_attr_values(s, a);
         }
         if op == DF_PAIRS {
             // its attributes: name, value, name, value…
