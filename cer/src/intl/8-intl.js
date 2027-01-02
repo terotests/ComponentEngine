@@ -1,7 +1,7 @@
 var Intl = {};
 hide(Intl, 'Locale', Locale);
-[['NumberFormat', NumberFormat], ['PluralRules', PluralRules], ['DateTimeFormat', DateTimeFormat], ['Collator', Collator], ['RelativeTimeFormat', RelativeTimeFormat], ['ListFormat', ListFormat]].forEach(function (e) {
-  var supports = { Collator: collatorSupports, NumberFormat: numHas, PluralRules: pluralHas, ListFormat: miscHas(LIST_DATA), RelativeTimeFormat: miscHas(REL_DATA) }[e[0]];
+[['NumberFormat', NumberFormat], ['PluralRules', PluralRules], ['DateTimeFormat', DateTimeFormat], ['Collator', Collator], ['RelativeTimeFormat', RelativeTimeFormat], ['ListFormat', ListFormat], ['DurationFormat', DurationFormat]].forEach(function (e) {
+  var supports = { Collator: collatorSupports, NumberFormat: numHas, PluralRules: pluralHas, ListFormat: miscHas(LIST_DATA), RelativeTimeFormat: miscHas(REL_DATA), DurationFormat: numHas }[e[0]];
   hide(e[1], 'supportedLocalesOf', function supportedLocalesOf(l) { return filterLocales(supports || function (t) { return localeIndex(t) >= 0; }, l, arguments[1]); });
   tag(e[1].prototype, 'Intl.' + e[0]);
   hide(Intl, e[0], e[1]);
@@ -35,6 +35,7 @@ function dateLocale(d, locales, options, dflt) {
 var NF_CACHE = create(null), NF_COUNT = 0;
 return {
   Intl: Intl,
+  durationLocale: durationLocale,
   // toLocaleString without options: one NumberFormat per locale string
   numberLocale: function (x, locales, options) {
     if (options !== undefined || (locales !== undefined && typeof locales !== 'string')) return new NumberFormat(locales, options).format(x);

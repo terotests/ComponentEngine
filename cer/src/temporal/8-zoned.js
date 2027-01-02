@@ -204,6 +204,7 @@ return {
   Temporal: Temporal,
   toInstant: function (ms) { return createInstant(BI(ms) * 1000000n); },
   slots: function (o) { return slotAny(o); },
+  parseDuration: parseDurationString,
   internals: {
     isoDateTimeFor: isoDateTimeFor, offsetNsFor: offsetNsFor, CALENDARS: CALENDARS, CAL_HOOKS: CAL_HOOKS, CAL_ALIASES: CAL_ALIASES
   }

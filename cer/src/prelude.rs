@@ -2871,7 +2871,7 @@ delete globalThis.__cerIntlCollate;
 delete globalThis.__cerIntlSource;
 var INTL = null;
 function intl() {
-  if (!INTL) INTL = intlSource()(hide, tag, isObject, create, defineProperty, toIntegerOrInfinity, DP, dateOk, intlTable, intlCollate, intlTz);
+  if (!INTL) INTL = intlSource()(hide, tag, isObject, create, defineProperty, toIntegerOrInfinity, DP, dateOk, intlTable, intlCollate, intlTz, temporalApi);
   return INTL;
 }
 defineProperty(globalThis, 'Intl', { enumerable: false, configurable: true,
@@ -2908,9 +2908,13 @@ var temporalSource = globalThis.__cerTemporalSource;
 delete globalThis.__cerTemporalSource;
 var TEMPORAL = null;
 function temporal() {
-  if (!TEMPORAL) TEMPORAL = temporalSource()(hide, tag, isObject, create, defineProperty, intlTz, null);
+  if (!TEMPORAL) TEMPORAL = temporalSource()(hide, tag, isObject, create, defineProperty, intlTz, function (kind, o, locales, options) {
+    return kind === 'Duration' ? intl().durationLocale(o, locales, options) : undefined;
+  });
   return TEMPORAL;
 }
+function temporalApi() { return temporal(); }
+temporalApi.loaded = function () { return TEMPORAL !== null; };
 defineProperty(globalThis, 'Temporal', { enumerable: false, configurable: true,
   get: function () {
     var T = temporal().Temporal;
