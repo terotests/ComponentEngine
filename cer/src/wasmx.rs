@@ -639,7 +639,7 @@ impl Rd {
 
     fn s32(&mut self, b: &Vec<u8>) -> int {
         let v = self.s33(b);
-        if v < -2147483648.0 || v > 4294967295.0 {
+        if v < -2147483648.0 || v > 2147483647.0 {
             self.bad = true;
             return 0;
         }
@@ -657,6 +657,11 @@ impl Rd {
             }
             n += 1;
             if c < 128 {
+                // the 10th byte only carries the sign
+                if n == 10 && c != 0 && c != 0x7F {
+                    self.bad = true;
+                    return 0.0;
+                }
                 break;
             }
             if n >= 10 {
@@ -721,9 +726,14 @@ impl Rd {
         }
         let min = self.u32(b);
         let max = if (flag & 1) != 0 { self.u32(b) } else { -1 };
+        if (flag & 1) != 0 && u32lt(max, min) {
+            // size minimum must not be greater than maximum
+            self.bad = true;
+        }
         lim.push(min);
         lim.push(max);
         lim.push(if (flag & 2) != 0 { 1 } else { 0 });
+        lim.push(flag & 1);
         !self.bad
     }
 }
@@ -933,6 +943,9 @@ fn decode_into(store: &mut WStore, m: &mut WModule) -> String {
                     if m.mem_kind >= 0 {
                         return "multiple memories".to_string();
                     }
+                    if lim[0] < 0 || lim[0] > 65536 || (lim[3] == 1 && (lim[1] < 0 || lim[1] > 65536)) {
+                        return "memory size must be at most 65536 pages (4GiB)".to_string();
+                    }
                     imp.min = lim[0];
                     imp.max = lim[1];
                     imp.mutable = lim[2] == 1;
@@ -942,6 +955,9 @@ fn decode_into(store: &mut WStore, m: &mut WModule) -> String {
                 } else if kind == 3 {
                     imp.idx = s.valtype(b);
                     let mu = s.byte(b);
+                    if mu > 1 {
+                        return "malformed mutability".to_string();
+                    }
                     imp.mutable = mu == 1;
                     m.gtypes.push(imp.idx);
                     m.gmut.push(imp.mutable);
@@ -993,7 +1009,7 @@ fn decode_into(store: &mut WStore, m: &mut WModule) -> String {
                 m.mem_kind = 0;
                 m.mem_min = lim[0];
                 m.mem_max = lim[1];
-                if lim[0] < 0 || lim[0] > 65536 || lim[1] > 65536 {
+                if lim[0] < 0 || lim[0] > 65536 || (lim[3] == 1 && (lim[1] < 0 || lim[1] > 65536)) {
                     return "memory size must be at most 65536 pages (4GiB)".to_string();
                 }
             }
@@ -1003,6 +1019,9 @@ fn decode_into(store: &mut WStore, m: &mut WModule) -> String {
             while i < cnt && !s.bad {
                 let t = s.valtype(b);
                 let mu = s.byte(b);
+                if mu > 1 {
+                    return "malformed mutability".to_string();
+                }
                 let at = skip_expr(&mut s, b);
                 m.gtypes.push(t);
                 m.gmut.push(mu == 1);
@@ -1165,7 +1184,7 @@ fn decode_into(store: &mut WStore, m: &mut WModule) -> String {
         }
         i += 1;
     }
-    String::new()
+    validate_module(m)
 }
 
 // ---------------------------------------------------------------- compiling
@@ -4412,4 +4431,980 @@ fn validate_bodies(vm: &mut Vm, m: int) -> bool {
     }
     vm.wasm.insts.pop();
     ok
+}
+
+// ---------------------------------------------------------------- validating
+
+// The spec's validation of function bodies and constant expressions
+// (WebAssembly core 2.0, appendix "Validation Algorithm"): every operand
+// has its type, so a module can not make a reference out of a number or
+// leave the operand stack uneven. Runs once per module, when it is
+// compiled; the compiler to the interpreter's code trusts its result.
+
+/// an operand of unknown type (in unreachable code)
+const V_UNK: int = 0;
+const VC_BLOCK: int = 0;
+const VC_LOOP: int = 1;
+const VC_IF: int = 2;
+const VC_ELSE: int = 3;
+
+struct Vd {
+    vals: Vec<int>,
+    c_op: Vec<int>,
+    c_h: Vec<int>,
+    c_unr: Vec<bool>,
+    c_in_at: Vec<int>,
+    c_in_n: Vec<int>,
+    c_out_at: Vec<int>,
+    c_out_n: Vec<int>,
+    /// the types of the labels' params and results
+    tp: Vec<int>,
+    err: String,
+}
+
+fn is_ref(t: int) -> bool {
+    t == T_FUNCREF || t == T_EXTERNREF
+}
+
+impl Vd {
+    fn fail(&mut self, s: &str) {
+        if self.err.is_empty() {
+            self.err = s.to_string();
+        }
+    }
+
+    fn push(&mut self, t: int) {
+        self.vals.push(t);
+    }
+
+    fn pop_any(&mut self) -> int {
+        if self.c_h.is_empty() {
+            self.fail("type mismatch: operand stack underflow");
+            return V_UNK;
+        }
+        let k = self.c_h.len() - 1;
+        let h = self.c_h[k];
+        if self.vals.len() as int <= h {
+            if !self.c_unr[k] {
+                self.fail("type mismatch: operand stack underflow");
+            }
+            return V_UNK;
+        }
+        self.vals.pop().unwrap()
+    }
+
+    fn pop_t(&mut self, e: int) -> int {
+        let a = self.pop_any();
+        if a != e && a != V_UNK && e != V_UNK {
+            self.fail("type mismatch");
+        }
+        if a == V_UNK {
+            e
+        } else {
+            a
+        }
+    }
+
+    fn pop_tp(&mut self, at: int, n: int) {
+        let mut i = n - 1;
+        while i >= 0 {
+            let t = self.tp[(at + i) as usize];
+            self.pop_t(t);
+            i -= 1;
+        }
+    }
+
+    fn push_tp(&mut self, at: int, n: int) {
+        let mut i: int = 0;
+        while i < n {
+            let t = self.tp[(at + i) as usize];
+            self.vals.push(t);
+            i += 1;
+        }
+    }
+
+    fn push_ctrl(&mut self, op: int, in_at: int, in_n: int, out_at: int, out_n: int) {
+        let h = self.vals.len() as int;
+        self.c_op.push(op);
+        self.c_h.push(h);
+        self.c_unr.push(false);
+        self.c_in_at.push(in_at);
+        self.c_in_n.push(in_n);
+        self.c_out_at.push(out_at);
+        self.c_out_n.push(out_n);
+        self.push_tp(in_at, in_n);
+    }
+
+    /// Ends the innermost frame: its (op, in_at, in_n, out_at, out_n) in `o`
+    fn pop_ctrl(&mut self, o: &mut Vec<int>) {
+        o.clear();
+        if self.c_h.is_empty() {
+            self.fail("unexpected end");
+            return;
+        }
+        let k = self.c_h.len() - 1;
+        let oa = self.c_out_at[k];
+        let on = self.c_out_n[k];
+        self.pop_tp(oa, on);
+        if self.vals.len() as int != self.c_h[k] {
+            self.fail("type mismatch: values remaining on the stack at the end of a block");
+        }
+        o.push(self.c_op.pop().unwrap());
+        self.c_h.pop();
+        self.c_unr.pop();
+        o.push(self.c_in_at.pop().unwrap());
+        o.push(self.c_in_n.pop().unwrap());
+        o.push(self.c_out_at.pop().unwrap());
+        o.push(self.c_out_n.pop().unwrap());
+    }
+
+    fn unreachable(&mut self) {
+        let k = self.c_h.len() - 1;
+        let h = self.c_h[k] as usize;
+        self.vals.truncate(h);
+        self.c_unr[k] = true;
+    }
+
+    /// Label `l` (0 the innermost): its frame's index, -1 when there is none
+    fn label(&mut self, l: int) -> int {
+        let n = self.c_h.len() as int;
+        if !u32lt(l, n) {
+            self.fail("unknown label");
+            return -1;
+        }
+        n - 1 - l
+    }
+
+    fn lab_at(&self, k: int) -> int {
+        if self.c_op[k as usize] == VC_LOOP {
+            self.c_in_at[k as usize]
+        } else {
+            self.c_out_at[k as usize]
+        }
+    }
+
+    fn lab_n(&self, k: int) -> int {
+        if self.c_op[k as usize] == VC_LOOP {
+            self.c_in_n[k as usize]
+        } else {
+            self.c_out_n[k as usize]
+        }
+    }
+
+    /// A block type: (in_at, in_n, out_at, out_n) in `o`
+    fn block_type(&mut self, m: &WModule, r: &mut Rd, b: &Vec<u8>, o: &mut Vec<int>) {
+        o.clear();
+        let t = r.s33(b);
+        let at = self.tp.len() as int;
+        if t == -64.0 {
+            o.push(at);
+            o.push(0);
+            o.push(at);
+            o.push(0);
+        } else if t < 0.0 {
+            let v = (t as int) + 128;
+            if !(v == T_I32 || v == T_I64 || v == T_F32 || v == T_F64 || v == T_FUNCREF || v == T_EXTERNREF) {
+                self.fail("bad block type");
+                v_zero4(o);
+                return;
+            }
+            self.tp.push(v);
+            o.push(at);
+            o.push(0);
+            o.push(at);
+            o.push(1);
+        } else {
+            let i = t as int;
+            if i >= m.types.len() as int {
+                self.fail("unknown type");
+                v_zero4(o);
+                return;
+            }
+            let ty = &m.types[i as usize];
+            for p in ty.params.iter() {
+                self.tp.push(*p);
+            }
+            for p in ty.results.iter() {
+                self.tp.push(*p);
+            }
+            let np = ty.params.len() as int;
+            o.push(at);
+            o.push(np);
+            o.push(at + np);
+            o.push(ty.results.len() as int);
+        }
+    }
+}
+
+fn v_zero4(o: &mut Vec<int>) {
+    o.push(0);
+    o.push(0);
+    o.push(0);
+    o.push(0);
+}
+
+/// (operand, second operand or 0, result) of numeric instruction `op`
+/// (0x45..=0xC4), or (0, 0, 0)
+fn num_sig(op: int, o: &mut Vec<int>) {
+    o.clear();
+    let (a, b, r) = if op == 0x45 {
+        (T_I32, 0, T_I32)
+    } else if op <= 0x4F {
+        (T_I32, T_I32, T_I32)
+    } else if op == 0x50 {
+        (T_I64, 0, T_I32)
+    } else if op <= 0x5A {
+        (T_I64, T_I64, T_I32)
+    } else if op <= 0x60 {
+        (T_F32, T_F32, T_I32)
+    } else if op <= 0x66 {
+        (T_F64, T_F64, T_I32)
+    } else if op <= 0x69 {
+        (T_I32, 0, T_I32)
+    } else if op <= 0x78 {
+        (T_I32, T_I32, T_I32)
+    } else if op <= 0x7B {
+        (T_I64, 0, T_I64)
+    } else if op <= 0x8A {
+        (T_I64, T_I64, T_I64)
+    } else if op <= 0x91 {
+        (T_F32, 0, T_F32)
+    } else if op <= 0x98 {
+        (T_F32, T_F32, T_F32)
+    } else if op <= 0x9F {
+        (T_F64, 0, T_F64)
+    } else if op <= 0xA6 {
+        (T_F64, T_F64, T_F64)
+    } else if op == 0xA7 {
+        (T_I64, 0, T_I32)
+    } else if op <= 0xA9 {
+        (T_F32, 0, T_I32)
+    } else if op <= 0xAB {
+        (T_F64, 0, T_I32)
+    } else if op <= 0xAD {
+        (T_I32, 0, T_I64)
+    } else if op <= 0xAF {
+        (T_F32, 0, T_I64)
+    } else if op <= 0xB1 {
+        (T_F64, 0, T_I64)
+    } else if op <= 0xB3 {
+        (T_I32, 0, T_F32)
+    } else if op <= 0xB5 {
+        (T_I64, 0, T_F32)
+    } else if op == 0xB6 {
+        (T_F64, 0, T_F32)
+    } else if op <= 0xB8 {
+        (T_I32, 0, T_F64)
+    } else if op <= 0xBA {
+        (T_I64, 0, T_F64)
+    } else if op == 0xBB {
+        (T_F32, 0, T_F64)
+    } else if op == 0xBC {
+        (T_F32, 0, T_I32)
+    } else if op == 0xBD {
+        (T_F64, 0, T_I64)
+    } else if op == 0xBE {
+        (T_I32, 0, T_F32)
+    } else if op == 0xBF {
+        (T_I64, 0, T_F64)
+    } else if op <= 0xC1 {
+        (T_I32, 0, T_I32)
+    } else if op <= 0xC4 {
+        (T_I64, 0, T_I64)
+    } else {
+        (0, 0, 0)
+    };
+    o.push(a);
+    o.push(b);
+    o.push(r);
+}
+
+/// (access width in bytes, value type) of memory instruction `op`
+/// (0x28..=0x3E)
+fn mem_sig(op: int, o: &mut Vec<int>) {
+    o.clear();
+    let (w, t) = match op {
+        0x28 => (4, T_I32),
+        0x29 => (8, T_I64),
+        0x2A => (4, T_F32),
+        0x2B => (8, T_F64),
+        0x2C | 0x2D => (1, T_I32),
+        0x2E | 0x2F => (2, T_I32),
+        0x30 | 0x31 => (1, T_I64),
+        0x32 | 0x33 => (2, T_I64),
+        0x34 | 0x35 => (4, T_I64),
+        0x36 => (4, T_I32),
+        0x37 => (8, T_I64),
+        0x38 => (4, T_F32),
+        0x39 => (8, T_F64),
+        0x3A => (1, T_I32),
+        0x3B => (2, T_I32),
+        0x3C => (1, T_I64),
+        0x3D => (2, T_I64),
+        _ => (4, T_I64),
+    };
+    o.push(w);
+    o.push(t);
+}
+
+/// Validates the body of defined function `f`: "" or the reason
+fn validate_body(m: &WModule, f: int) -> String {
+    let b = &m.bytes;
+    let fi = (m.nfimp + f) as usize;
+    let ty = &m.types[m.ftypes[fi] as usize];
+    let mut r = Rd { p: m.body_at[f as usize], end: m.body_end[f as usize], bad: false };
+    let mut locals: Vec<int> = Vec::new();
+    for p in ty.params.iter() {
+        locals.push(*p);
+    }
+    let ngroups = r.u32(b);
+    let mut g = 0;
+    while g < ngroups && !r.bad {
+        let c = r.u32(b);
+        let t = r.valtype(b);
+        if c < 0 || locals.len() as int + c > 50000 {
+            return "too many locals".to_string();
+        }
+        let mut k = 0;
+        while k < c {
+            locals.push(t);
+            k += 1;
+        }
+        g += 1;
+    }
+    if r.bad {
+        return "malformed locals".to_string();
+    }
+    let nf = m.ftypes.len() as int;
+    let ng = m.gtypes.len() as int;
+    let nt = m.ttypes.len() as int;
+    let ne = m.elems.len() as int;
+    let nd = m.datas.len() as int;
+    let nloc = locals.len() as int;
+    let mut v = Vd { vals: Vec::new(), c_op: Vec::new(), c_h: Vec::new(), c_unr: Vec::new(), c_in_at: Vec::new(), c_in_n: Vec::new(), c_out_at: Vec::new(), c_out_n: Vec::new(), tp: Vec::new(), err: String::new() };
+    for t in ty.results.iter() {
+        v.tp.push(*t);
+    }
+    let nres = ty.results.len() as int;
+    v.push_ctrl(VC_BLOCK, 0, 0, 0, nres);
+    let mut o: Vec<int> = Vec::new();
+    let mut ls: Vec<int> = Vec::new();
+    let mut tmp: Vec<int> = Vec::new();
+    let mut done = false;
+    while !r.bad && v.err.is_empty() && !done {
+        let op = r.byte(b);
+        if r.bad {
+            break;
+        }
+        match op {
+            0x00 => {
+                v.unreachable();
+            }
+            0x01 => {}
+            0x02 | 0x03 => {
+                v.block_type(m, &mut r, b, &mut o);
+                if v.err.is_empty() {
+                    let (ia, inn, oa, on) = (o[0], o[1], o[2], o[3]);
+                    v.pop_tp(ia, inn);
+                    v.push_ctrl(if op == 0x02 { VC_BLOCK } else { VC_LOOP }, ia, inn, oa, on);
+                }
+            }
+            0x04 => {
+                v.block_type(m, &mut r, b, &mut o);
+                if v.err.is_empty() {
+                    let (ia, inn, oa, on) = (o[0], o[1], o[2], o[3]);
+                    v.pop_t(T_I32);
+                    v.pop_tp(ia, inn);
+                    v.push_ctrl(VC_IF, ia, inn, oa, on);
+                }
+            }
+            0x05 => {
+                if v.c_op.is_empty() || v.c_op[v.c_op.len() - 1] != VC_IF {
+                    v.fail("else without if");
+                } else {
+                    v.pop_ctrl(&mut o);
+                    if v.err.is_empty() {
+                        let (ia, inn, oa, on) = (o[1], o[2], o[3], o[4]);
+                        v.push_ctrl(VC_ELSE, ia, inn, oa, on);
+                    }
+                }
+            }
+            0x0B => {
+                v.pop_ctrl(&mut o);
+                if v.err.is_empty() {
+                    let (cop, ia, inn, oa, on) = (o[0], o[1], o[2], o[3], o[4]);
+                    if cop == VC_IF {
+                        // an if without else passes its params through
+                        let mut same = inn == on;
+                        let mut i: int = 0;
+                        while same && i < inn {
+                            if v.tp[(ia + i) as usize] != v.tp[(oa + i) as usize] {
+                                same = false;
+                            }
+                            i += 1;
+                        }
+                        if !same {
+                            v.fail("type mismatch: if without else");
+                        }
+                    }
+                    v.push_tp(oa, on);
+                    if v.c_h.is_empty() {
+                        done = true;
+                    }
+                }
+            }
+            0x0C => {
+                let l = r.u32(b);
+                let k = v.label(l);
+                if k >= 0 {
+                    let (la, ln) = (v.lab_at(k), v.lab_n(k));
+                    v.pop_tp(la, ln);
+                    v.unreachable();
+                }
+            }
+            0x0D => {
+                let l = r.u32(b);
+                let k = v.label(l);
+                if k >= 0 {
+                    v.pop_t(T_I32);
+                    let (la, ln) = (v.lab_at(k), v.lab_n(k));
+                    v.pop_tp(la, ln);
+                    v.push_tp(la, ln);
+                }
+            }
+            0x0E => {
+                let n = r.u32(b);
+                if n < 0 || n > r.end - r.p {
+                    v.fail("br_table: too many labels");
+                } else {
+                    ls.clear();
+                    let mut i: int = 0;
+                    while i < n && !r.bad {
+                        ls.push(r.u32(b));
+                        i += 1;
+                    }
+                    let d = r.u32(b);
+                    v.pop_t(T_I32);
+                    let kd = v.label(d);
+                    if kd >= 0 {
+                        let arity = v.lab_n(kd);
+                        i = 0;
+                        while i < n && v.err.is_empty() {
+                            let k = v.label(ls[i as usize]);
+                            if k >= 0 {
+                                if v.lab_n(k) != arity {
+                                    v.fail("type mismatch: br_table arity");
+                                } else {
+                                    // pop the label's types and push back what was there
+                                    let la = v.lab_at(k);
+                                    tmp.clear();
+                                    let mut j = arity - 1;
+                                    while j >= 0 {
+                                        let t = v.tp[(la + j) as usize];
+                                        let got = v.pop_any();
+                                        if got != t && got != V_UNK {
+                                            v.fail("type mismatch: br_table");
+                                        }
+                                        tmp.push(got);
+                                        j -= 1;
+                                    }
+                                    j = arity - 1;
+                                    while j >= 0 {
+                                        let t = tmp[j as usize];
+                                        v.push(t);
+                                        j -= 1;
+                                    }
+                                }
+                            }
+                            i += 1;
+                        }
+                        let (la, ln) = (v.lab_at(kd), v.lab_n(kd));
+                        v.pop_tp(la, ln);
+                        v.unreachable();
+                    }
+                }
+            }
+            0x0F => {
+                v.pop_tp(0, nres);
+                v.unreachable();
+            }
+            0x10 => {
+                let x = r.u32(b);
+                if !u32lt(x, nf) {
+                    v.fail("unknown function");
+                } else {
+                    let ct = &m.types[m.ftypes[x as usize] as usize];
+                    let mut i = ct.params.len() as int - 1;
+                    while i >= 0 {
+                        v.pop_t(ct.params[i as usize]);
+                        i -= 1;
+                    }
+                    for t in ct.results.iter() {
+                        v.push(*t);
+                    }
+                }
+            }
+            0x11 => {
+                let x = r.u32(b);
+                let t = r.u32(b);
+                if !u32lt(x, m.types.len() as int) {
+                    v.fail("unknown type");
+                } else if !u32lt(t, nt) || m.ttypes[t as usize] != T_FUNCREF {
+                    v.fail("unknown table or not funcref");
+                } else {
+                    v.pop_t(T_I32);
+                    let ct = &m.types[x as usize];
+                    let mut i = ct.params.len() as int - 1;
+                    while i >= 0 {
+                        v.pop_t(ct.params[i as usize]);
+                        i -= 1;
+                    }
+                    for t in ct.results.iter() {
+                        v.push(*t);
+                    }
+                }
+            }
+            0x1A => {
+                v.pop_any();
+            }
+            0x1B => {
+                v.pop_t(T_I32);
+                let t1 = v.pop_any();
+                let t2 = v.pop_any();
+                if is_ref(t1) || is_ref(t2) {
+                    v.fail("type mismatch: select of references needs a type");
+                } else if t1 != t2 && t1 != V_UNK && t2 != V_UNK {
+                    v.fail("type mismatch: select");
+                }
+                v.push(if t1 == V_UNK { t2 } else { t1 });
+            }
+            0x1C => {
+                let n = r.u32(b);
+                if n != 1 {
+                    v.fail("invalid result arity");
+                } else {
+                    let t = r.valtype(b);
+                    v.pop_t(T_I32);
+                    v.pop_t(t);
+                    v.pop_t(t);
+                    v.push(t);
+                }
+            }
+            0x20 => {
+                let x = r.u32(b);
+                if !u32lt(x, nloc) {
+                    v.fail("unknown local");
+                } else {
+                    v.push(locals[x as usize]);
+                }
+            }
+            0x21 | 0x22 => {
+                let x = r.u32(b);
+                if !u32lt(x, nloc) {
+                    v.fail("unknown local");
+                } else {
+                    let t = locals[x as usize];
+                    v.pop_t(t);
+                    if op == 0x22 {
+                        v.push(t);
+                    }
+                }
+            }
+            0x23 => {
+                let x = r.u32(b);
+                if !u32lt(x, ng) {
+                    v.fail("unknown global");
+                } else {
+                    v.push(m.gtypes[x as usize]);
+                }
+            }
+            0x24 => {
+                let x = r.u32(b);
+                if !u32lt(x, ng) {
+                    v.fail("unknown global");
+                } else if !m.gmut[x as usize] {
+                    v.fail("global is immutable");
+                } else {
+                    v.pop_t(m.gtypes[x as usize]);
+                }
+            }
+            0x25 | 0x26 => {
+                let t = r.u32(b);
+                if !u32lt(t, nt) {
+                    v.fail("unknown table");
+                } else if op == 0x25 {
+                    v.pop_t(T_I32);
+                    v.push(m.ttypes[t as usize]);
+                } else {
+                    v.pop_t(m.ttypes[t as usize]);
+                    v.pop_t(T_I32);
+                }
+            }
+            0x28..=0x3E => {
+                let align = r.u32(b);
+                r.u32(b);
+                if m.mem_kind < 0 {
+                    v.fail("unknown memory");
+                } else {
+                    mem_sig(op, &mut o);
+                    let (w, t) = (o[0], o[1]);
+                    let mut a: int = 1;
+                    let mut k: int = 0;
+                    while k < align && a <= 8 {
+                        a *= 2;
+                        k += 1;
+                    }
+                    if align < 0 || a > w {
+                        v.fail("alignment must not be larger than natural");
+                    } else if op <= 0x35 {
+                        v.pop_t(T_I32);
+                        v.push(t);
+                    } else {
+                        v.pop_t(t);
+                        v.pop_t(T_I32);
+                    }
+                }
+            }
+            0x3F | 0x40 => {
+                let x = r.byte(b);
+                if m.mem_kind < 0 || x != 0 {
+                    v.fail("unknown memory");
+                } else {
+                    if op == 0x40 {
+                        v.pop_t(T_I32);
+                    }
+                    v.push(T_I32);
+                }
+            }
+            0x41 => {
+                r.s32(b);
+                v.push(T_I32);
+            }
+            0x42 => {
+                r.s64(b);
+                v.push(T_I64);
+            }
+            0x43 => {
+                r.f32(b);
+                v.push(T_F32);
+            }
+            0x44 => {
+                r.f64(b);
+                v.push(T_F64);
+            }
+            0x45..=0xC4 => {
+                num_sig(op, &mut o);
+                let (a, c, res) = (o[0], o[1], o[2]);
+                if c != 0 {
+                    v.pop_t(c);
+                }
+                v.pop_t(a);
+                v.push(res);
+            }
+            0xD0 => {
+                let t = r.byte(b);
+                if !is_ref(t) {
+                    v.fail("malformed reference type");
+                } else {
+                    v.push(t);
+                }
+            }
+            0xD1 => {
+                let t = v.pop_any();
+                if t != V_UNK && !is_ref(t) {
+                    v.fail("type mismatch: ref.is_null");
+                }
+                v.push(T_I32);
+            }
+            0xD2 => {
+                let x = r.u32(b);
+                if !u32lt(x, nf) {
+                    v.fail("unknown function");
+                } else if !m.declared[x as usize] {
+                    v.fail("undeclared function reference");
+                } else {
+                    v.push(T_FUNCREF);
+                }
+            }
+            0xFC => {
+                let sub = r.u32(b);
+                if sub >= 0 && sub <= 7 {
+                    let from = if sub <= 1 || sub == 4 || sub == 5 { T_F32 } else { T_F64 };
+                    let to = if sub <= 3 { T_I32 } else { T_I64 };
+                    v.pop_t(from);
+                    v.push(to);
+                } else if sub == 8 {
+                    let x = r.u32(b);
+                    let z = r.byte(b);
+                    if m.mem_kind < 0 || z != 0 {
+                        v.fail("unknown memory");
+                    } else if !u32lt(x, nd) {
+                        v.fail("unknown data segment");
+                    } else {
+                        v.pop_t(T_I32);
+                        v.pop_t(T_I32);
+                        v.pop_t(T_I32);
+                    }
+                } else if sub == 9 {
+                    let x = r.u32(b);
+                    if !u32lt(x, nd) {
+                        v.fail("unknown data segment");
+                    }
+                } else if sub == 10 || sub == 11 {
+                    let z = r.byte(b);
+                    let z2 = if sub == 10 { r.byte(b) } else { 0 };
+                    if m.mem_kind < 0 || z != 0 || z2 != 0 {
+                        v.fail("unknown memory");
+                    } else {
+                        v.pop_t(T_I32);
+                        v.pop_t(T_I32);
+                        v.pop_t(T_I32);
+                    }
+                } else if sub == 12 {
+                    let x = r.u32(b);
+                    let t = r.u32(b);
+                    if !u32lt(x, ne) {
+                        v.fail("unknown elem segment");
+                    } else if !u32lt(t, nt) {
+                        v.fail("unknown table");
+                    } else if m.elems[x as usize].reftype != m.ttypes[t as usize] {
+                        v.fail("type mismatch: table.init");
+                    } else {
+                        v.pop_t(T_I32);
+                        v.pop_t(T_I32);
+                        v.pop_t(T_I32);
+                    }
+                } else if sub == 13 {
+                    let x = r.u32(b);
+                    if !u32lt(x, ne) {
+                        v.fail("unknown elem segment");
+                    }
+                } else if sub == 14 {
+                    let d = r.u32(b);
+                    let s = r.u32(b);
+                    if !u32lt(d, nt) || !u32lt(s, nt) {
+                        v.fail("unknown table");
+                    } else if m.ttypes[d as usize] != m.ttypes[s as usize] {
+                        v.fail("type mismatch: table.copy");
+                    } else {
+                        v.pop_t(T_I32);
+                        v.pop_t(T_I32);
+                        v.pop_t(T_I32);
+                    }
+                } else if sub >= 15 && sub <= 17 {
+                    let t = r.u32(b);
+                    if !u32lt(t, nt) {
+                        v.fail("unknown table");
+                    } else {
+                        let tt = m.ttypes[t as usize];
+                        if sub == 15 {
+                            v.pop_t(T_I32);
+                            v.pop_t(tt);
+                            v.push(T_I32);
+                        } else if sub == 16 {
+                            v.push(T_I32);
+                        } else {
+                            v.pop_t(T_I32);
+                            v.pop_t(tt);
+                            v.pop_t(T_I32);
+                        }
+                    }
+                } else {
+                    v.fail("unknown instruction");
+                }
+            }
+            _ => {
+                v.fail("unknown instruction");
+            }
+        }
+    }
+    if !v.err.is_empty() {
+        return v.err.clone();
+    }
+    if r.bad || !done {
+        return "unexpected end of function body".to_string();
+    }
+    if r.p != r.end {
+        return "operators remaining after the end of the function".to_string();
+    }
+    String::new()
+}
+
+/// Validates the constant expression at `at`: one value of type `want`;
+/// global.get may name the first `nglob` globals (immutable ones)
+fn validate_const(m: &WModule, at: int, want: int, nglob: int) -> bool {
+    let b = &m.bytes;
+    let mut r = Rd { p: at, end: b.len() as int, bad: false };
+    let mut stk: Vec<int> = Vec::new();
+    loop {
+        let op = r.byte(b);
+        if r.bad {
+            return false;
+        }
+        if op == 0x0B {
+            break;
+        }
+        if op == 0x41 {
+            r.s32(b);
+            stk.push(T_I32);
+        } else if op == 0x42 {
+            r.s64(b);
+            stk.push(T_I64);
+        } else if op == 0x43 {
+            r.f32(b);
+            stk.push(T_F32);
+        } else if op == 0x44 {
+            r.f64(b);
+            stk.push(T_F64);
+        } else if op == 0x23 {
+            let g = r.u32(b);
+            if !u32lt(g, nglob) || m.gmut[g as usize] {
+                return false;
+            }
+            stk.push(m.gtypes[g as usize]);
+        } else if op == 0xD0 {
+            let t = r.byte(b);
+            if !is_ref(t) {
+                return false;
+            }
+            stk.push(t);
+        } else if op == 0xD2 {
+            let f = r.u32(b);
+            if !u32lt(f, m.ftypes.len() as int) {
+                return false;
+            }
+            stk.push(T_FUNCREF);
+        } else if op == 0x6A || op == 0x6B || op == 0x6C || op == 0x7C || op == 0x7D || op == 0x7E {
+            let t = if op <= 0x6C { T_I32 } else { T_I64 };
+            if stk.len() < 2 {
+                return false;
+            }
+            let y = stk.pop().unwrap();
+            let x = stk.pop().unwrap();
+            if x != t || y != t {
+                return false;
+            }
+            stk.push(t);
+        } else {
+            return false;
+        }
+    }
+    !r.bad && stk.len() == 1 && stk[0] == want
+}
+
+/// Marks the functions a constant expression at `at` names with ref.func
+fn declare_refs(m: &mut WModule, at: int) {
+    let mut r = Rd { p: at, end: m.bytes.len() as int, bad: false };
+    loop {
+        let op = r.byte(&m.bytes);
+        if r.bad || op == 0x0B {
+            break;
+        }
+        if op == 0x41 {
+            r.s32(&m.bytes);
+        } else if op == 0x42 {
+            r.s64(&m.bytes);
+        } else if op == 0x43 {
+            r.f32(&m.bytes);
+        } else if op == 0x44 {
+            r.f64(&m.bytes);
+        } else if op == 0x23 {
+            r.u32(&m.bytes);
+        } else if op == 0xD0 {
+            r.byte(&m.bytes);
+        } else if op == 0xD2 {
+            let f = r.u32(&m.bytes);
+            if u32lt(f, m.declared.len() as int) {
+                m.declared[f as usize] = true;
+            }
+        }
+    }
+}
+
+/// The module's validation after decoding: "" or the reason
+fn validate_module(m: &mut WModule) -> String {
+    // functions named outside code (exports, elements, global inits) may be ref.func'd
+    let mut i: usize = 0;
+    while i < m.exports.len() {
+        if m.exports[i].kind == 0 {
+            let f = m.exports[i].idx as usize;
+            m.declared[f] = true;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < m.elems.len() {
+        let mut k: usize = 0;
+        while k < m.elems[i].exprs.len() {
+            let at = m.elems[i].exprs[k];
+            declare_refs(m, at);
+            k += 1;
+        }
+        i += 1;
+    }
+    let ng = m.gtypes.len();
+    i = m.ngimp as usize;
+    while i < ng {
+        let at = m.ginit[i];
+        declare_refs(m, at);
+        i += 1;
+    }
+    // constant expressions: a global's may read the globals before it
+    i = m.ngimp as usize;
+    while i < ng {
+        if !validate_const(m, m.ginit[i], m.gtypes[i], i as int) {
+            return "type mismatch: global initializer".to_string();
+        }
+        i += 1;
+    }
+    let nt = m.ttypes.len() as int;
+    i = 0;
+    while i < m.elems.len() {
+        let el = &m.elems[i];
+        if el.mode == 0 {
+            if !u32lt(el.table, nt) {
+                return "unknown table".to_string();
+            }
+            if m.ttypes[el.table as usize] != el.reftype {
+                return "type mismatch: element segment".to_string();
+            }
+            if !validate_const(m, el.offset, T_I32, ng as int) {
+                return "type mismatch: element offset".to_string();
+            }
+        }
+        for at in el.exprs.iter() {
+            if !validate_const(m, *at, el.reftype, ng as int) {
+                return "type mismatch: element expression".to_string();
+            }
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < m.datas.len() {
+        if m.datas[i].mode == 0 {
+            if m.mem_kind < 0 {
+                return "unknown memory".to_string();
+            }
+            if !validate_const(m, m.datas[i].offset, T_I32, ng as int) {
+                return "type mismatch: data offset".to_string();
+            }
+        }
+        i += 1;
+    }
+    if m.start >= 0 {
+        let st = &m.types[m.ftypes[m.start as usize] as usize];
+        if !st.params.is_empty() || !st.results.is_empty() {
+            return "start function must have no params and no results".to_string();
+        }
+    }
+    let nb = m.body_at.len() as int;
+    let mut f: int = 0;
+    while f < nb {
+        let e = validate_body(m, f);
+        if !e.is_empty() {
+            return format!("function {}: {}", f + m.nfimp, e);
+        }
+        f += 1;
+    }
+    String::new()
 }
