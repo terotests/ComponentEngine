@@ -499,6 +499,16 @@ impl Vm {
             let rv = self.proxy_call(p, PH_GETPROTO, Vec::new());
             return Some(rv);
         }
+        if id == crate::builtins::NF_REFLECT_SETPROTO {
+            let pc = obj_of(&a1);
+            if (pc < 0 && !a1.is_null()) || (pc >= 0 && (self.objs[pc as usize].class == C_SYMBOL || self.objs[pc as usize].class == C_BIGINT)) {
+                self.throw_type("Object prototype may only be an Object or null");
+                return Some(Val::Undef());
+            }
+            let va1: Vec<Val> = vec![a1];
+            let ok = self.proxy_bool(p, PH_SETPROTO, va1);
+            return Some(Val::Bool(ok));
+        }
         if id == NF_O_SETPROTO {
             let va1: Vec<Val> = vec![a1];
             let ok = self.proxy_bool(p, PH_SETPROTO, va1);

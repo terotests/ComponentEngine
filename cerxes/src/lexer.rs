@@ -432,11 +432,15 @@ impl Lexer {
     /// Skips spaces and comments; true when a line break was passed.
     pub fn skip_space(&mut self) -> bool {
         let mut nl = false;
+        // `-->` at the start of the input or of a line (spaces and
+        // comments before it) is a comment too (Annex B)
+        let mut line_start = self.pos == 0;
         let n = self.src.len() as int;
         while self.pos < n {
             let c = self.cur();
             if c == '\n' || c == '\r' || c == '\u{2028}' || c == '\u{2029}' {
                 nl = true;
+                line_start = true;
                 if c == '\n' {
                     self.line += 1;
                 }
@@ -456,16 +460,19 @@ impl Lexer {
                         closed = true;
                         break;
                     }
-                    if self.cur() == '\n' {
+                    if self.cur() == '\n' || self.cur() == '\r' || self.cur() == '\u{2028}' || self.cur() == '\u{2029}' {
                         nl = true;
-                        self.line += 1;
+                        line_start = true;
+                        if self.cur() == '\n' {
+                            self.line += 1;
+                        }
                     }
                     self.pos += 1;
                 }
                 if !closed {
                     self.fail("unterminated comment");
                 }
-            } else if c == '<' && self.at(self.pos + 1) == '!' && self.at(self.pos + 2) == '-' && self.at(self.pos + 3) == '-' {
+            } else if (c == '<' && self.at(self.pos + 1) == '!' && self.at(self.pos + 2) == '-' && self.at(self.pos + 3) == '-') || (line_start && c == '-' && self.at(self.pos + 1) == '-' && self.at(self.pos + 2) == '>') {
                 // an HTML-like comment, as a script allows
                 while self.pos < n && self.cur() != '\n' {
                     self.pos += 1;

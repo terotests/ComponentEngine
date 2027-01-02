@@ -1816,11 +1816,13 @@ impl Vm {
             return self.to_bigint(&p);
         }
         if id == NF_BIGINT_ASINTN || id == NF_BIGINT_ASUINTN {
-            let bits = self.to_number(&a0);
+            let b0 = self.to_number(&a0);
             if self.throwing {
                 return Val::Undef();
             }
-            if bits != bits || bits < 0.0 || bits > 9007199254740991.0 {
+            // ToIndex: ToIntegerOrInfinity first (NaN 0, toward zero)
+            let bits = if b0 != b0 { 0.0 } else if b0 < 0.0 { -((-b0).floor()) } else { b0.floor() };
+            if bits < 0.0 || bits > 9007199254740991.0 {
                 self.throw_range("Invalid value: not (convertible to) a safe integer");
                 return Val::Undef();
             }

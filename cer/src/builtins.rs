@@ -198,6 +198,8 @@ pub const NF_RP_FLAG0: int = 1900;
 /// RegExp's legacy static getters: input, lastMatch, lastParen,
 /// leftContext, rightContext, $1…$9 (and the aliases $_ $& $+ $` $')
 pub const NF_RX_LEGACY0: int = 1910;
+/// the setter of RegExp.input / RegExp.$_
+pub const NF_RX_INPUT_SET: int = 1930;
 // Date
 pub const NF_DATE_NOW: int = 270;
 pub const NF_DATE_UTC: int = 271;
@@ -269,6 +271,7 @@ pub const NF_REFLECT_SET: int = 375;
 pub const NF_REFLECT_GETPROTO: int = 376;
 pub const NF_REFLECT_DEFPROP: int = 377;
 pub const NF_REFLECT_DELETE: int = 378;
+pub const NF_REFLECT_SETPROTO: int = 379;
 
 fn math_names() -> Vec<String> {
     let v = vec![
@@ -562,6 +565,76 @@ impl Vm {
         let f = self.native_fn(label, id, length);
         self.add_own(o, atom, Val::Obj(f), P_HIDDEN);
         f
+    }
+
+    /// OrdinarySetPrototypeOf (Object.prototype's is immutable): false when
+    /// `o` is not extensible, or the new prototype has `o` on its chain
+    pub fn set_proto_checked(&mut self, o: int, p: int) -> bool {
+        let cur = self.objs[o as usize].proto as int;
+        if cur == p {
+            return true;
+        }
+        if o == self.object_proto || !self.objs[o as usize].extensible {
+            return false;
+        }
+        let mut c = p;
+        while c >= 0 {
+            if c == o {
+                return false;
+            }
+            if self.objs[c as usize].class == C_PROXY {
+                break;
+            }
+            c = self.objs[c as usize].proto as int;
+        }
+        self.put_proto(o, p);
+        true
+    }
+
+    /// CreateDataProperty: false (nothing thrown) when the object refuses
+    /// it (a non-configurable own property, a non-extensible object); a
+    /// proxy's trap runs and may throw
+    pub fn create_data_prop(&mut self, o: int, k: &Val, v: Val) -> bool {
+        if self.objs[o as usize].class == C_PROXY {
+            let d = self.new_object();
+            self.temp_roots.push(Val::Obj(d));
+            self.add_own(d, A_VALUE, v, 0);
+            for nm in vec!["writable", "enumerable", "configurable"] {
+                let a = self.intern(nm);
+                self.add_own(d, a, Val::Bool(true), 0);
+            }
+            let r = self.proxy_native(NF_REFLECT_DEFPROP, o, &vec![Val::Obj(o), k.clone(), Val::Obj(d)]);
+            self.temp_roots.pop();
+            return match r { Some(x) => truthy(&x), None => false };
+        }
+        let (i, a) = self.to_key(k);
+        if self.throwing {
+            return false;
+        }
+        let atom = if i >= 0 { self.index_atom(i) } else { a };
+        let sl = self.find(o, atom);
+        if sl >= 0 {
+            if (self.attr_at(o, sl) & P_FIXED) != 0 {
+                return false;
+            }
+        } else if !self.has_own(o, k) && !self.objs[o as usize].extensible {
+            return false;
+        }
+        self.define_elem(o, k, v, 0);
+        !self.throwing
+    }
+
+    /// apply's argument list: undefined, null or an object (TypeError otherwise)
+    pub fn apply_list_ok(&mut self, v: &Val) -> bool {
+        if v.is_undef() || v.is_null() {
+            return true;
+        }
+        let c = self.class_of(v);
+        if !is_obj(v) || c == C_SYMBOL || c == C_BIGINT {
+            self.throw_type("CreateListFromArrayLike called on non-object");
+            return false;
+        }
+        true
     }
 
     pub fn getter(&mut self, o: int, name: &str, id: int) {
@@ -951,7 +1024,7 @@ impl Vm {
         self.method(reflect, "get", NF_REFLECT_GET, 2);
         self.method(reflect, "set", NF_REFLECT_SET, 3);
         self.method(reflect, "getPrototypeOf", NF_REFLECT_GETPROTO, 1);
-        self.method(reflect, "setPrototypeOf", NF_O_SETPROTO, 2);
+        self.method(reflect, "setPrototypeOf", NF_REFLECT_SETPROTO, 2);
         self.method(reflect, "defineProperty", NF_REFLECT_DEFPROP, 3);
         self.method(reflect, "deleteProperty", NF_REFLECT_DELETE, 2);
 
@@ -962,6 +1035,11 @@ impl Vm {
         while lgi < 14 {
             self.getter(rxc, legacy[lgi as usize], NF_RX_LEGACY0 + lgi);
             lgi += 1;
+        }
+        for nm in vec!["input", "$_"] {
+            let sf = self.native_fn(format!("set {}", nm).as_str(), NF_RX_INPUT_SET, 1);
+            let a = self.intern(nm);
+            self.define_accessor(rxc, a, Val::Obj(sf), 1, true);
         }
         let alias: Vec<&str> = vec!["$_", "$&", "$+", "$`", "$'"];
         lgi = 0;
@@ -2477,6 +2555,54 @@ impl Vm {
             self.temp_roots.pop();
             i += 1;
         }
+    }
+
+    /// ToPropertyDescriptor's reads (in the spec's order) onto a plain
+    /// object, with its TypeErrors: what defining from it cannot throw
+    /// for (Reflect.defineProperty's false)
+    pub fn descriptor_copy(&mut self, desc: &Val) -> Val {
+        let d = obj_of(desc);
+        if d < 0 || self.objs[d as usize].class == C_SYMBOL || self.objs[d as usize].class == C_BIGINT {
+            self.throw_type("Property description must be an object");
+            return Val::Undef();
+        }
+        let n = self.new_object();
+        let order: Vec<int> = vec![A_ENUMERABLE, A_CONFIGURABLE, A_VALUE, A_WRITABLE, A_GET, A_SET];
+        let mut data = false;
+        let mut acc = false;
+        let mut oi: usize = 0;
+        while oi < order.len() {
+            let at = order[oi];
+            oi += 1;
+            let k = self.key_val(at);
+            let has = self.has_property(d, &k);
+            if self.throwing {
+                return Val::Undef();
+            }
+            if !has {
+                continue;
+            }
+            let v = self.get(desc, at);
+            if self.throwing {
+                return Val::Undef();
+            }
+            if at == A_GET || at == A_SET {
+                acc = true;
+                if !v.is_undef() && !self.is_callable(&v) {
+                    self.throw_type(if at == A_GET { "Getter must be a function" } else { "Setter must be a function" });
+                    return Val::Undef();
+                }
+            }
+            if at == A_VALUE || at == A_WRITABLE {
+                data = true;
+            }
+            self.set_obj(n, at, v);
+        }
+        if data && acc {
+            self.throw_type("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute");
+            return Val::Undef();
+        }
+        Val::Obj(n)
     }
 
     pub fn to_descriptor(&mut self, o: int, key: &Val, desc: &Val) {
@@ -4375,7 +4501,29 @@ impl Vm {
             }
         }
         if let Some(o) = (&v).as_obj() {
-            let keys = self.own_keys(o, false, false);
+            let cls = self.objs[o as usize].class;
+            let is_arr = self.is_array_val(&v);
+            if self.throwing {
+                self.temp_roots.truncate(nr);
+                return Val::Undef();
+            }
+            let keys = if is_arr {
+                // an array (or a proxy of one): its indices up to length
+                let n = self.len_of(&v);
+                let mut ks: Vec<Val> = Vec::new();
+                let mut i: int = 0;
+                while i < n && !self.throwing {
+                    ks.push(self.string_val(int_to_string(i)));
+                    i += 1;
+                }
+                ks
+            } else {
+                self.own_keys(o, false, false)
+            };
+            if self.throwing {
+                self.temp_roots.truncate(nr);
+                return Val::Undef();
+            }
             for k in keys {
                 self.temp_roots.push(k);
                 let kr = if kids >= 0 && self.has_own(kids, &k) { self.get_elem(&Val::Obj(kids), &k) } else { Val::Undef() };
@@ -4385,9 +4533,24 @@ impl Vm {
                     return Val::Undef();
                 }
                 if nv.is_undef() {
-                    self.delete(o, &k);
+                    if cls == C_PROXY {
+                        self.proxy_native(NF_REFLECT_DELETE, o, &vec![v.clone(), k.clone()]);
+                    } else {
+                        // [[Delete]]: a non-configurable property stays,
+                        // without an error in strict code too
+                        let (ki, ka) = self.to_key(&k);
+                        let katom = if ki >= 0 { self.index_atom(ki) } else { ka };
+                        let ksl = self.find(o, katom);
+                        if ksl < 0 || (self.attr_at(o, ksl) & P_FIXED) == 0 {
+                            self.delete(o, &k);
+                        }
+                    }
                 } else {
-                    self.define_elem(o, &k, nv, 0);
+                    self.create_data_prop(o, &k, nv);
+                }
+                if self.throwing {
+                    self.temp_roots.truncate(nr);
+                    return Val::Undef();
                 }
                 self.temp_roots.pop();
             }
@@ -5793,6 +5956,9 @@ impl Vm {
             let o = obj_of(&this);
             if field == 8 {
                 let n = self.to_number(&arg(&args, 0));
+                if self.throwing {
+                    return Val::Undef();
+                }
                 // TimeClip: + 0 turns -0 into +0
                 let v = if is_finite(n) && n.abs() <= 8.64e15 { to_integer(n) + 0.0 } else { nan() };
                 self.put_prim(o, Val::Num(v));
@@ -5815,15 +5981,24 @@ impl Vm {
                 _ => (0, 0),
             };
             let mut k: usize = 0;
-            while k < count && k < args.len() {
-                let n = self.to_number(&args[k]);
+            // the first argument always (missing: NaN), the others when given
+            while k < count && (k == 0 || k < args.len()) {
+                let n = self.to_number(&arg(&args, k));
+                if self.throwing {
+                    return Val::Undef();
+                }
                 parts[start + k] = n;
                 k += 1;
             }
             if field == 10 {
                 let y = parts[0];
-                if y >= 0.0 && y <= 99.0 {
-                    parts[0] = y + 1900.0;
+                if is_nan(y) {
+                    self.put_prim(o, Val::Num(nan()));
+                    return Val::Num(nan());
+                }
+                let yi = to_integer(y);
+                if yi >= 0.0 && yi <= 99.0 {
+                    parts[0] = yi + 1900.0;
                 }
             }
             if is_nan(t) && field != 0 && field != 10 {
@@ -6165,8 +6340,7 @@ impl Vm {
                     self.throw_type("Function.prototype.apply was called on a value that is not a function");
                     return Val::Undef();
                 }
-                if !a1.is_undef() && !a1.is_null() && !is_obj(&a1) {
-                    self.throw_type("CreateListFromArrayLike called on non-object");
+                if !self.apply_list_ok(&a1) {
                     return Val::Undef();
                 }
                 let items = self.array_like_to_vec(&a1);
@@ -6243,6 +6417,10 @@ impl Vm {
                 let ns = self.to_string(&n);
                 if self.objs[o as usize].class == C_FUNCTION {
                     let pi = self.objs[o as usize].func as int;
+                    // the prelude's functions are built-ins
+                    if pi < self.prelude_protos {
+                        return self.string_val(format!("function {}() {{ [native code] }}", ns));
+                    }
                     if let Some(h) = (&self.protos[pi as usize].src).as_str() {
                         let (a, b) = (self.protos[pi as usize].src_start, self.protos[pi as usize].src_end);
                         let text = self.src_text(h, a, b);
@@ -6372,30 +6550,72 @@ impl Vm {
                     Val::Null()
                 }
             }
-            NF_O_SETPROTO => {
+            NF_O_SETPROTO | NF_REFLECT_SETPROTO => {
                 let p = arg(&args, 1);
-                if let Some(o) = (&a0).as_obj() {
-                    if let Some(po) = p.as_obj() {
-                            // no cycles
-                            let mut c = po;
-                            while c >= 0 {
-                                if c == o {
-                                    self.throw_type("Cyclic __proto__ value");
-                                    return Val::Undef();
-                                }
-                                c = self.objs[c as usize].proto as int;
-                            }
-                            self.put_proto(o, po);
-                        } else if p.is_null() { self.put_proto(o, -1) } else {
-                            self.throw_type("Object prototype may only be an Object or null");
-                            return Val::Undef();
-                        }
+                let reflect = id == NF_REFLECT_SETPROTO;
+                let tc = obj_of(&a0);
+                let prim_t = tc < 0 || self.objs[tc as usize].class == C_SYMBOL || self.objs[tc as usize].class == C_BIGINT;
+                if reflect && prim_t {
+                    self.throw_type("Reflect.setPrototypeOf called on non-object");
+                    return Val::Undef();
+                }
+                if a0.is_undef() || a0.is_null() {
+                    self.throw_type("Object.setPrototypeOf called on null or undefined");
+                    return Val::Undef();
+                }
+                let pc = obj_of(&p);
+                if (pc >= 0 && (self.objs[pc as usize].class == C_SYMBOL || self.objs[pc as usize].class == C_BIGINT)) || (pc < 0 && !p.is_null()) {
+                    self.throw_type("Object prototype may only be an Object or null");
+                    return Val::Undef();
+                }
+                if prim_t {
+                    return a0;
+                }
+                let ok = self.set_proto_checked(tc, pc);
+                if reflect {
+                    return Val::Bool(ok);
+                }
+                if !ok {
+                    if tc == self.object_proto {
+                        self.throw_type("Immutable prototype object '#<Object>' cannot have their prototype set");
+                    } else if !self.objs[tc as usize].extensible {
+                        self.throw_type("#<Object> is not extensible");
+                    } else {
+                        self.throw_type("Cyclic __proto__ value");
+                    }
+                    return Val::Undef();
                 }
                 a0
             }
-            NF_O_DEFPROP | NF_REFLECT_DEFPROP => {
+            NF_REFLECT_DEFPROP => {
                 let o = obj_of(&a0);
-                if o < 0 {
+                if o < 0 || self.objs[o as usize].class == C_SYMBOL || self.objs[o as usize].class == C_BIGINT {
+                    self.throw_type("Reflect.defineProperty called on non-object");
+                    return Val::Undef();
+                }
+                // ToPropertyKey and ToPropertyDescriptor throw; only the
+                // definition itself answers false
+                let (i, at) = self.to_key(&arg(&args, 1));
+                if self.throwing {
+                    return Val::Undef();
+                }
+                let atom = if i >= 0 { self.index_atom(i) } else { at };
+                let k = self.key_val(atom);
+                let d = self.descriptor_copy(&arg(&args, 2));
+                if self.throwing {
+                    return Val::Undef();
+                }
+                self.to_descriptor(o, &k, &d);
+                if self.throwing && !self.terminated {
+                    self.throwing = false;
+                    self.exc = Val::Undef();
+                    return Val::Bool(false);
+                }
+                Val::Bool(!self.throwing)
+            }
+            NF_O_DEFPROP => {
+                let o = obj_of(&a0);
+                if o < 0 || self.objs[o as usize].class == C_SYMBOL || self.objs[o as usize].class == C_BIGINT {
                     self.throw_type("Object.defineProperty called on non-object");
                     return Val::Undef();
                 }
@@ -6433,17 +6653,55 @@ impl Vm {
                 let mut keys = self.own_keys(o, true, id != NF_O_OWNNAMES);
                 let class = self.objs[o as usize].class;
                 if id != NF_O_OWNSYMBOLS && (class == C_ARRAY || class == C_STRING) && self.find(o, A_LENGTH) < 0 {
-                    keys.push(self.str_val("length"));
+                    // after the index keys, before the other strings
+                    let mut at: usize = 0;
+                    while at < keys.len() && !is_obj(&keys[at]) {
+                        let ks = self.to_str(&keys[at]);
+                        if crate::jsstr::array_index(ks.as_str()) < 0 {
+                            break;
+                        }
+                        at += 1;
+                    }
+                    let lv = self.str_val("length");
+                    let mut with: Vec<Val> = Vec::with_capacity(keys.len() + 1);
+                    let mut j: usize = 0;
+                    while j < keys.len() {
+                        if j == at {
+                            with.push(lv.clone());
+                        }
+                        with.push(keys[j].clone());
+                        j += 1;
+                    }
+                    if at >= keys.len() {
+                        with.push(lv);
+                    }
+                    keys = with;
                 }
                 if id != NF_O_OWNSYMBOLS && (class == C_FUNCTION || class == C_BOUND) {
+                    // length, name (made real or not) keep their first
+                    // places, a prototype not made yet comes after them
                     let mut extra: Vec<Val> = Vec::new();
-                    if self.find(o, A_LENGTH) < 0 && !self.vgone(o, A_LENGTH) {
+                    let has_len = !self.vgone(o, A_LENGTH);
+                    let has_name = !self.vgone(o, A_NAME);
+                    if has_len {
                         extra.push(self.str_val("length"));
                     }
-                    if self.find(o, A_NAME) < 0 && !self.vgone(o, A_NAME) {
+                    if has_name {
                         extra.push(self.str_val("name"));
                     }
+                    if class == C_FUNCTION && self.find(o, A_PROTOTYPE) < 0 {
+                        let pi = self.objs[o as usize].func as usize;
+                        if self.protos[pi].generator || self.protos[pi].constructible() {
+                            extra.push(self.str_val("prototype"));
+                        }
+                    }
                     for k in keys {
+                        if let Some(h) = k.as_str() {
+                            let t = self.sref(h);
+                            if (has_len && t == "length") || (has_name && t == "name") {
+                                continue;
+                            }
+                        }
                         extra.push(k);
                     }
                     keys = extra;
@@ -6583,15 +6841,45 @@ impl Vm {
                 Val::Bool(self.same_value(&a0, &b))
             }
             NF_O_FROMENTRIES => {
-                let items = self.iterable_to_vec(&a0);
+                if a0.is_undef() || a0.is_null() {
+                    self.throw_type("Object.fromEntries requires an iterable");
+                    return Val::Undef();
+                }
+                let it = self.iter_open(&a0);
                 if self.throwing {
                     return Val::Undef();
                 }
                 let o = self.new_object();
-                for it in items {
-                    let k = self.get_index(&it, 0);
-                    let v = self.get_index(&it, 1);
-                    self.define_elem(o, &k, v, 0);
+                self.temp_roots.push(it.clone());
+                self.temp_roots.push(Val::Obj(o));
+                loop {
+                    let next = self.iter_next(&it);
+                    if self.throwing {
+                        break;
+                    }
+                    let e = match next {
+                        Some(x) => x,
+                        None => break,
+                    };
+                    if !is_obj(&e) || self.class_of(&e) == C_SYMBOL || self.class_of(&e) == C_BIGINT {
+                        self.throw_type("Iterator value is not an entry object");
+                        self.iter_close_on_throw(&it);
+                        break;
+                    }
+                    let k = self.get_index(&e, 0);
+                    let v = if self.throwing { Val::Undef() } else { self.get_index(&e, 1) };
+                    if !self.throwing {
+                        self.define_elem(o, &k, v, 0);
+                    }
+                    if self.throwing {
+                        self.iter_close_on_throw(&it);
+                        break;
+                    }
+                }
+                self.temp_roots.pop();
+                self.temp_roots.pop();
+                if self.throwing {
+                    return Val::Undef();
                 }
                 Val::Obj(o)
             }
@@ -6678,10 +6966,21 @@ impl Vm {
                 let tag = if (&this).is_undef() { String::from("Undefined") } else if (&this).is_null() { String::from("Null") } else {
                         // a primitive reads through its prototype, as its
                         // wrapper would, without making one
-                        let (o, wc) = if (&this).is_num() { (self.number_proto, C_NUMBER) } else if (&this).is_str() { (self.string_proto, C_STRING) } else if (&this).is_bool() { (self.boolean_proto, C_BOOLEAN) } else {
+                        let (o, wc0) = if (&this).is_num() { (self.number_proto, C_NUMBER) } else if (&this).is_str() { (self.string_proto, C_STRING) } else if (&this).is_bool() { (self.boolean_proto, C_BOOLEAN) } else {
                                 let w = self.to_object(&this);
                                 (w, self.objs[w as usize].class)
                             };
+                        // a proxy: IsArray (first, it throws when revoked), else callable
+                        let mut wc = wc0;
+                        let mut proxied = false;
+                        if wc0 == C_PROXY {
+                            proxied = true;
+                            let arr = self.is_array_val(&this);
+                            if self.throwing {
+                                return Val::Undef();
+                            }
+                            wc = if arr { C_ARRAY } else if self.is_callable(&this) { C_FUNCTION } else { C_OBJECT };
+                        }
                         if self.a_tostringtag < 0 {
                             self.a_tostringtag = self.intern("@@toStringTag");
                         }
@@ -6692,8 +6991,8 @@ impl Vm {
                             s.as_ref().clone()
                         } else {
                             let c = wc;
-                            class = c as int;
-                            if (c as usize) < self.tostr_vals.len() && !(self.tostr_vals[c as usize]).is_undef() {
+                            class = if proxied { -1 } else { c as int };
+                            if class >= 0 && (c as usize) < self.tostr_vals.len() && !(self.tostr_vals[c as usize]).is_undef() {
                                 return self.tostr_vals[c as usize].clone();
                             }
                             String::from(match c {
@@ -6801,12 +7100,26 @@ impl Vm {
             NF_REFLECT_SET => {
                 let k = arg(&args, 1);
                 let v = arg(&args, 2);
-                if !a0.is_obj() {
+                if !a0.is_obj() || self.class_of(&a0) == C_SYMBOL || self.class_of(&a0) == C_BIGINT {
                     self.throw_type("Reflect.set called on non-object");
                     return Val::Undef();
                 }
                 if args.len() >= 4 {
                     let r = arg(&args, 3);
+                    if obj_of(&r) != obj_of(&a0) && self.class_of(&a0) == C_TYPED {
+                        // a typed array's [[Set]] for another receiver: a
+                        // canonical numeric key that is not a valid index
+                        // does nothing
+                        let (ki, ka) = self.to_key(&k);
+                        if self.throwing {
+                            return Val::Undef();
+                        }
+                        let ta = obj_of(&a0);
+                        let ok_index = ki >= 0 && ki < self.ta_length(ta);
+                        if !ok_index && (ki >= 0 || (ka >= 0 && self.canon_numeric(ka))) {
+                            return Val::Bool(true);
+                        }
+                    }
                     if obj_of(&r) != obj_of(&a0) {
                         // another receiver: a plain store, or the prelude's
                         // OrdinarySet
@@ -6822,13 +7135,23 @@ impl Vm {
                         return Val::Bool(self.truthy_v(&res));
                     }
                 }
+                let before = self.refuse_count;
                 self.set_elem(&a0, &k, v);
+                if self.refuse_count != before {
+                    // refused: false, not the strict TypeError
+                    if self.throwing && !self.terminated {
+                        self.throwing = false;
+                        self.exc = Val::Undef();
+                    }
+                    return Val::Bool(false);
+                }
                 Val::Bool(!self.throwing)
             }
             NF_REFLECT_DELETE => {
                 let o = obj_of(&a0);
-                if o < 0 {
-                    return Val::Bool(false);
+                if o < 0 || self.objs[o as usize].class == C_SYMBOL || self.objs[o as usize].class == C_BIGINT {
+                    self.throw_type("Reflect.deleteProperty called on non-object");
+                    return Val::Undef();
                 }
                 let k = arg(&args, 1);
                 Val::Bool(self.delete(o, &k))

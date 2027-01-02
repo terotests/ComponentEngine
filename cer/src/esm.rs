@@ -428,13 +428,24 @@ impl Esm {
             self.request(m.as_str());
             return self.end_semi(e);
         }
-        if (self.is(k, "defer") || self.is(k, "source")) && self.isnt(k + 1, "from") && self.isnt(k + 1, ",") {
+        let mut names: Vec<String> = Vec::new();
+        let mut keys: Vec<String> = Vec::new();
+        if self.is(k, "source") && self.kind(k + 1) == T_IDENT && self.is(k + 2, "from") && self.kind(k + 3) == T_STR {
+            // `import source x from 'm'`: the module is resolved, but a
+            // source text module has no module source object to give: the
+            // link fails with a SyntaxError (GetModuleSource)
+            names.push(self.text(k + 1));
+            keys.push(String::from("\u{1}module source"));
+            k += 2;
+        } else if self.is(k, "defer") && self.is(k + 1, "*") {
+            // `import defer * as ns from 'm'`: read as a plain namespace
+            // import (the module evaluated up front)
+            k += 1;
+        } else if (self.is(k, "defer") || self.is(k, "source")) && self.isnt(k + 1, "from") && self.isnt(k + 1, ",") {
             self.fail("import phases are not supported");
             return k;
         }
-        let mut names: Vec<String> = Vec::new();
-        let mut keys: Vec<String> = Vec::new();
-        if self.kind(k) == T_IDENT && self.isnt(k, "{") && self.isnt(k, "*") {
+        if names.is_empty() && self.kind(k) == T_IDENT && self.isnt(k, "{") && self.isnt(k, "*") {
             names.push(self.text(k));
             keys.push(String::from("default"));
             k += 1;

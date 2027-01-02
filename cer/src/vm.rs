@@ -574,6 +574,9 @@ pub struct Vm {
     pub jit_calls: Vec<i32>,
     /// functions compiled from the prelude (protos below this) are built-ins
     pub prelude_protos: int,
+    /// stores refused so far (read-only, getter only, not extensible):
+    /// Reflect.set answers false for one
+    pub refuse_count: int,
     pub temp_roots: Vec<Val>,
     /// some object has a setter or a read-only property: writes that miss
     /// look along the prototype chain
@@ -732,6 +735,27 @@ pub fn is_obj(v: &Val) -> bool {
 #[inline]
 pub fn is_heap(v: &Val) -> bool {
     v.is_heap()
+}
+
+/// `ids` with `k` moved to the front (as it was, when not there)
+pub fn key_first(ids: Vec<int>, k: int) -> Vec<int> {
+    let mut at: usize = 0;
+    while at < ids.len() && ids[at] != k {
+        at += 1;
+    }
+    if at == 0 || at >= ids.len() {
+        return ids;
+    }
+    let mut out: Vec<int> = Vec::with_capacity(ids.len());
+    out.push(k);
+    let mut i: usize = 0;
+    while i < ids.len() {
+        if i != at {
+            out.push(ids[i]);
+        }
+        i += 1;
+    }
+    out
 }
 
 pub fn obj_of(v: &Val) -> int {
@@ -1041,6 +1065,7 @@ impl Vm {
             jit_cache_ri: Vec::new(),
             jit_calls: Vec::new(),
             prelude_protos: 0,
+            refuse_count: 0,
             temp_roots: Vec::new(),
             any_setter: false,
             idx_protos: false,
@@ -3991,6 +4016,12 @@ impl Vm {
 
     /// A function's built-in `length` / `name` (not stored, function_own)
     /// was deleted: a hidden private-named marker stands for that.
+    /// A store was refused: counted, and true when strict code must throw
+    pub fn refused(&mut self) -> bool {
+        self.refuse_count += 1;
+        self.strict_now()
+    }
+
     pub fn vgone(&mut self, f: int, atom: int) -> bool {
         let m = self.vgone_atom(atom);
         self.find(f, m) >= 0
@@ -4275,8 +4306,14 @@ impl Vm {
     }
 
     fn setter_on_chain(&mut self, o: int, atom: int, v: &Val, receiver: &Val) -> bool {
+        let p = self.objs[o as usize].proto as int;
+        self.setter_from(p, atom, v, receiver)
+    }
+
+    /// setter_on_chain from `start` on (itself included)
+    fn setter_from(&mut self, start: int, atom: int, v: &Val, receiver: &Val) -> bool {
         // true when an accessor or read-only property up the chain took it
-        let mut cur = self.objs[o as usize].proto as int;
+        let mut cur = start;
         while cur >= 0 {
             if self.objs[cur as usize].class == C_PROXY {
                 let k = self.key_val(atom);
@@ -4284,11 +4321,17 @@ impl Vm {
                 return true;
             }
             if self.objs[cur as usize].class == C_TYPED {
-                // a canonical numeric key (`NaN`, `-0`, `1.5`) on a typed
-                // array is not an element: the write does nothing
+                // a canonical numeric key on a typed array up the chain:
+                // a valid index is set on the receiver (OrdinarySet), any
+                // other (`NaN`, `-0`, `1.5`, out of range) does nothing
                 let n = self.atom_str(atom);
-                if n.as_str() == "-0" || number_to_string(string_to_number(n.as_str())) == n {
+                if n.as_str() == "-0" {
                     return true;
+                }
+                let num = string_to_number(n.as_str());
+                if number_to_string(num) == n {
+                    let len = self.ta_length(cur) as double;
+                    return !(num == to_integer(num) && num >= 0.0 && num < len);
                 }
             }
             let slot = self.find(cur, atom);
@@ -4299,14 +4342,14 @@ impl Vm {
                     let s = self.evecs[self.objs[pair as usize].elems as usize].v[1].clone();
                     if self.is_callable(&s) {
                         self.call_fixed(s, receiver.clone(), 1, v.clone(), Val::Undef(), Val::Undef());
-                    } else if self.strict_now() {
+                    } else if self.refused() {
                         let n = self.atom_str(atom);
                         self.throw_type(format!("Cannot set property {} of #<Object> which has only a getter", n).as_str());
                     }
                     return true;
                 }
                 if (attr & P_READONLY) != 0 {
-                    if self.strict_now() {
+                    if self.refused() {
                         let n = self.atom_str(atom);
                         self.throw_type(format!("Cannot assign to read only property '{}' of object '#<Object>'", n).as_str());
                     }
@@ -4345,14 +4388,14 @@ impl Vm {
                 let s = self.evecs[self.objs[pair as usize].elems as usize].v[1].clone();
                 if self.is_callable(&s) {
                     self.call_fixed(s, Val::Obj(o), 1, v, Val::Undef(), Val::Undef());
-                } else if self.strict_now() {
+                } else if self.refused() {
                     let n = self.atom_str(atom);
                     self.throw_type(format!("Cannot set property {} of #<Object> which has only a getter", n).as_str());
                 }
                 return;
             }
             if (attr & P_READONLY) != 0 {
-                if self.strict_now() {
+                if self.refused() {
                     let n = self.atom_str(atom);
                     self.throw_type(format!("Cannot assign to read only property '{}' of object", n).as_str());
                 }
@@ -4369,7 +4412,7 @@ impl Vm {
         }
         if class == C_STRING && atom == A_LENGTH {
             // a String object's length is read-only
-            if self.strict_now() {
+            if self.refused() {
                 self.throw_type("Cannot assign to read only property 'length' of object '[object String]'");
             }
             return;
@@ -4384,7 +4427,7 @@ impl Vm {
             let n = self.to_number(&v);
             if self.objs[o as usize].pos == 2 {
                 // a frozen array's length is read-only
-                if self.strict_now() {
+                if self.refused() {
                     self.throw_type("Cannot assign to read only property 'length' of object '[object Array]'");
                 }
                 return;
@@ -4400,7 +4443,7 @@ impl Vm {
             return;
         }
         if !self.objs[o as usize].extensible {
-            if self.strict_now() {
+            if self.refused() {
                 let n = self.atom_str(atom);
                 self.throw_type(format!("Cannot add property {}, object is not extensible", n).as_str());
             }
@@ -4554,7 +4597,18 @@ impl Vm {
                 self.throw_type(format!("Cannot set properties of {} (setting '{}')", what, n).as_str());
             }
             _ => {
-                if self.strict_now() && !self.any_setter {
+                // a setter (or read-only property) on the primitive's prototype chain
+                let p = match target.kind() {
+                    VK::Str(_) => self.string_proto,
+                    VK::Num(_) => self.number_proto,
+                    VK::Bool(_) => self.boolean_proto,
+                    VK::Big(_) => self.bigint_proto,
+                    _ => -1,
+                };
+                if p >= 0 && self.setter_from(p, atom, &v, target) {
+                    return;
+                }
+                if self.refused() {
                     let n = self.atom_str(atom);
                     self.throw_type(format!("Cannot create property '{}' on primitive", n).as_str());
                 }
@@ -4589,7 +4643,8 @@ impl Vm {
         let mut p = self.objs[o as usize].proto as int;
         let mut hops = 0;
         while p >= 0 && hops < 10000 {
-            if self.objs[p as usize].class == C_PROXY {
+            let pc = self.objs[p as usize].class;
+            if pc == C_PROXY || pc == C_TYPED {
                 return true;
             }
             let sl = self.find(p, a);
@@ -4636,7 +4691,7 @@ impl Vm {
             if i < len {
                 if class == C_ARRAY && self.objs[o as usize].pos == 2 {
                     // a frozen array's elements are read-only
-                    if self.strict_now() {
+                    if self.refused() {
                         self.throw_type(format!("Cannot assign to read only property '{}' of object '[object Array]'", i).as_str());
                     }
                     return;
@@ -4657,7 +4712,7 @@ impl Vm {
             }
             if class == C_ARRAY && self.objs[o as usize].pos == 3 && self.len_readonly(o) {
                 // past a read-only length: no new element
-                if self.strict_now() {
+                if self.refused() {
                     self.throw_type(format!("Cannot add property {}, object length is read-only", i).as_str());
                 }
                 return;
@@ -5156,6 +5211,18 @@ impl Vm {
             for a in ints {
                 let v = self.atom_val(a);
                 out.push(v);
+            }
+        }
+        // an array's length, a function's length and name made real later
+        // (defineProperty) keep the place they had from the start
+        if class == C_ARRAY {
+            others = key_first(others, A_LENGTH);
+        } else if (class == C_FUNCTION || class == C_BOUND) && others.len() > 1 {
+            if !self.vgone(o, A_NAME) {
+                others = key_first(others, A_NAME);
+            }
+            if !self.vgone(o, A_LENGTH) {
+                others = key_first(others, A_LENGTH);
             }
         }
         for a in others {
@@ -5758,17 +5825,33 @@ impl Vm {
 
     /// `<`: 1 true, 0 false, -1 undefined (NaN)
     pub fn less_than(&mut self, a: &Val, b: &Val) -> int {
+        self.less_than_lf(a, b, true)
+    }
+
+    /// IsLessThan(a, b, LeftFirst): `>` and `<=` ask with b first, and
+    /// their left operand (b here) is still converted first
+    pub fn less_than_lf(&mut self, a: &Val, b: &Val, left_first: bool) -> int {
         if a.is_num() && b.is_num() { let x = a.num(); let y = b.num();
             if is_nan(x) || is_nan(y) {
                 return -1;
             }
             return if x < y { 1 } else { 0 };
         }
-        let pa = self.to_primitive(a, "number");
-        if self.throwing {
-            return -1;
+        let mut pa = Val::Undef();
+        let mut pb = Val::Undef();
+        if left_first {
+            pa = self.to_primitive(a, "number");
+            if self.throwing {
+                return -1;
+            }
+            pb = self.to_primitive(b, "number");
+        } else {
+            pb = self.to_primitive(b, "number");
+            if self.throwing {
+                return -1;
+            }
+            pa = self.to_primitive(a, "number");
         }
-        let pb = self.to_primitive(b, "number");
         if self.throwing {
             return -1;
         }
@@ -5803,8 +5886,8 @@ impl Vm {
         }
         match code {
             OP_LT => self.less_than(a, b) == 1,
-            OP_GT => self.less_than(b, a) == 1,
-            OP_LE => self.less_than(b, a) == 0,
+            OP_GT => self.less_than_lf(b, a, false) == 1,
+            OP_LE => self.less_than_lf(b, a, false) == 0,
             OP_GE => self.less_than(a, b) == 0,
             OP_SEQ => self.strict_equals(a, b),
             OP_SNE => !self.strict_equals(a, b),
@@ -7738,7 +7821,7 @@ impl Vm {
                     OP_RETURN | OP_RETURN_UNDEF => {
                         let mut v = if (op.code as int) == OP_RETURN { self.pop() } else { Val::Undef() };
                         let fr = self.frames.pop().unwrap();
-                        if fr.construct && !is_obj(&v) {
+                        if fr.construct && (!is_obj(&v) || self.class_of(&v) == C_SYMBOL) {
                             if !v.is_undef() && self.protos[fr.proto as usize].derived {
                                 self.frames.push(fr);
                                 self.throw_type("Derived constructors may only return object or undefined");
@@ -8585,6 +8668,9 @@ impl Vm {
                     // [apply, f, this, arr] → [f, this, a…]
                     let arr = if argc >= 2 { self.stack[(fpos + 3) as usize].clone() } else { Val::Undef() };
                     let this = if argc >= 1 { self.stack[(fpos + 2) as usize].clone() } else { Val::Undef() };
+                    if !self.apply_list_ok(&arr) {
+                        return false;
+                    }
                     let items = self.array_like_to_vec(&arr);
                     if self.throwing {
                         return false;
@@ -9098,7 +9184,20 @@ impl Vm {
             }
             OP_DECL_GLOBAL => {
                 let g = self.global;
-                if op.b == 2 || op.b == 3 {
+                if op.b == -1 {
+                    // eval code's function: CanDeclareGlobalFunction too
+                    self.glex_check((op.a as int), false);
+                    if !self.throwing {
+                        let slot = self.find(g, (op.a as int));
+                        if slot >= 0 {
+                            let at = self.attr_at(g, slot);
+                            if (at & P_FIXED) != 0 && ((at & P_ACCESSOR) != 0 || (at & P_READONLY) != 0 || (at & P_HIDDEN) != 0) {
+                                let n = self.atom_str(op.a as int);
+                                self.throw_type(format!("Cannot redefine property: {}", n).as_str());
+                            }
+                        }
+                    }
+                } else if op.b == 2 || op.b == 3 {
                     // a script's check of a let-const-class / var name
                     self.glex_check((op.a as int), op.b == 2);
                 } else if op.b >= 4 {
@@ -9537,6 +9636,10 @@ impl Vm {
                         // private fields: PrivateFieldAdd does not ask
                         if slot >= 0 {
                             self.throw_private(op.a as int, "initialize twice");
+                        } else if !self.objs[o as usize].extensible {
+                            // a non-extensible object takes no private
+                            // names either
+                            self.throw_type("Cannot define private field on a non-extensible object");
                         } else {
                             self.add_own(o, (op.a as int), v, 0);
                         }
@@ -9554,6 +9657,18 @@ impl Vm {
                 let k = self.pop();
                 let o = obj_of(self.top());
                 if o >= 0 {
+                    if self.class_prototype_key(o, &k) {
+                        return false;
+                    }
+                    let (ki, ka) = self.to_key(&k);
+                    let katom = if ki >= 0 { self.index_atom(ki) } else { ka };
+                    let slot = self.find(o, katom);
+                    if (slot >= 0 && (self.attr_at(o, slot) & P_FIXED) != 0) || (slot < 0 && !self.objs[o as usize].extensible) {
+                        // CreateDataPropertyOrThrow
+                        let n = self.atom_str(katom);
+                        self.throw_type(format!("Cannot define property {}, object is not extensible", n).as_str());
+                        return false;
+                    }
                     self.define_elem(o, &k, v, 0);
                 }
             }
@@ -9567,6 +9682,9 @@ impl Vm {
                 let f = self.pop();
                 let k = self.pop();
                 let o = obj_of(self.top());
+                if self.class_prototype_key(o, &k) {
+                    return false;
+                }
                 let (i, a) = self.to_key(&k);
                 let atom = if i >= 0 { self.index_atom(i) } else { a };
                 self.name_by_key_pre(&f, &k, if (op.code as int) == OP_INIT_GETTER_ELEM { "get " } else { "set " });
@@ -9608,6 +9726,9 @@ impl Vm {
                 let f = self.pop();
                 let k = self.pop();
                 let o = obj_of(self.top());
+                if self.class_prototype_key(o, &k) {
+                    return false;
+                }
                 self.name_by_key(&f, &k);
                 self.put_home(obj_of(&f), o);
                 let hidden = self.is_class_proto(o) || self.is_class_ctor(o);
@@ -9846,7 +9967,7 @@ impl Vm {
                     if (&sup).is_null() {
                             proto_parent = -1;
                         } else if let Some(s) = (&sup).as_obj() {
-                            if !self.is_callable(&sup) {
+                            if !self.is_constructor(&sup) {
                                 self.throw_type("Class extends value is not a constructor or null");
                                 return false;
                             }
@@ -10039,6 +10160,21 @@ impl Vm {
             _ => {
                 let _ = bp;
                 self.throw_type(format!("internal: unknown op {}", op.code).as_str());
+            }
+        }
+        false
+    }
+
+    /// A class's static element with the computed key "prototype": its
+    /// prototype property is not configurable (TypeError thrown, true)
+    fn class_prototype_key(&mut self, o: int, k: &Val) -> bool {
+        if o < 0 || !self.is_class_ctor(o) {
+            return false;
+        }
+        if let Some(h) = k.as_str() {
+            if self.sref(h) == "prototype" {
+                self.throw_type("Classes may not have a static property named 'prototype'");
+                return true;
             }
         }
         false

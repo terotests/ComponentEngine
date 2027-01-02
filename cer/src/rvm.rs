@@ -181,7 +181,7 @@ impl Vm {
         if let Some(o) = (self.rget(bp, w1)).as_obj() {
             let c = self.protos[pi].code[pc as usize].c;
             let ob = self.ob(o);
-            if c >= 0 && ((c >> 16) as int) == ob.shape as int && ob.class == C_OBJECT && (ob.extensible || ((w0 >> 8) & 255) == 1) {
+            if c >= 0 && ((c >> 16) as int) == ob.shape as int && ob.class == C_OBJECT && ob.extensible {
                 let v = *self.rget(bp, w2);
                 self.objs[o as usize].shape = c & 65535;
                 let most = self.shapes[self.holder((c & 65535) as int)].keys.len();
@@ -1259,7 +1259,7 @@ impl Vm {
                     }
                     R_RET | R_RET_UNDEF => {
                         let mut v = if ((w0 & 255) as int) == R_RET { self.rget(bp, (w1 as int)).clone() } else { Val::Undef() };
-                        if frame_at(&self.frames, fi).construct && !is_obj(&v) {
+                        if frame_at(&self.frames, fi).construct && (!is_obj(&v) || self.class_of(&v) == C_SYMBOL) {
                             if self.r_ret_construct(&v, fi, pc) {
                                 if !self.unwind(base) {
                                     return;
@@ -1738,6 +1738,10 @@ impl Vm {
             // object still takes it
             if slot >= 0 {
                 self.throw_private(atom, "initialize twice");
+                return;
+            }
+            if !self.objs[o as usize].extensible {
+                self.throw_type("Cannot define private field on a non-extensible object");
                 return;
             }
             self.add_own(o, atom, v, 0);
@@ -2934,6 +2938,9 @@ impl Vm {
                 let arr = if argc >= 2 { self.stack[(fpos + 3) as usize] } else { Val::Undef() };
                 if argc < 1 {
                     self.stack.push(Val::Undef());
+                }
+                if !self.apply_list_ok(&arr) {
+                    return false;
                 }
                 let items = self.array_like_to_vec(&arr);
                 if self.throwing {
