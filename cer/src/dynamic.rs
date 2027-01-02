@@ -195,6 +195,7 @@ impl Vm {
         let mut c = crate::pcomp::PComp::new(code, tab, base);
         c.local_program = strict;
         c.local_if_strict = is_eval;
+        c.eval_cpl = is_eval;
         c.lazy_toks = self.lazy_toks_for(code);
         // its classes' private keys: ids of the engine (as unit::link's)
         c.priv_next = self.priv_seq + 1;
@@ -231,6 +232,7 @@ impl Vm {
         let mut c = crate::pcomp::PComp::new(src, tab, base);
         c.force_strict = strict;
         c.local_if_strict = true;
+        c.eval_cpl = true;
         c.outer_desc = String::from(desc);
         c.lazy_toks = self.lazy_toks_for(src);
         c.priv_next = self.priv_seq + 1;
@@ -462,20 +464,19 @@ impl Vm {
                 return Val::Undef();
             }
             let p = obj_of(&a0);
-            // no cycles
-            let mut c = p;
-            while c >= 0 {
-                if c == o {
-                    self.throw_type("Cyclic __proto__ value");
-                    return Val::Undef();
-                }
-                c = self.objs[c as usize].proto as int;
-            }
-            if !self.objs[o as usize].extensible && self.objs[o as usize].proto != p as i32 {
-                self.throw_type("#<Object> is not extensible");
+            let cls = self.objs[o as usize].class;
+            if cls == C_SYMBOL || cls == C_BIGINT {
                 return Val::Undef();
             }
-            self.put_proto(o, p);
+            if !self.set_proto_checked(o, p) {
+                if o == self.object_proto {
+                    self.throw_type("Immutable prototype object '#<Object>' cannot have their prototype set");
+                } else if !self.objs[o as usize].extensible {
+                    self.throw_type("#<Object> is not extensible");
+                } else {
+                    self.throw_type("Cyclic __proto__ value");
+                }
+            }
             return Val::Undef();
         }
         if id == NF_RE_COMPILE {

@@ -1381,6 +1381,7 @@ function construct(kind, nt, a, b, c) {
     var off = toIndex(b, 'offset');
     if (off % size) throw new RangeError('start offset of ' + KINDS[kind] + ' should be a multiple of ' + size);
     var len = c === undefined ? undefined : toIndex(c, 'typed array length');
+    bi = bufInfo(a);
     if (bi === -2) throw new TypeError('Cannot perform Construct on a detached ArrayBuffer');
     var blen = Math.floor(bi);
     if (c === undefined && bufMax(a) >= 0) {
@@ -1489,6 +1490,8 @@ getter(TAP, 'byteOffset', function () { var i = taOf(this, 'TypedArray.prototype
 getter(TAP, 'length', taLength);
 getter(TAP, Symbol.toStringTag, function () { var i = taInfo(this); return i === undefined ? undefined : KINDS[i[0]]; });
 function len(o, what) { return live(o, what)[3]; }
+/** The length now: 0 when detached or out of bounds. */
+function curLen(o) { var j = taInfo(o); return bufInfo(j[1]) === -2 || j[4] ? 0 : j[3]; }
 function fn(f, what) { if (!isCallable(f)) throw new TypeError(what + ': ' + String(f) + ' is not a function'); return f; }
 hide(TAP, 'at', function at(index) {
   var n = len(this, 'TypedArray.prototype.at'); var k = toIntegerOrInfinity(index); if (k < 0) k += n;
@@ -1541,7 +1544,11 @@ hide(TAP, 'includes', function includes(x, from) {
 hide(TAP, 'indexOf', function indexOf(x, from) {
   var n = len(this, 'TypedArray.prototype.indexOf');
   if (n === 0) return -1;
-  for (var i = relIndex(from, n, 0); i < n; i++) if (this[i] === x) return i;
+  var i = relIndex(from, n, 0);
+  // the array may have shrunk while `from` was converted: an index past
+  // its end is not there
+  if (curLen(this) < n) { for (; i < n; i++) if (i in this && this[i] === x) return i; return -1; }
+  for (; i < n; i++) if (this[i] === x) return i;
   return -1;
 });
 hide(TAP, 'lastIndexOf', function lastIndexOf(x, from) {
@@ -1549,7 +1556,7 @@ hide(TAP, 'lastIndexOf', function lastIndexOf(x, from) {
   if (n === 0) return -1;
   var k = arguments.length > 1 ? toIntegerOrInfinity(from) : n - 1;
   k = k < 0 ? n + k : Math.min(k, n - 1);
-  for (var i = k; i >= 0; i--) if (this[i] === x) return i;
+  for (var i = k; i >= 0; i--) if (i in this && this[i] === x) return i;
   return -1;
 });
 hide(TAP, 'join', function join(sep) {
@@ -1582,9 +1589,11 @@ hide(TAP, 'reverse', function reverse() {
 });
 hide(TAP, 'set', function set(source, offset) {
   if (taSetFast(this, source, offset)) return;
-  var info = live(this, 'TypedArray.prototype.set');
+  taOf(this, 'TypedArray.prototype.set');
   var off = toIntegerOrInfinity(offset);
   if (off < 0) throw new RangeError('offset is out of bounds');
+  var info = live(this, 'TypedArray.prototype.set');
+  if (taInfo(source) !== undefined) live(source, 'TypedArray.prototype.set');
   var src = Object(source); var n = toLength(src.length);
   if (n + off > info[3]) throw new RangeError('offset is out of bounds');
   var vals = [];
@@ -1947,9 +1956,9 @@ var isErrorObj = globalThis.__isError; delete globalThis.__isError;
 
 // Atomics: one thread, so plain reads and writes on an integer typed array
 var Atomics = {};
-function intTA(ta, what) {
+function intTA(ta, what, waitable) {
   var i = live(ta, 'Atomics.' + what);
-  if (i[0] === 2 || (i[0] > 6 && i[0] < 9) || i[0] === 11) throw new TypeError('Atomics.' + what + ': not an integer typed array');
+  if (waitable ? (i[0] !== 5 && i[0] !== 9) : (i[0] === 2 || (i[0] > 6 && i[0] < 9) || i[0] === 11)) throw new TypeError('Atomics.' + what + ': not ' + (waitable ? 'an Int32Array or BigInt64Array' : 'an integer typed array'));
   return i;
 }
 function atomicIndex(i, index) {
@@ -1957,11 +1966,24 @@ function atomicIndex(i, index) {
   if (k >= i[3]) throw new RangeError('Invalid atomic access index');
   return k;
 }
+function atomicBig(v) {
+  var p = isObject(v) ? toPrimitiveNumber(v) : v;
+  if (typeof p === 'number' || p === undefined || p === null || typeof p === 'symbol') throw new TypeError('Cannot convert ' + String(p) + ' to a BigInt');
+  return BigInt(p);
+}
+function atomicVal(i, v) { return i[0] === 9 || i[0] === 10 ? atomicBig(v) : toIntegerOrInfinity(v); }
+// after the value's conversion the array may have been detached or shrunk
+function atomicRecheck(ta, i, k, what) {
+  var j = live(ta, 'Atomics.' + what);
+  if (k >= j[3]) throw new RangeError('Invalid atomic access index');
+}
 function rmw(name, op) {
-  hide(Atomics, name, function (ta, index, value) {
-    var i = intTA(ta, name); var k = atomicIndex(i, index); var v = toIntegerOrInfinity(value);
+  hide(Atomics, name, setLength(({ f: function (ta, index, value) {
+    var i = intTA(ta, name); var k = atomicIndex(i, index); var v = atomicVal(i, value);
+    atomicRecheck(ta, i, k, name);
     var old = ta[k]; ta[k] = op(old, v); return old;
-  });
+  } }).f, 3));
+  defineProperty(Atomics[name], 'name', { value: name, configurable: true });
 }
 rmw('add', function (a, b) { return a + b; });
 rmw('sub', function (a, b) { return a - b; });
@@ -1971,22 +1993,70 @@ rmw('xor', function (a, b) { return a ^ b; });
 rmw('exchange', function (a, b) { return b; });
 hide(Atomics, 'compareExchange', function compareExchange(ta, index, expected, replacement) {
   var i = intTA(ta, 'compareExchange'); var k = atomicIndex(i, index);
-  var e = toIntegerOrInfinity(expected), r = toIntegerOrInfinity(replacement);
+  var e = atomicVal(i, expected), r = atomicVal(i, replacement);
+  atomicRecheck(ta, i, k, 'compareExchange');
   var old = ta[k]; var probe = new CTORS[i[0]](1); probe[0] = e;
   if (old === probe[0]) ta[k] = r;
   return old;
 });
-hide(Atomics, 'load', function load(ta, index) { var i = intTA(ta, 'load'); return ta[atomicIndex(i, index)]; });
+hide(Atomics, 'load', function load(ta, index) {
+  var i = intTA(ta, 'load'); var k = atomicIndex(i, index);
+  atomicRecheck(ta, i, k, 'load');
+  return ta[k];
+});
 hide(Atomics, 'store', function store(ta, index, value) {
-  var i = intTA(ta, 'store'); var k = atomicIndex(i, index); var v = toIntegerOrInfinity(value); ta[k] = v; return v;
+  var i = intTA(ta, 'store'); var k = atomicIndex(i, index); var v = atomicVal(i, value);
+  if (v === 0) v = 0;
+  atomicRecheck(ta, i, k, 'store');
+  ta[k] = v; return v;
 });
 hide(Atomics, 'isLockFree', function isLockFree(n) { var s = toIntegerOrInfinity(n); return s === 1 || s === 2 || s === 4 || s === 8; });
+function doWait(ta, index, value, timeout, what) {
+  var i = intTA(ta, what, true);
+  if (bufInfo(i[1]) % 1 === 0) throw new TypeError('Atomics.' + what + ': not on a SharedArrayBuffer');
+  var k = atomicIndex(i, index);
+  var v = i[0] === 9 ? BigInt.asIntN(64, atomicBig(value)) : toIntegerOrInfinity(value) | 0;
+  var q = +timeout;
+  var t = q !== q || q === Infinity ? Infinity : q === -Infinity ? 0 : q < 0 ? 0 : q;
+  return [ta[k] !== v, t, i[1], i[2] + k * SIZES[i[0]]];
+}
+var waiters = [];
 hide(Atomics, 'wait', function wait(ta, index, value, timeout) {
-  var i = intTA(ta, 'wait'); if (i[0] !== 5) throw new TypeError('Atomics.wait: not an Int32Array');
-  if (bufInfo(i[1]) % 1 === 0) throw new TypeError('Atomics.wait: not on a SharedArrayBuffer');
-  return ta[atomicIndex(i, index)] !== toIntegerOrInfinity(value) ? 'not-equal' : 'timed-out';
+  doWait(ta, index, value, timeout, 'wait');
+  // the page's one agent may not block (AgentCanSuspend is false, as on a
+  // browser's main thread)
+  throw new TypeError('Atomics.wait cannot be called in this context');
 });
-hide(Atomics, 'notify', function notify(ta, index, count) { var i = intTA(ta, 'notify'); atomicIndex(i, index); return 0; });
+hide(Atomics, 'waitAsync', function waitAsync(ta, index, value, timeout) {
+  var r = doWait(ta, index, value, timeout, 'waitAsync');
+  if (r[0]) return { async: false, value: 'not-equal' };
+  if (r[1] === 0) return { async: false, value: 'timed-out' };
+  // one agent: nothing notifies it, so it waits out its time (forever
+  // when there is none)
+  var w = { buf: r[2], at: r[3], res: undefined };
+  var p = new Promise(function (res) { w.res = res; });
+  waiters.push(w);
+  if (r[1] !== Infinity && typeof setTimeout === 'function') setTimeout(function () {
+    var j = waiters.indexOf(w);
+    if (j >= 0) { waiters.splice(j, 1); w.res('timed-out'); }
+  }, r[1]);
+  return { async: true, value: p };
+});
+hide(Atomics, 'notify', function notify(ta, index, count) {
+  var i = intTA(ta, 'notify', true); var k = atomicIndex(i, index);
+  var c = Infinity;
+  if (count !== undefined) { c = toIntegerOrInfinity(count); if (c < 0) c = 0; }
+  if (bufInfo(i[1]) % 1 === 0) return 0;
+  var at = i[2] + k * SIZES[i[0]], n = 0;
+  for (var j = 0; j < waiters.length && n < c;) {
+    var w = waiters[j];
+    if (w.buf === i[1] && w.at === at) { waiters.splice(j, 1); w.res('ok'); n++; } else j++;
+  }
+  return n;
+});
+hide(Atomics, 'pause', setLength(({ pause: function (n) {
+  if (n !== undefined && (typeof n !== 'number' || n !== n || n % 1 !== 0 || !isFinite(n))) throw new TypeError('Atomics.pause: the argument must be an integral Number');
+} }).pause, 0));
 tag(Atomics, 'Atomics');
 hide(globalThis, 'Atomics', Atomics);
 
@@ -2650,10 +2720,13 @@ hide(SP, 'matchAll', setLength(named0(function matchAll(x) {
       }
       var m = x[name === 'replaceAll' ? Symbol.replace : sym];
       if (m !== undefined && m !== null) {
-        return m.call(x, this, y);
+        return e[3] === 1 ? m.call(x, this) : m.call(x, this, y);
       }
-      // no method: its text, a RegExp's too
-      return nat.call(String(this), String(x), y);
+      // no method: its text, a RegExp's too (split: ToUint32 of the limit
+      // before the separator's ToString)
+      var S = String(this);
+      if (name === 'split') { var lim = y === undefined ? 4294967295 : y >>> 0; return nat.call(S, String(x), lim); }
+      return nat.call(S, String(x), y);
     }
     return nat.call(this, x, y);
   };
@@ -2674,7 +2747,8 @@ var unscop = create(null);
 ['at', 'copyWithin', 'entries', 'fill', 'find', 'findIndex', 'findLast', 'findLastIndex', 'flat', 'flatMap', 'includes',
  'keys', 'toReversed', 'toSorted', 'toSpliced', 'values'].forEach(function (k) { unscop[k] = true; });
 defineProperty(AP, Symbol.unscopables, { value: unscop, writable: false, enumerable: false, configurable: true });
-defineProperty(Date.prototype, Symbol.toPrimitive, { value: function (hint) {
+defineProperty(Date.prototype, Symbol.toPrimitive, { value: (function () { var f = asMethod(function (hint) {
+  'use strict';
   if (!isObject(this)) throw new TypeError('Date.prototype[Symbol.toPrimitive] called on non-object');
   var order = hint === 'number' ? ['valueOf', 'toString'] : hint === 'string' || hint === 'default' ? ['toString', 'valueOf'] : null;
   if (order === null) throw new TypeError('Invalid hint: ' + String(hint));
@@ -2683,7 +2757,7 @@ defineProperty(Date.prototype, Symbol.toPrimitive, { value: function (hint) {
     if (isCallable(f)) { var r = f.call(this); if (!isObject(r)) return r; }
   }
   throw new TypeError('Cannot convert object to primitive value');
-}, writable: false, enumerable: false, configurable: true });
+}); defineProperty(f, 'name', { value: '[Symbol.toPrimitive]', configurable: true }); return f; })(), writable: false, enumerable: false, configurable: true });
 hide(Number, 'parseFloat', parseFloat);
 hide(Number, 'parseInt', parseInt);
 function html(tag, attr) {
@@ -2847,7 +2921,7 @@ function dateOk(d, what) {
 if (!DP.toDateString || DP.toDateString.call(new Date(0)).length > 15) hide(DP, 'toDateString', function toDateString() {
   if (!dateOk(this)) return 'Invalid Date';
   var y = this.getFullYear();
-  return DAYS[this.getDay()] + ' ' + MONTHS[this.getMonth()] + ' ' + pad2(this.getDate()) + ' ' + (y < 0 ? '-' + ('00000' + -y).slice(-6) : ('000' + y).slice(-4));
+  return DAYS[this.getDay()] + ' ' + MONTHS[this.getMonth()] + ' ' + pad2(this.getDate()) + ' ' + (y < 0 ? '-' : '') + ((y < 0 ? -y : y) < 10000 ? ('000' + (y < 0 ? -y : y)).slice(-4) : String(y < 0 ? -y : y));
 });
 if (!DP.toTimeString) hide(DP, 'toTimeString', function toTimeString() {
   if (!dateOk(this)) return 'Invalid Date';
@@ -3342,6 +3416,7 @@ function instantiate(r) {
   for (k = 0; k < info.imports.length; k++) {
     var e = info.imports[k], t = r.req[e[1]];
     if (e[2] === '*') b = { m: t, n: '*', ns: true };
+    else if (e[2] === '\u0001module source') throw new SyntaxErrorC("The module '" + e[1] + "' has no module source object");
     else {
       b = resolveExport(t, e[2], []);
       if (b === null) throw new SyntaxErrorC("The requested module '" + e[1] + "' does not provide an export named '" + e[2] + "'");
@@ -3446,6 +3521,15 @@ var api = {
     if (p) pThen.call(p, undefined, function (e) { api.failed = true; api.failure = e; });
   },
   check: function () { if (api.failed) throw api.failure; },
+  dynImportSource: function (spec, ref) {
+    var ok, fail;
+    var p = promise(function (a, b) { ok = a; fail = b; });
+    try { var s = `${spec}`; } catch (e) { fail(e); return p; }
+    later(function () {
+      try { load(resolve(s, ref)); fail(new SyntaxErrorC('Source text modules have no module source object')); } catch (e) { fail(e); }
+    });
+    return p;
+  },
   dynImport: function (spec, ref, opts) {
     var ok, fail;
     var p = promise(function (a, b) { ok = a; fail = b; });

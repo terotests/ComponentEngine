@@ -568,6 +568,12 @@ pub struct PComp {
     /// declarations local
     pub local_if_strict: bool,
     keep_completion: bool,
+    /// above 0 while compiling what writes no completion value: a finally
+    /// block, a for head's init and update
+    cpl_off: int,
+    /// eval code: its if, loop, switch, with and try statements give the
+    /// completion value per spec (a script keeps its plain loops fast)
+    pub eval_cpl: bool,
     /// TypeScript: types are read and skipped (`type_end`)
     pub ts: bool,
     /// JSX: elements are the factory's calls (the lexer writes them)
@@ -632,6 +638,8 @@ pub struct PComp {
     /// direct eval code in a function's parameters / where new.target is
     /// allowed
     eval_in_params: bool,
+    /// eval_in_params of an arrow function's parameters (no `arguments` of its own)
+    eval_params_arrow: bool,
     eval_new_target: bool,
     /// direct eval code: the caller's CX_* bits; its program scope
     eval_ctx: int,
@@ -696,6 +704,9 @@ pub struct PComp {
     catch_patterns: Vec<int>,
     /// reading a (non-arrow) function's parameters
     in_params: bool,
+    /// above 0 in an async arrow's parameters (nested arrows too): `await`
+    /// names nothing there
+    async_arrow_params: int,
     /// computed field keys so far (their bindings' names)
     fk_count: int,
     member_start: int,
@@ -766,6 +777,8 @@ impl PComp {
             local_program: false,
             local_if_strict: false,
             keep_completion: true,
+            cpl_off: 0,
+            eval_cpl: false,
             ts: false,
             jsx: jsx,
             jsx_factory: String::from(factory),
@@ -794,6 +807,7 @@ impl PComp {
             eval_var_scopes: Vec::new(),
             eval_ev: -1,
             eval_in_params: false,
+            eval_params_arrow: false,
             eval_new_target: false,
             eval_ctx: 0,
             eval_prog: -1,
@@ -834,6 +848,7 @@ impl PComp {
             priv_next: 0,
             catch_patterns: Vec::new(),
             in_params: false,
+            async_arrow_params: 0,
             fk_count: 0,
             in_generator: false,
             in_async: false,
@@ -1202,7 +1217,7 @@ impl PComp {
             return self.in_generator || self.strict;
         }
         if w == "await" {
-            return self.in_async || self.module_code || (self.ctx & CX_AWAIT) != 0;
+            return self.in_async || self.module_code || (self.ctx & CX_AWAIT) != 0 || self.async_arrow_params > 0;
         }
         self.strict && !self.ts && w != "eval" && w != "arguments" && is_strict_reserved(w)
     }
@@ -1331,7 +1346,7 @@ impl PComp {
         }
         if (kind == K_VAR || kind == K_FUNC) && !self.eval_var_scopes.is_empty() && self.scopes[scope as usize].is_program {
             // sloppy direct eval: the caller's var of the name
-            if self.eval_in_params && name == "arguments" {
+            if self.eval_in_params && !self.eval_params_arrow && name == "arguments" {
                 self.fail("'arguments' may not be declared by eval code in parameters");
                 return -1;
             }
@@ -1343,6 +1358,12 @@ impl PComp {
                 };
                 if b >= 0 {
                     let bk = self.binds[b as usize].kind;
+                    if bk == K_PARAM && self.eval_in_params {
+                        // a var of eval code in a parameter's expression
+                        // may not take a parameter's name
+                        self.fail(format!("Identifier '{}' has already been declared", name).as_str());
+                        return -1;
+                    }
                     if bk == K_VAR || bk == K_FUNC || bk == K_PARAM || bk == K_ARGS {
                         self.scopes[scope as usize].names.insert(String::from(name), b);
                         return b;
@@ -2275,7 +2296,19 @@ impl PComp {
         if self.eval_new_target && !nt_known {
             nt = true;
         }
-        let head = format!("{}{}{}{}", if in_fn { "F" } else { "G" }, if (flags & 1) != 0 { "P" } else { "" }, if nt { "N" } else { "" }, flags / 2);
+        // the function whose parameters hold the site: an arrow's?
+        let mut pa = false;
+        if (flags & 1) != 0 {
+            let mut q = site;
+            while q >= 0 {
+                if self.scopes[q as usize].is_func && !self.scopes[q as usize].is_program {
+                    pa = self.scopes[q as usize].is_arrow;
+                    break;
+                }
+                q = self.scopes[q as usize].parent;
+            }
+        }
+        let head = format!("{}{}{}{}{}", if in_fn { "F" } else { "G" }, if (flags & 1) != 0 { "P" } else { "" }, if pa { "A" } else { "" }, if nt { "N" } else { "" }, flags / 2);
         let pv = match self.eval_privs.get(&site) {
             Some(v) => v.clone(),
             None => String::new(),
@@ -2999,6 +3032,19 @@ impl PComp {
                             }
                         }
                     }
+                    if !script {
+                        // global eval code: no var over a script's let /
+                        // const / class, no function where one cannot be
+                        // made (a non-configurable read-only global)
+                        for b in binds.iter() {
+                            let k = self.binds[*b as usize].kind;
+                            if k == K_VAR || k == K_FUNC {
+                                let nm = self.binds[*b as usize].name.clone();
+                                let a = self.atom(nm.as_str());
+                                self.xemit(OP_DECL_GLOBAL, a, if k == K_FUNC { -1 } else { 3 });
+                            }
+                        }
+                    }
                     for b in binds.iter() {
                         let k = self.binds[*b as usize].kind;
                         if k == K_VAR || k == K_FUNC {
@@ -3518,6 +3564,7 @@ impl PComp {
         let head = if parts.is_empty() { String::new() } else { parts[0].clone() };
         let in_fn = head.starts_with("F");
         self.eval_in_params = head.contains("P");
+        self.eval_params_arrow = head.contains("A");
         self.eval_new_target = head.contains("N");
         self.eval_ctx = digits_int(head.as_str());
         let mut ids: Vec<int> = Vec::new();
@@ -3756,7 +3803,9 @@ impl PComp {
                         self.f().ctl.push(new_ctl(CT_ITEM));
                         k += 1;
                     }
-                    self.block_at(fin);
+                    self.cpl_off += 1;
+        self.block_at(fin);
+        self.cpl_off -= 1;
                     while k > 0 {
                         self.f().ctl.pop();
                         k -= 1;
@@ -3780,15 +3829,25 @@ impl PComp {
     }
 
     fn is_program_top(&self) -> bool {
-        if !(self.fs.len() == 1 && self.fs[0].is_program && self.keep_completion) {
+        if !(self.fs.len() == 1 && self.fs[0].is_program && self.keep_completion) || self.cpl_off > 0 {
             return false;
         }
         for c in self.fs[0].ctl.iter() {
-            if c.kind != CT_ENV {
+            if c.kind == CT_INLINE || (!self.eval_cpl && c.kind != CT_ENV) {
                 return false;
             }
         }
         true
+    }
+
+    /// An if, loop, switch, with, try or catch of the script: its
+    /// completion starts as undefined (UpdateEmpty(…, undefined))
+    fn cpl_clear(&mut self) {
+        if self.eval_cpl && self.is_program_top() {
+            self.op(OP_UNDEF);
+            self.emit(OP_SET_LOCAL, 0, 0);
+            self.op(OP_POP);
+        }
     }
 
     fn is_let_decl(&self) -> bool {
@@ -4184,10 +4243,20 @@ impl PComp {
             self.fail("Cannot use new with import");
             return ex(E_OTHER);
         }
-        if self.peek_is(1, ".") {
+        let mut method = "dynImport";
+        if self.peek_is(1, ".") && (self.peek_is(2, "source") || self.peek_is(2, "defer")) && self.peek_is(3, "(") {
+            // import.source(specifier): the module source (a source text
+            // module has none: rejected); import.defer(…): as import(…)
+            if self.peek_is(2, "source") {
+                method = "dynImportSource";
+            }
+            self.next();
+            self.next();
+        } else if self.peek_is(1, ".") {
             self.fail("import.meta may only appear in module code");
             return ex(E_OTHER);
         }
+        let source_phase = method == "dynImportSource";
         self.next();
         if !self.is("(") {
             self.fail("Unexpected token import");
@@ -4200,13 +4269,16 @@ impl PComp {
         }
         let g = self.atom("__cerxesESM");
         self.emit(OP_GET_GLOBAL, g, 0);
-        let a = self.atom("dynImport");
+        let a = self.atom(method);
         self.emit(OP_GET_METHOD, a, 0);
         let saved = self.no_in;
         self.no_in = false;
         self.assign();
         self.emit_ref("__cerxesRef", M_LOAD, false);
-        if self.eat(",") && !self.is(")") {
+        if source_phase {
+            self.eat(",");
+            self.op(OP_UNDEF);
+        } else if self.eat(",") && !self.is(")") {
             if self.is("...") {
                 self.fail("Unexpected token ...");
             }
@@ -4430,6 +4502,7 @@ impl PComp {
 
     fn if_statement(&mut self) {
         self.next();
+        self.cpl_clear();
         self.expect("(");
         let e = self.expression();
         self.expect(")");
@@ -4449,6 +4522,7 @@ impl PComp {
 
     fn while_statement(&mut self) {
         self.next();
+        self.cpl_clear();
         let labels = self.take_labels();
         self.expect("(");
         let top = self.pc();
@@ -4471,6 +4545,7 @@ impl PComp {
 
     fn do_statement(&mut self) {
         self.next();
+        self.cpl_clear();
         let labels = self.take_labels();
         let top = self.pc();
         self.push_loop(labels);
@@ -4520,6 +4595,7 @@ impl PComp {
 
     fn for_statement(&mut self) {
         self.next();
+        self.cpl_clear();
         let mut is_await = false;
         if self.is("await") {
             if !self.in_async {
@@ -4572,7 +4648,9 @@ impl PComp {
             } else {
                 let e = self.expression();
                 self.no_in = false;
+                self.cpl_off += 1;
                 self.expr_statement_tail(e);
+                self.cpl_off -= 1;
             }
             self.no_in = false;
         }
@@ -4602,7 +4680,9 @@ impl PComp {
             if self.pos != close {
                 self.expect(")");
             }
+            self.cpl_off += 1;
             self.expr_statement_tail(e);
+            self.cpl_off -= 1;
             self.goto(body_end);
         }
         self.emit(OP_JUMP, top, 0);
@@ -4859,6 +4939,7 @@ impl PComp {
             self.fail("try without catch or finally");
             return;
         }
+        self.cpl_clear();
         let t = self.emit(OP_TRY, 0, 0);
         let mut c = new_ctl(CT_TRY);
         c.fin = fin;
@@ -4868,7 +4949,9 @@ impl PComp {
         self.f().ctl.pop();
         self.op(OP_END_TRY);
         if fin >= 0 {
-            self.block_at(fin);
+            self.cpl_off += 1;
+        self.block_at(fin);
+        self.cpl_off -= 1;
         }
         let j_end = self.emit(OP_JUMP, 0, 0);
         self.patch(t);
@@ -4902,6 +4985,7 @@ impl PComp {
                 self.op(OP_POP);
             }
             self.emit(PH_HOIST, s, 0);
+            self.cpl_clear();
             let cend = self.mate_of(self.pos);
             self.expect("{");
             let (cmark, csaved) = self.using_open(cend);
@@ -4918,7 +5002,9 @@ impl PComp {
                 self.f().ctl.pop();
                 self.op(OP_END_TRY);
                 self.op(OP_POP);
-                self.block_at(fin);
+                self.cpl_off += 1;
+        self.block_at(fin);
+        self.cpl_off -= 1;
                 let j2 = self.emit(OP_JUMP, 0, 0);
                 self.patch(t2);
                 // under the new exception lies the caught value: one
@@ -4940,7 +5026,9 @@ impl PComp {
 
     fn finally_on_exception(&mut self, fin: int) {
         self.f().ctl.push(new_ctl(CT_ITEM));
+        self.cpl_off += 1;
         self.block_at(fin);
+        self.cpl_off -= 1;
         self.f().ctl.pop();
         self.op(OP_THROW);
     }
@@ -4973,6 +5061,7 @@ impl PComp {
 
     fn switch_statement(&mut self) {
         self.next();
+        self.cpl_clear();
         self.expect("(");
         self.expression();
         self.expect(")");
@@ -5065,6 +5154,7 @@ impl PComp {
             return;
         }
         self.next();
+        self.cpl_clear();
         self.expect("(");
         self.expression();
         self.expect(")");
@@ -5385,8 +5475,12 @@ impl PComp {
                 }
                 self.emit(OP_OBJ_REST, cnt, computed);
                 self.pattern_target(pk);
+                if !self.error.is_empty() {
+                    return;
+                }
                 if !self.is("}") {
-                    self.expect(",");
+                    self.fail("Rest element must be last element");
+                    return;
                 }
                 continue;
             }
@@ -5433,6 +5527,11 @@ impl PComp {
                 let nm = self.tok_text(key_pos);
                 if is_reserved(nm.as_str()) {
                     self.fail("unexpected reserved word");
+                    return;
+                }
+                // a shorthand property, not a method or accessor
+                if !(self.tok_is(key_pos + 1, ",") || self.tok_is(key_pos + 1, "}") || self.tok_is(key_pos + 1, "=")) {
+                    self.fail("invalid destructuring target");
                     return;
                 }
                 self.goto(key_pos);
@@ -6117,6 +6216,10 @@ impl PComp {
         if self.kind() == T_IDENT && !self.escaped() {
             let op = self.text();
             let s = op.as_str();
+            if s == "await" && !self.in_async && self.async_arrow_params > 0 {
+                self.fail("Illegal await-expression in formal parameters of async function");
+                return ex(E_OTHER);
+            }
             if s == "typeof" || s == "void" || s == "delete" || (s == "await" && self.in_async) {
                 if s == "await" && self.in_params {
                     self.fail("Illegal await-expression in formal parameters of async function");
@@ -6920,6 +7023,10 @@ impl PComp {
                         self.fail("Duplicate __proto__ fields are not allowed in object literals");
                         return;
                     }
+                }
+                if computed {
+                    // ToPropertyKey before the value's code runs
+                    self.op(OP_TO_KEY);
                 }
                 let e = self.assign();
                 if computed {
@@ -7949,6 +8056,12 @@ impl PComp {
         // generator / async kind decides what `yield` / `await` name
         let saved_in_params = self.in_params;
         self.in_params = true;
+        let saved_aap = self.async_arrow_params;
+        if arrow && (flags & F_ASYNC) != 0 {
+            self.async_arrow_params += 1;
+        } else if !arrow {
+            self.async_arrow_params = 0;
+        }
         if !arrow {
             self.in_generator = (flags & F_GENERATOR) != 0;
             self.in_async = (flags & F_ASYNC) != 0;
@@ -8147,6 +8260,7 @@ impl PComp {
         }
         self.end_annex();
         self.in_params = saved_in_params;
+        self.async_arrow_params = saved_aap;
         self.check_params(simple, own_strict, flags, outer_parser_strict);
         if simple && !arrow && !self.f().proto.strict {
             self.fns[fnid as usize].mapped = true;

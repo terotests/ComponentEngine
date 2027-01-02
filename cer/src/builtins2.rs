@@ -5,6 +5,7 @@
 use ranger::prelude::*;
 
 use crate::builtins::*;
+use std::rc::Rc;
 use crate::jsstr;
 use crate::num::*;
 use crate::value::*;
@@ -309,7 +310,30 @@ impl Vm {
     pub fn call_native2(&mut self, id: int, fobj: int, this: Val, args: &Vec<Val>, construct: bool, new_target: Val) -> Val {
         let a0 = arg(&args, 0);
         let a1 = arg(&args, 1);
+        if id == NF_RX_INPUT_SET {
+            let c = obj_of(&this);
+            if c < 0 || self.objs[c as usize].class != C_NATIVE || (self.objs[c as usize].func as int) != NF_REGEXP {
+                self.throw_type("RegExp legacy static property set on an incompatible receiver");
+                return Val::Undef();
+            }
+            let t = self.to_string(&a0);
+            if self.throwing {
+                return Val::Undef();
+            }
+            self.rx_last_s = Rc::new(t);
+            self.rx_last_uo = 0;
+            if self.rx_last_caps.is_empty() {
+                self.rx_last_caps = vec![0, 0];
+            }
+            return Val::Undef();
+        }
         if id >= NF_RX_LEGACY0 && id < NF_RX_LEGACY0 + 14 {
+            // GetLegacyRegExpStaticProperty: only on %RegExp% itself
+            let c = obj_of(&this);
+            if c < 0 || self.objs[c as usize].class != C_NATIVE || (self.objs[c as usize].func as int) != NF_REGEXP {
+                self.throw_type("RegExp legacy static property read on an incompatible receiver");
+                return Val::Undef();
+            }
             return self.regexp_legacy(id - NF_RX_LEGACY0);
         }
         if id >= NF_RP_FLAG0 && id < NF_RP_FLAG0 + 8 {
@@ -1843,6 +1867,9 @@ impl Vm {
             }
             NF_JSON_PARSE => {
                 let s = self.to_string(&a0);
+                if self.throwing {
+                    return Val::Undef();
+                }
                 let mut v = Val::Undef();
                 if !json_parse_fast(self, s.as_str(), &mut v) {
                     let cs = s.chars().collect::<Vec<char>>();
@@ -2479,12 +2506,14 @@ pub fn date_string(t: double) -> String {
     let days = vec!["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     let months = vec!["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let f = Vm::time_fields(t);
+    let y = f[0] as int;
+    let ys = if y < 0 { format!("-{:04}", -y) } else { format!("{:04}", y) };
     format!(
         "{} {} {:02} {} {:02}:{:02}:{:02} GMT+0000 (Coordinated Universal Time)",
         days[f[3] as usize],
         months[f[1] as usize],
         f[2] as int,
-        f[0] as int,
+        ys,
         f[4] as int,
         f[5] as int,
         f[6] as int

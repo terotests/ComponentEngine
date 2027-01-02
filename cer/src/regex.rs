@@ -603,6 +603,15 @@ impl RParser {
             self.pos += 1;
             return self.node(R_EOL);
         }
+        if c == 92 && self.unicode && (self.peek(1) == 65 || self.peek(1) == 122 || self.peek(1) == 90) {
+            // buffer boundaries (u / v mode): \A the input's start, \z its
+            // end, \Z its end or before a final line terminator
+            let w = self.peek(1);
+            self.pos += 2;
+            let n = self.node(if w == 65 { R_BOL } else { R_EOL });
+            self.nodes[n as usize].c = if w == 90 { 3 } else { 2 };
+            return n;
+        }
         if c == 92 && (self.peek(1) == 98 || self.peek(1) == 66) {
             let b = self.peek(1) == 98;
             self.pos += 2;
@@ -1763,11 +1772,13 @@ impl Gen {
             return;
         }
         if k == R_BOL {
-            self.emit(I_BOL, (flags >> 1) & 1, 0);
+            let bc = p.nodes[n as usize].c;
+            self.emit(I_BOL, if bc == 2 { 0 } else { (flags >> 1) & 1 }, 0);
             return;
         }
         if k == R_EOL {
-            self.emit(I_EOL, (flags >> 1) & 1, 0);
+            let bc = p.nodes[n as usize].c;
+            self.emit(I_EOL, if bc == 2 { 0 } else if bc == 3 { 2 } else { (flags >> 1) & 1 }, 0);
             return;
         }
         if k == R_WORDB {
@@ -2700,7 +2711,14 @@ impl Regex {
                     }
                 }
                 I_EOL => {
-                    if pos == n || (ins.a != 0 && is_line_term(input[pos as usize])) {
+                    if ins.a == 2 {
+                        // \Z
+                        if pos == n || (pos == n - 1 && is_line_term(input[pos as usize])) || (pos == n - 2 && input[pos as usize] == 13 && input[(pos + 1) as usize] == 10) {
+                            pc += 1;
+                        } else {
+                            ok = false;
+                        }
+                    } else if pos == n || (ins.a != 0 && is_line_term(input[pos as usize])) {
                         pc += 1;
                     } else {
                         ok = false;
