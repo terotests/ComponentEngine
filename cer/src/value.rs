@@ -1491,7 +1491,17 @@ pub fn take_ops(v: &mut Vec<Op>) -> Vec<Op> {
 
 #[ranger::target(cpp)]
 pub fn take_ops(v: &mut Vec<Op>) -> Vec<Op> {
-    let out: Vec<Op> = ranger::native!(rust: Vec::new(), cpp: "std::exchange({v}, {{}})");
+    let out: Vec<Op> = ranger::native!(
+        rust: Vec::new(),
+        cpp: "cer_take({v})",
+        cpp_polyfill: r#"
+template <class T> static std::vector<T> cer_take(std::vector<T>& v) {
+    std::vector<T> out;
+    out.swap(v);
+    return out;
+}
+"#,
+    );
     out
 }
 

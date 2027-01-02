@@ -342,7 +342,8 @@ impl Vm {
             let mut v = Val::Undef();
             let mut syntax = String::new();
             if self.pcomp {
-                let (entry, error) = self.pcomp_program(src.as_str(), false, true);
+                let lt = self.lazy_toks_for(src.as_str());
+                let (entry, error) = self.pcomp_program(src.as_str(), false, true, lt);
                 if entry >= 0 {
                     let fp = self.function_proto;
                     let f = self.alloc(C_FUNCTION, fp);
