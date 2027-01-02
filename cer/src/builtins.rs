@@ -544,8 +544,9 @@ impl Vm {
         let a = self.intern(name);
         let _ = a;
         let sv9 = self.str_val(name);
-        self.add_prop(f, A_NAME, sv9, P_HIDDEN | P_READONLY);
+        // length before name, as the specification creates them
         self.add_prop(f, A_LENGTH, Val::Num(length as double), P_HIDDEN | P_READONLY);
+        self.add_prop(f, A_NAME, sv9, P_HIDDEN | P_READONLY);
         f
     }
 
@@ -644,8 +645,8 @@ impl Vm {
         self.roots = vec![op, fp, g, ap, sp, np, bp, symp, ep, rp, dp, mp, setp, ip, pp];
 
         let sv6 = self.str_val("");
-        self.add_prop(fp, A_NAME, sv6, P_HIDDEN | P_READONLY);
         self.add_prop(fp, A_LENGTH, Val::Num(0.0), P_HIDDEN | P_READONLY);
+        self.add_prop(fp, A_NAME, sv6, P_HIDDEN | P_READONLY);
 
         let it_sym = self.well_known_symbol(A_ITERATOR, "Symbol.iterator");
         let a_async = self.intern("@@asyncIterator");
@@ -2534,6 +2535,13 @@ impl Vm {
         if atom == A_PROTOTYPE && self.objs[o as usize].class == C_FUNCTION && self.lazy_prototype(o) {
             // made now, so that a descriptor without a value keeps it
             self.function_prototype(o);
+        }
+        let fclass = self.objs[o as usize].class;
+        if (atom == A_NAME || atom == A_LENGTH) && (fclass == C_FUNCTION || fclass == C_BOUND) && self.find(o, atom) < 0 && !self.vgone(o, atom) {
+            // a function's built-in length / name (not stored): stored now
+            // with its attributes, so that a descriptor keeps what it leaves out
+            let v = self.function_own(o, atom);
+            self.add_prop(o, atom, v, P_HIDDEN | P_READONLY);
         }
         let has_get = self.has_atom(d, A_GET);
         let has_set = self.has_atom(d, A_SET);
@@ -6126,7 +6134,7 @@ impl Vm {
                 Val::Undef()
             }
             NF_EP_TOSTRING => {
-                if !is_obj(&this) {
+                if !is_obj(&this) || self.class_of(&this) == C_SYMBOL {
                     self.throw_type("Error.prototype.toString called on non-object");
                     return Val::Undef();
                 }
@@ -6153,6 +6161,14 @@ impl Vm {
             }
             NF_APPLY => {
                 let a1 = arg(&args, 1);
+                if !self.is_callable(&this) {
+                    self.throw_type("Function.prototype.apply was called on a value that is not a function");
+                    return Val::Undef();
+                }
+                if !a1.is_undef() && !a1.is_null() && !is_obj(&a1) {
+                    self.throw_type("CreateListFromArrayLike called on non-object");
+                    return Val::Undef();
+                }
                 let items = self.array_like_to_vec(&a1);
                 if self.throwing {
                     return Val::Undef();
@@ -6164,8 +6180,48 @@ impl Vm {
                     self.throw_type("Bind must be called on a function");
                     return Val::Undef();
                 }
-                let fp = self.objs[obj_of(&this) as usize].proto as int;
+                let t = obj_of(&this);
+                let tc = self.objs[t as usize].class;
+                // a function whose length and name are its own virtual ones:
+                // the bound function's are read when asked (function_own);
+                // otherwise they are read now, as bind does
+                let virt = (tc == C_FUNCTION || tc == C_BOUND) && !self.vgone(t, A_LENGTH) && !self.vgone(t, A_NAME);
+                let plain = virt && self.find(t, A_LENGTH) < 0 && self.find(t, A_NAME) < 0;
+                let mut eager: Option<(double, Val)> = None;
+                if !plain {
+                    let mut l = 0.0;
+                    let has_len = self.find(t, A_LENGTH) >= 0 || ((tc == C_FUNCTION || tc == C_BOUND) && !self.vgone(t, A_LENGTH));
+                    if has_len {
+                        let lv = self.get_obj(t, A_LENGTH, &this);
+                        if self.throwing {
+                            return Val::Undef();
+                        }
+                        if let Some(n) = lv.as_num() {
+                            let argc = if args.len() > 1 { (args.len() - 1) as double } else { 0.0 };
+                            l = if n == infinity() {
+                                n
+                            } else if n == -infinity() || n != n {
+                                0.0
+                            } else {
+                                let k = to_integer(n) - argc;
+                                if k > 0.0 { k } else { 0.0 }
+                            };
+                        }
+                    }
+                    let nv = self.get_obj(t, A_NAME, &this);
+                    if self.throwing {
+                        return Val::Undef();
+                    }
+                    let ns = if let Some(s) = (&nv).as_str() { self.sref(s).to_string() } else { String::new() };
+                    let bn = self.string_val(format!("bound {}", ns));
+                    eager = Some((l, bn));
+                }
+                let fp = self.objs[t as usize].proto as int;
                 let b = self.alloc(C_BOUND, fp);
+                if let Some((l, bn)) = eager {
+                    self.add_own(b, A_LENGTH, Val::Num(l), P_HIDDEN | P_READONLY);
+                    self.add_own(b, A_NAME, bn, P_HIDDEN | P_READONLY);
+                }
                 self.put_env(b, obj_of(&this));
                 self.put_prim(b, a0);
                 let mut rest: Vec<Val> = Vec::new();

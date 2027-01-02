@@ -872,23 +872,24 @@ pub fn mag_to_double(xn: bool, x: &Vec<int>) -> double {
             i -= 1;
         }
     } else {
-        // the top 54 bits, then round to 53 with the rest as sticky
-        let s = n - 54;
+        // the top 53 bits (exact in a double), then the next bit rounds,
+        // with the rest as sticky
+        let s = n - 53;
         let top = shr_mag(x, s);
-        let mut m: double = 0.0;
+        let mut r: double = 0.0;
         let mut i = (top.len() as int) - 1;
         while i >= 0 {
-            m = m * (base() as double) + (top[i as usize] as double);
+            r = r * (base() as double) + (top[i as usize] as double);
             i -= 1;
         }
-        let half = (m / 2.0).floor();
-        let low = m - 2.0 * half;
-        let mut r = half;
-        if low == 1.0 && (low_bits_set(x, s) || (r - 2.0 * (r / 2.0).floor()) == 1.0) {
+        let rb = s - 1;
+        let li = (rb / limb_bits()) as usize;
+        let round_bit = li < x.len() && ((x[li] >> (rb % limb_bits())) & 1) == 1;
+        if round_bit && (low_bits_set(x, rb) || (r - 2.0 * (r / 2.0).floor()) == 1.0) {
             r = r + 1.0;
         }
-        // r * 2^(s + 1), past 2^1024 Infinity
-        let mut e = s + 1;
+        // r * 2^s, past 2^1024 Infinity
+        let mut e = s;
         v = r;
         while e >= 30 && v < 1.0 / 0.0 {
             v = v * 1073741824.0;

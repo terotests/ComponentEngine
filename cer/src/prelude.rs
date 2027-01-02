@@ -635,7 +635,7 @@ delete globalThis.__isPromise;
 var promiseOf = globalThis.__promiseOf, PromiseI = Promise;
 delete globalThis.__promiseOf;
 function isPromise(x) { return isPromiseObj(x); }
-var SymSpecies = Symbol.species;
+var SymSpecies = Symbol.species, SymIterator = Symbol.iterator;
 function speciesOf(o, d) {
   var C = o.constructor;
   if (C === undefined) return d;
@@ -649,7 +649,7 @@ function speciesOf(o, d) {
 function capability(C) {
   if (!isCallable(C)) throw new TypeError('Promise resolver is not a constructor');
   var res, rej;
-  var p = new C(function (a, b) {
+  var p = new C((a, b) => {
     if (res !== undefined || rej !== undefined) throw new TypeError('Promise executor has already been invoked');
     res = a; rej = b;
   });
@@ -668,20 +668,20 @@ hide(PP, 'then', promiseFastWrap(nativeThen, function then(ok, err) {
   return cap.promise;
 }, 'then', 2));
 hide(PP, 'catch', promiseFastWrap(nativeCatch, function (err) { return this.then(undefined, err); }, 'catch', 1));
-hide(PP, 'finally', function (f) {
+hide(PP, 'finally', ({ finally: function (onFinally) {
   if (!isObject(this)) throw new TypeError('Promise.prototype.finally called on a non-object');
   var C = speciesOf(this, Promise);
-  if (!isCallable(f)) return this.then(f, f);
+  if (!isCallable(onFinally)) return this.then(onFinally, onFinally);
   return this.then(
-    function (v) { return C.resolve(f()).then(function () { return v; }); },
-    function (e) { return C.resolve(f()).then(function () { throw e; }); });
-});
+    (value) => { var r = onFinally(); return promiseResolveFn.call(C, r).then(() => value); },
+    (reason) => { var r = onFinally(); return promiseResolveFn.call(C, r).then(() => { throw reason; }); });
+} })['finally']);
 var promiseResolveFn = function resolve(x) {
   if (!isObject(this)) throw new TypeError('PromiseResolve called on non-object');
   if (isPromise(x) && x.constructor === this) return x;
   // the intrinsic Promise: the same steps natively (no capability)
   if (this === PromiseI) return promiseOf(x);
-  var cap = capability(this); cap.resolve(x); return cap.promise;
+  var cap = capability(this), rs = cap.resolve; rs(x); return cap.promise;
 };
 var promiseResolveW = promiseFastWrap(nativeResolve, promiseResolveFn, 'resolve', 1);
 hide(Promise, 'resolve', promiseResolveW);
@@ -692,66 +692,176 @@ function resolveVia(C, resolveFn, v) {
   return resolveFn.call(C, v);
 }
 hide(Promise, 'reject', function reject(e) {
-  var cap = capability(this); cap.reject(e); return cap.promise;
+  var cap = capability(this), rj = cap.reject; rj(e); return cap.promise;
 });
-hide(Promise, 'all', function all(items) {
-  var C = this; var cap = capability(C);
+// the combinators as the specification writes them (PerformPromiseAll and
+// the rest): the iterator stepped by hand, closed on an abrupt completion,
+// the values kept in a list no setter of Array.prototype sees
+function promiseIter(items) {
+  var m = items[SymIterator];
+  if (!isCallable(m)) throw new TypeError('object is not iterable');
+  var it = m.call(items);
+  if (!isObject(it)) throw new TypeError('Result of the Symbol.iterator method is not an object');
+  return { it: it, next: it.next, done: false };
+}
+// IteratorStepValue: { done } or { value }; a throw marks the record done
+function promiseStep(rec) {
+  var r;
+  if (rec.it === null) {
+    var a = rec.items;
+    if (rec.i >= a.length) { rec.done = true; return null; }
+    try { return { value: a[rec.i++] }; } catch (e0) { rec.done = true; throw e0; }
+  }
   try {
-    var resolveFn = C.resolve; if (!isCallable(resolveFn)) throw new TypeError('Promise.resolve is not a function');
-    var out = [], left = 1, i = 0;
-    for (var v of items) {
-      (function (k) {
-        left++; out[k] = undefined; var called = false;
-        resolveVia(C, resolveFn, v).then(function (x) { if (called) return; called = true; out[k] = x; if (--left === 0) cap.resolve(out); }, cap.reject);
-      })(i++);
+    r = rec.next.call(rec.it);
+    if (!isObject(r)) throw new TypeError('Iterator result ' + r + ' is not an object');
+    if (r.done) { rec.done = true; return null; }
+    return { value: r.value };
+  } catch (e) { rec.done = true; throw e; }
+}
+function promiseIterClose(rec) {
+  var ret;
+  if (rec.it === null) return;
+  try { ret = rec.it['return']; if (ret !== undefined && ret !== null) ret.call(rec.it); } catch (e) { }
+}
+// (Array.of defines its elements, as CreateArrayFromList does)
+var ArrayOfI = Array.of, ArrayI = Array;
+function listToArray(list, n) {
+  list.length = n;
+  return ArrayOfI.apply(ArrayI, list);
+}
+// an array iterated by the intrinsic array iterator, which has no return
+// method: the same steps by index
+var ArrayIsArrayI = Array.isArray, ArrayValuesI = Array.prototype[SymIterator], ArrayIterProtoI = getPrototypeOf([][SymIterator]()), ArrayIterNextI = ArrayIterProtoI.next;
+function arrayRec(items) {
+  return { it: null, next: null, done: false, items: items, i: 0 };
+}
+function plainArrayIter(items) {
+  return ArrayIsArrayI(items) && items[SymIterator] === ArrayValuesI && ArrayIterProtoI.next === ArrayIterNextI && ArrayIterProtoI['return'] === undefined;
+}
+function promiseCombinator(C, items, perform) {
+  return promiseCombinatorWith(C, capability(C), items, perform);
+}
+function promiseCombinatorWith(C, cap, items, perform, resolveFn) {
+  var rec;
+  try {
+    if (arguments.length < 5) resolveFn = C.resolve;
+    if (!isCallable(resolveFn)) throw new TypeError('Promise resolve is not a function');
+    rec = plainArrayIter(items) ? arrayRec(items) : promiseIter(items);
+  } catch (e) { var rj0 = cap.reject; rj0(e); return cap.promise; }
+  try { perform(rec, C, cap, resolveFn); }
+  catch (e2) {
+    if (!rec.done) promiseIterClose(rec);
+    var rj = cap.reject; rj(e2);
+  }
+  return cap.promise;
+}
+function allElement(state, list, index, kind) {
+  // kind 0 all (value), 1 allSettled fulfilled, 2 allSettled rejected, 3 any
+  return (x) => {
+    if (state.called[index]) return undefined;
+    state.called[index] = true;
+    if (kind === 1) list[index] = { status: 'fulfilled', value: x };
+    else if (kind === 2) list[index] = { status: 'rejected', reason: x };
+    else list[index] = x;
+    if (--state.left === 0) return state.finish();
+    return undefined;
+  };
+}
+function performAll(kind) {
+  return function (rec, C, cap, resolveFn) {
+    var list = create(null), index = 0;
+    var state = { left: 1, called: create(null), finish: null };
+    state.finish = function () {
+      var arr = listToArray(list, index);
+      if (kind === 3) {
+        var err = new AggregateError([], 'All promises were rejected');
+        defineProperty(err, 'errors', { value: arr, writable: true, enumerable: false, configurable: true });
+        var rj = cap.reject; return rj(err);
+      }
+      var rs = cap.resolve; return rs(arr);
+    };
+    for (;;) {
+      var next = promiseStep(rec);
+      if (next === null) {
+        if (--state.left === 0) state.finish();
+        return;
+      }
+      list[index] = undefined;
+      var p = resolveVia(C, resolveFn, next.value);
+      if (kind === 0) { state.left++; p.then(allElement(state, list, index, 0), cap.reject); }
+      else if (kind === 1) {
+        state.left++;
+        var both = { called: create(null) };
+        var onOk = settledElement(state, list, index, 1, both), onErr = settledElement(state, list, index, 2, both);
+        p.then(onOk, onErr);
+      } else { state.left++; p.then(cap.resolve, allElement(state, list, index, 3)); }
+      index++;
     }
-    if (--left === 0) cap.resolve(out);
-  } catch (e) { cap.reject(e); }
-  return cap.promise;
-});
-hide(Promise, 'race', function race(items) {
-  var C = this; var cap = capability(C);
+  };
+}
+function settledElement(state, list, index, kind, both) {
+  return (x) => {
+    if (both.done) return undefined;
+    both.done = true;
+    list[index] = kind === 1 ? { status: 'fulfilled', value: x } : { status: 'rejected', reason: x };
+    if (--state.left === 0) return state.finish();
+    return undefined;
+  };
+}
+// Promise.all(array) on the intrinsic Promise: the same steps without the
+// iterator and step records
+function allElementFast(st, index) {
+  var done = false;
+  return (x) => {
+    if (done) return undefined;
+    done = true;
+    st.list[index] = x;
+    if (--st.left === 0) { var rs = st.cap.resolve; return rs(listToArray(st.list, st.n)); }
+    return undefined;
+  };
+}
+function fastAll(items) {
+  var cap = capability(PromiseI), resolveFn;
+  try { resolveFn = PromiseI.resolve; } catch (e0) { var rj0 = cap.reject; rj0(e0); return cap.promise; }
+  if (resolveFn !== promiseResolveW) return promiseCombinatorWith(PromiseI, cap, items, performAll(0), resolveFn);
+  var st = { cap: cap, list: create(null), left: 1, n: 0 };
   try {
-    var resolveFn = C.resolve;
-    for (var v of items) resolveVia(C, resolveFn, v).then(cap.resolve, cap.reject);
-  } catch (e) { cap.reject(e); }
+    for (var i = 0; i < items.length; i++) {
+      var v = items[i];
+      st.list[i] = undefined;
+      st.n = i + 1;
+      st.left++;
+      var p = isPromise(v) && v.constructor === PromiseI ? v : promiseOf(v);
+      p.then(allElementFast(st, i), cap.reject);
+    }
+    if (--st.left === 0) { var rs = cap.resolve; rs(listToArray(st.list, st.n)); }
+  } catch (e) { var rj = cap.reject; rj(e); }
   return cap.promise;
+}
+hide(Promise, 'all', function all(iterable) {
+  if (this === PromiseI && plainArrayIter(iterable)) return fastAll(iterable);
+  return promiseCombinator(this, iterable, performAll(0));
 });
-hide(Promise, 'try', function (f) {
+hide(Promise, 'race', function race(iterable) {
+  return promiseCombinator(this, iterable, function (rec, C, cap, resolveFn) {
+    for (;;) {
+      var next = promiseStep(rec);
+      if (next === null) return;
+      resolveVia(C, resolveFn, next.value).then(cap.resolve, cap.reject);
+    }
+  });
+});
+hide(Promise, 'try', ({ try: function (f) {
   // (PromiseResolve: a promise of this constructor is answered itself)
   if (!isObject(this)) throw new TypeError('Promise.try called on non-object');
   var args = [], v;
   for (var i = 1; i < arguments.length; i++) args.push(arguments[i]);
-  try { v = f.apply(undefined, args); } catch (e) { var cap = capability(this); cap.reject(e); return cap.promise; }
+  try { v = f.apply(undefined, args); } catch (e) { var cap = capability(this), rj = cap.reject; rj(e); return cap.promise; }
   return promiseResolveFn.call(this, v);
-});
-hide(Promise, 'allSettled', function allSettled(items) {
-  var C = this;
-  return new C(function (resolve, reject) {
-    var out = [], left = 1, i = 0;
-    for (var v of items) {
-      (function (k) {
-        left++;
-        C.resolve(v).then(function (x) { out[k] = { status: 'fulfilled', value: x }; if (--left === 0) resolve(out); },
-                          function (e) { out[k] = { status: 'rejected', reason: e }; if (--left === 0) resolve(out); });
-      })(i++);
-    }
-    if (--left === 0) resolve(out);
-  });
-});
-hide(Promise, 'any', function any(items) {
-  var C = this;
-  return new C(function (resolve, reject) {
-    var errs = [], left = 1, i = 0;
-    for (var v of items) {
-      (function (k) {
-        left++;
-        C.resolve(v).then(resolve, function (e) { errs[k] = e; if (--left === 0) reject(new AggregateError(errs, 'All promises were rejected')); });
-      })(i++);
-    }
-    if (--left === 0) reject(new AggregateError(errs, 'All promises were rejected'));
-  });
-});
+} })['try']);
+hide(Promise, 'allSettled', function allSettled(iterable) { return promiseCombinator(this, iterable, performAll(1)); });
+hide(Promise, 'any', function any(iterable) { return promiseCombinator(this, iterable, performAll(3)); });
 // Promise.allKeyed / allSettledKeyed (Await Dictionary): an object's own
 // enumerable values awaited, the result a null-prototype object of the keys
 function awaitKeyed(C, promises, settled) {
@@ -799,6 +909,21 @@ hide(Promise, 'withResolvers', function withResolvers() {
 });
 
 // ---- Array.prototype.toSpliced (ES2023)
+// Array.prototype.toLocaleString (ECMA-402): each element's own
+// toLocaleString with the locales and options
+hide(Array.prototype, 'toLocaleString', function toLocaleString() {
+  'use strict';
+  var locales = arguments[0], options = arguments[1];
+  if (this === null || this === undefined) throw new TypeError('Array.prototype.toLocaleString called on null or undefined');
+  var a = Object(this), n = toIntegerOrInfinity(a.length), r = '';
+  if (n > 9007199254740991) n = 9007199254740991;
+  for (var k = 0; k < n; k++) {
+    if (k > 0) r += ',';
+    var e = a[k];
+    if (e !== undefined && e !== null) { var v = e.toLocaleString(locales, options); if (typeof v === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string'); r += v; }
+  }
+  return r;
+});
 hide(Array.prototype, 'toSpliced', function toSpliced(start, skip) {
   'use strict';
   if (this === null || this === undefined) throw new TypeError('Array.prototype.toSpliced called on null or undefined');
@@ -1509,8 +1634,8 @@ hide(TAP, 'subarray', function subarray(start, end) {
   return speciesCreate(this, [info[1], info[2] + s * SIZES[info[0]], Math.max(e - s, 0)]);
 });
 hide(TAP, 'toLocaleString', function toLocaleString() {
-  var n = len(this, 'TypedArray.prototype.toLocaleString'); var out = '';
-  for (var i = 0; i < n; i++) { if (i) out += ','; out += this[i].toLocaleString(); }
+  var n = len(this, 'TypedArray.prototype.toLocaleString'); var out = '', locales = arguments[0], options = arguments[1];
+  for (var i = 0; i < n; i++) { if (i) out += ','; var e = this[i]; if (e !== undefined && e !== null) out += e.toLocaleString(locales, options); }
   return out;
 });
 hide(TAP, 'toString', Array.prototype.toString);
@@ -2759,35 +2884,83 @@ delete globalThis.__cerTz;
 delete globalThis.__cerIntlTable;
 delete globalThis.__cerIntlCollate;
 delete globalThis.__cerIntlSource;
+var intlDataText = globalThis.__cerIntlData;
+delete globalThis.__cerIntlData;
 var INTL = null;
 function intl() {
-  if (!INTL) INTL = intlSource()(hide, tag, isObject, create, defineProperty, toIntegerOrInfinity, DP, dateOk, intlTable, intlCollate, intlTz);
+  if (!INTL) INTL = intlSource()(hide, tag, isObject, create, defineProperty, toIntegerOrInfinity, DP, dateOk, intlTable, intlCollate, intlTz, temporalApi, intlDataText);
   return INTL;
 }
 defineProperty(globalThis, 'Intl', { enumerable: false, configurable: true,
   get: function () { return intl().Intl; },
   set: function (v) { defineProperty(globalThis, 'Intl', { value: v, writable: true, enumerable: false, configurable: true }); } });
-hide(Number.prototype, 'toLocaleString', function toLocaleString(locales, options) {
+hide(Number.prototype, 'toLocaleString', function toLocaleString() {
+  var locales = arguments[0], options = arguments[1];
   var x = typeof this === 'number' ? this : Number.prototype.valueOf.call(this);
   return intl().numberLocale(x, locales, options);
 });
-if (typeof BigInt === 'function') hide(BigInt.prototype, 'toLocaleString', function toLocaleString(locales, options) {
+if (typeof BigInt === 'function') hide(BigInt.prototype, 'toLocaleString', function toLocaleString() {
+  var locales = arguments[0], options = arguments[1];
   var x = typeof this === 'bigint' ? this : BigInt.prototype.valueOf.call(this);
   return intl().numberLocale(x, locales, options);
 });
-hide(String.prototype, 'localeCompare', function localeCompare(that, locales, options) {
+// canonically equivalent strings collate equal: non-ASCII ones compare in NFC
+function nfcText(s) { for (var i = 0; i < s.length; i++) if (s.charCodeAt(i) > 127) return s.normalize('NFC'); return s; }
+hide(String.prototype, 'localeCompare', function localeCompare(that) {
   'use strict';
+  var locales = arguments[1], options = arguments[2];
   if (locales === undefined && options === undefined) {
-    if (typeof this === 'string' && typeof that === 'string') return intlCollate(this, that, '', 3);
+    if (typeof this === 'string' && typeof that === 'string') return intlCollate(nfcText(this), nfcText(that), '', 3);
     if (this === null || this === undefined) throw new TypeError('String.prototype.localeCompare called on null or undefined');
-    return intlCollate(String(this), String(that), '', 3);
+    var a = String(this), b = String(that);
+    return intlCollate(nfcText(a), nfcText(b), '', 3);
   }
   if (this === null || this === undefined) throw new TypeError('String.prototype.localeCompare called on null or undefined');
   return intl().collate(String(this), String(that), locales, options);
 });
-hide(DP, 'toLocaleString', function toLocaleString(locales, options) { return intl().dateLocale(this, locales, options, 'all'); });
-hide(DP, 'toLocaleDateString', function toLocaleDateString(locales, options) { return intl().dateLocale(this, locales, options, 'date'); });
-hide(DP, 'toLocaleTimeString', function toLocaleTimeString(locales, options) { return intl().dateLocale(this, locales, options, 'time'); });
+hide(DP, 'toLocaleString', function toLocaleString() { return intl().dateLocale(this, arguments[0], arguments[1], 'all'); });
+hide(DP, 'toLocaleDateString', function toLocaleDateString() { return intl().dateLocale(this, arguments[0], arguments[1], 'date'); });
+hide(DP, 'toLocaleTimeString', function toLocaleTimeString() { return intl().dateLocale(this, arguments[0], arguments[1], 'time'); });
+
+var SP_LOWER = String.prototype.toLowerCase, SP_UPPER = String.prototype.toUpperCase;
+hide(String.prototype, 'toLocaleLowerCase', function toLocaleLowerCase() {
+  'use strict';
+  if (this === null || this === undefined) throw new TypeError('String.prototype.toLocaleLowerCase called on null or undefined');
+  if (arguments[0] === undefined) return SP_LOWER.call(this);
+  return intl().caseMap(String(this), arguments[0], false, SP_LOWER, SP_UPPER);
+});
+hide(String.prototype, 'toLocaleUpperCase', function toLocaleUpperCase() {
+  'use strict';
+  if (this === null || this === undefined) throw new TypeError('String.prototype.toLocaleUpperCase called on null or undefined');
+  if (arguments[0] === undefined) return SP_UPPER.call(this);
+  return intl().caseMap(String(this), arguments[0], true, SP_LOWER, SP_UPPER);
+});
+
+// ---- Temporal: temporal.rs's TEMPORAL, compiled the first time a script
+// reaches for Temporal or Date.prototype.toTemporalInstant
+var temporalSource = globalThis.__cerTemporalSource;
+delete globalThis.__cerTemporalSource;
+var TEMPORAL = null;
+function temporal() {
+  if (!TEMPORAL) TEMPORAL = temporalSource()(hide, tag, isObject, create, defineProperty, intlTz, function (kind, o, locales, options) {
+    return kind === 'Duration' ? intl().durationLocale(o, locales, options) : intl().temporalLocale(kind, o, locales, options);
+  });
+  return TEMPORAL;
+}
+function temporalApi() { return temporal(); }
+temporalApi.loaded = function () { return TEMPORAL !== null; };
+defineProperty(globalThis, 'Temporal', { enumerable: false, configurable: true,
+  get: function () {
+    var T = temporal().Temporal;
+    defineProperty(globalThis, 'Temporal', { value: T, writable: true, enumerable: false, configurable: true });
+    return T;
+  },
+  set: function (v) { defineProperty(globalThis, 'Temporal', { value: v, writable: true, enumerable: false, configurable: true }); } });
+hide(DP, 'toTemporalInstant', function toTemporalInstant() {
+  var t = DP.getTime.call(this);
+  if (t !== t) throw new RangeError('Invalid Date');
+  return temporal().toInstant(t);
+});
 
 // ---- WeakRef / FinalizationRegistry (ES2021): the collector never runs
 // a callback, so a held object simply stays

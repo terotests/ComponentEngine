@@ -41,6 +41,8 @@ pub mod regs;
 pub mod rvm;
 pub mod snapshot;
 pub mod typed;
+pub mod temporal;
+pub mod intl_js;
 pub mod tz;
 #[cfg_attr(not(feature = "tzdata"), path = "tzdata_none.rs")]
 pub mod tzdata;
