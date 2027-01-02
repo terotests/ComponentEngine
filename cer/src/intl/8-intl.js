@@ -1,7 +1,7 @@
 var Intl = {};
 hide(Intl, 'Locale', Locale);
 [['NumberFormat', NumberFormat], ['PluralRules', PluralRules], ['DateTimeFormat', DateTimeFormat], ['Collator', Collator], ['RelativeTimeFormat', RelativeTimeFormat], ['ListFormat', ListFormat], ['DurationFormat', DurationFormat], ['Segmenter', Segmenter], ['DisplayNames', DisplayNames]].forEach(function (e) {
-  var supports = { Collator: collatorSupports, NumberFormat: numHas, PluralRules: pluralHas, ListFormat: miscHas(LIST_DATA), RelativeTimeFormat: miscHas(REL_DATA), DurationFormat: numHas, Segmenter: numHas, DisplayNames: miscHas(NAMES_DATA) }[e[0]];
+  var supports = { Collator: collatorSupports, NumberFormat: numHas, PluralRules: pluralHas, ListFormat: miscHas(LIST_DATA), RelativeTimeFormat: miscHas(REL_DATA), DurationFormat: numHas, Segmenter: numHas, DisplayNames: miscHas(NAMES_DATA), DateTimeFormat: numHas }[e[0]];
   hide(e[1], 'supportedLocalesOf', function supportedLocalesOf(l) { return filterLocales(supports || function (t) { return localeIndex(t) >= 0; }, l, arguments[1]); });
   tag(e[1].prototype, 'Intl.' + e[0]);
   hide(Intl, e[0], e[1]);
@@ -15,7 +15,7 @@ hide(Intl, 'supportedValuesOf', function supportedValuesOf(k) {
     return out.sort();
   }
   if (k === 'timeZone') return intlTz(3);
-  if (k === 'calendar') return ['buddhist', 'gregory'];
+  if (k === 'calendar') return DTF_CALENDARS.slice();
   if (k === 'numberingSystem') return Object.keys(NUM_DIGITS).sort();
   if (k === 'collation') return allCollations();
   if (k === 'unit') return UNIT_LIST.slice();
@@ -25,17 +25,6 @@ tag(Intl, 'Intl');
 // in place of the accessor that loaded this, unless a script has put a value there
 var gd = Object.getOwnPropertyDescriptor(globalThis, 'Intl');
 if (gd && gd.get) hide(globalThis, 'Intl', Intl);
-function dateLocale(d, locales, options, dflt) {
-  if (!dateOk(d)) return 'Invalid Date';
-  var o = {};
-  if (options !== undefined) { var src = Object(options); for (var k in src) o[k] = src[k]; }
-  var has = o.dateStyle !== undefined || o.timeStyle !== undefined;
-  for (var i = 0; i < DT_FIELDS.length; i++) if (o[DT_FIELDS[i]] !== undefined) has = true;
-  if (!has) o.__dflt = dflt;
-  else if (dflt === 'date' && o.timeStyle !== undefined) throw new TypeError('Invalid option : timeStyle');
-  else if (dflt === 'time' && o.dateStyle !== undefined) throw new TypeError('Invalid option : dateStyle');
-  return new DateTimeFormat(locales, o).format(d);
-}
 // String.prototype.toLocaleLowerCase / toLocaleUpperCase: the special
 // casing of Turkish, Azeri and Lithuanian (SpecialCasing.txt), else the
 // locale-free mapping
@@ -82,11 +71,12 @@ function caseMap(str, locales, upper, lowerFn, upperFn) {
         if (c === '\u0307') {
           var k = i - 1, soft = false;
           while (k >= 0) {
-            var p = str.charAt(k);
+            var lo = str.charCodeAt(k), isLow = lo >= 0xdc00 && lo <= 0xdfff && k > 0;
+            var p = isLow ? str.slice(k - 1, k + 1) : str.charAt(k);
             if (/\p{Soft_Dotted}/u.test(p)) { soft = true; break; }
-            var cc = cccOf(str.charCodeAt(k) >= 0xdc00 && str.charCodeAt(k) <= 0xdfff && k > 0 ? str.slice(k - 1, k + 1) : p);
+            var cc = cccOf(p);
             if (cc === 0 || cc === 230) break;
-            k -= str.charCodeAt(k) >= 0xdc00 && str.charCodeAt(k) <= 0xdfff && k > 0 ? 2 : 1;
+            k -= isLow ? 2 : 1;
           }
           if (soft) continue;
         }
@@ -111,6 +101,7 @@ return {
   Intl: Intl,
   durationLocale: durationLocale,
   caseMap: caseMap,
+  temporalLocale: temporalLocale,
   // toLocaleString without options: one NumberFormat per locale string
   numberLocale: function (x, locales, options) {
     if (options !== undefined || (locales !== undefined && typeof locales !== 'string')) return new NumberFormat(locales, options).format(x);

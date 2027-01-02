@@ -12,6 +12,24 @@ function getter(proto, name, fn) {
   defineProperty(fn, 'name', { value: 'get ' + name, writable: false, enumerable: false, configurable: true });
   defineProperty(proto, name, { get: fn, set: undefined, enumerable: false, configurable: true });
 }
+// a locale table that gen-intl-js.cjs kept out of the script, its values
+// read on first use; a nested table's keys are "outer\3inner"
+function intlTableOf(i) {
+  var list = intlDataText(i).split('\u0002'), o = {};
+  for (var j = 0; j < list.length; j++) {
+    var k = list[j], n = k.indexOf('\u0003');
+    if (n >= 0) { var a = k.slice(0, n); if (!o[a]) o[a] = {}; lazyEntry(o[a], k.slice(n + 1), i, k); }
+    else lazyEntry(o, k, i, k);
+  }
+  return o;
+}
+function lazyEntry(o, k, i, full) {
+  defineProperty(o, k, { configurable: true, enumerable: true, get: function () {
+    var v = intlDataText(i, full);
+    defineProperty(o, k, { value: v, writable: true, configurable: true, enumerable: true });
+    return v;
+  } });
+}
 function slotRec(brand) { var s = create(null); s.brand = brand; return s; }
 function toStr(v) { if (typeof v === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string'); return String(v); }
 function dataProp(o, k, v) { defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true }); }
@@ -166,28 +184,28 @@ function applyAliases(r) {
 }
 
 // ---- Likely Subtags
-var LK = null;
-function likelyMap() {
-  if (LK) return LK;
-  var m = create(null), ends = LIKELY_ENDS.split(','), list = LIKELY.split(';');
-  for (var i = 0; i < list.length; i++) {
-    var kv = list[i].split('>'), to = kv[1], c = to.indexOf(':'), lang = c < 0 ? kv[0].split('-')[0] : to.slice(0, c);
-    m[kv[0]] = lang + '-' + ends[parseInt(c < 0 ? to : to.slice(c + 1), 36)];
-  }
-  LK = m;
-  return m;
+// LIKELY's entry for a key, read straight from the string (splitting its
+// 7,800 entries up front costs more than a page's whole use of Intl)
+var LK_ENDS = null;
+function likelyGet(key) {
+  var at = LIKELY.indexOf(';' + key + '>');
+  if (at < 0) { if (LIKELY.slice(0, key.length + 1) !== key + '>') return undefined; at = -1; }
+  var from = at + key.length + 2, end = LIKELY.indexOf(';', from), to = LIKELY.slice(from, end < 0 ? LIKELY.length : end);
+  if (!LK_ENDS) LK_ENDS = LIKELY_ENDS.split(',');
+  var c = to.indexOf(':'), lang = c < 0 ? key.split('-')[0] : to.slice(0, c);
+  return lang + '-' + LK_ENDS[parseInt(c < 0 ? to : to.slice(c + 1), 36)];
 }
 // {lang, script, region} filled in, or null when the table has nothing
 function addLikely(r) {
   var L = r.lang || 'und', S = r.script === 'Zzzz' ? '' : r.script, R = r.region === 'ZZ' ? '' : r.region;
   if (L !== 'und' && S && R) return { lang: L, script: S, region: R };
-  var m = likelyMap(), keys = [];
+  var keys = [];
   if (S && R) keys.push(L + '-' + S + '-' + R);
   if (S) keys.push(L + '-' + S);
   if (R) keys.push(L + '-' + R);
   keys.push(L);
   for (var i = 0; i < keys.length; i++) {
-    var hit = m[keys[i]];
+    var hit = likelyGet(keys[i]);
     if (hit) {
       var p = hit.split('-');
       return { lang: L !== 'und' ? L : p[0], script: S || p[1], region: R || p[2] };
@@ -461,12 +479,23 @@ function keyedTable(src) {
   for (var i = 0; i < list.length; i++) { var c = list[i].indexOf(':'); m[list[i].slice(0, c)] = list[i].slice(c + 1); }
   return m;
 }
+// CLDR's supplemental tables, each split on first use
 var INFO = null;
 function info() {
   if (INFO) return INFO;
-  var w = WEEK_DATA.split(';').map(function (part) { return keyedTable(part.split(',').join(';')); });
-  INFO = { cal: keyedTable(CAL_PREF), time: keyedTable(TIME_DATA), first: w[0], wkStart: w[1], wkEnd: w[2], minDays: w[3],
-    tz: keyedTable(TZ_BY_REGION), nums: keyedTable(NUMBERING), colls: keyedTable(COLLATIONS), rtl: RTL_SCRIPTS.split(',').concat(['Aran']), ltr: LTR_SCRIPTS.split(',') };
+  INFO = {};
+  function lazy(name, make) {
+    defineProperty(INFO, name, { configurable: true, get: function () { var v = make(); defineProperty(INFO, name, { value: v }); return v; } });
+  }
+  function week(i) { return function () { return keyedTable(WEEK_DATA.split(';')[i].split(',').join(';')); }; }
+  lazy('cal', function () { return keyedTable(CAL_PREF); });
+  lazy('time', function () { return keyedTable(TIME_DATA); });
+  lazy('first', week(0)); lazy('wkStart', week(1)); lazy('wkEnd', week(2)); lazy('minDays', week(3));
+  lazy('tz', function () { return keyedTable(TZ_BY_REGION); });
+  lazy('nums', function () { return keyedTable(NUMBERING); });
+  lazy('colls', function () { return keyedTable(COLLATIONS); });
+  lazy('rtl', function () { return RTL_SCRIPTS.split(',').concat(['Aran']); });
+  lazy('ltr', function () { return LTR_SCRIPTS.split(','); });
   return INFO;
 }
 // RegionPreference: rg override, region subtag, sd subdivision, likely region, 001

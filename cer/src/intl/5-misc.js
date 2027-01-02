@@ -208,7 +208,11 @@ var REL_UNITS = ['second', 'minute', 'hour', 'day', 'week', 'month', 'quarter', 
 var REL_PARSED = create(null);
 function relData(tag) { return REL_PARSED[tag] || (REL_PARSED[tag] = JSON.parse(REL_DATA[tag])); }
 function nuAllowed(key, loc) {
-  var t = dataTag(NUM_LOCALES, loc), dflt = t ? numData(t).nu || 'latn' : 'latn', list = [dflt];
+  var t = dataTag(NUM_LOCALES, loc), dflt = t ? numData(t).nu || 'latn' : 'latn', list;
+  // CLDR's default numbering of the locale itself (ar-EG: arab)
+  var nums = info().nums, p = baseTag(loc).split('-');
+  for (var n = p.length; n > 1; n--) { var v = nums[p.slice(0, n).join('-')]; if (v !== undefined) { dflt = v.split(',')[0]; break; } }
+  list = [dflt];
   for (var k in NUM_DIGITS) if (k !== dflt) list.push(k);
   return list;
 }

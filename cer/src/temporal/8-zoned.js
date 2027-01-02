@@ -206,7 +206,7 @@ return {
   slots: function (o) { return slotAny(o); },
   parseDuration: parseDurationString,
   internals: {
-    isoDateTimeFor: isoDateTimeFor, offsetNsFor: offsetNsFor, CALENDARS: CALENDARS, CAL_HOOKS: CAL_HOOKS, CAL_ALIASES: CAL_ALIASES
+    isoDateTimeFor: isoDateTimeFor, offsetNsFor: offsetNsFor, calDate: calendarISOToDate, CALENDARS: CALENDARS, CAL_HOOKS: CAL_HOOKS, CAL_ALIASES: CAL_ALIASES
   }
 };
 })

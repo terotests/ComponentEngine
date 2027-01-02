@@ -29,6 +29,8 @@ pub const NF_INTL_TABLE: int = 960;
 pub const NF_INTL_COLLATE: int = 961;
 pub const NF_INTL_SOURCE: int = 962;
 pub const NF_TEMPORAL_SOURCE: int = 963;
+/// __cerIntlData(n): intl_js's INTL_DATA_n, a locale table of Intl's script
+pub const NF_INTL_DATA: int = 964;
 
 /// flags of __cerIntlCollate
 pub const CO_ACCENT: int = 1;
@@ -566,6 +568,7 @@ impl Vm {
         self.method(g, "__cerIntlTable", NF_INTL_TABLE, 1);
         self.method(g, "__cerIntlCollate", NF_INTL_COLLATE, 4);
         self.method(g, "__cerIntlSource", NF_INTL_SOURCE, 0);
+        self.method(g, "__cerIntlData", NF_INTL_DATA, 1);
         self.method(g, "__cerTemporalSource", NF_TEMPORAL_SOURCE, 0);
         self.method(g, "__cerTz", crate::builtins::NF_TZ, 3);
     }
@@ -651,12 +654,36 @@ impl Vm {
         Val::Obj(a)
     }
 
+    /// from intl_js's INTL_DATA_n: the value of key, or with key "" the
+    /// keys joined by \u{2} ("" past the last table or for a missing key)
+    fn intl_data_val(&mut self, n: int, key: &str) -> Val {
+        let r = if n == 0 {
+            intl_data_pick(crate::intl_js::INTL_DATA_0, key)
+        } else if n == 1 {
+            intl_data_pick(crate::intl_js::INTL_DATA_1, key)
+        } else if n == 2 {
+            intl_data_pick(crate::intl_js::INTL_DATA_2, key)
+        } else if n == 3 {
+            intl_data_pick(crate::intl_js::INTL_DATA_3, key)
+        } else if n == 4 {
+            intl_data_pick(crate::intl_js::INTL_DATA_4, key)
+        } else {
+            String::new()
+        };
+        self.str_val(r.as_str())
+    }
+
     pub fn call_native_intl(&mut self, id: int, args: &Vec<Val>) -> Val {
         if id == NF_INTL_SOURCE {
             return self.eval_source(crate::intl_js::INTL, false, false);
         }
         if id == NF_TEMPORAL_SOURCE {
             return self.eval_source(crate::temporal::TEMPORAL, false, false);
+        }
+        if id == NF_INTL_DATA {
+            let n = if args.is_empty() { -1 } else { self.to_number(&args[0]) as int };
+            let key = if args.len() < 2 { String::new() } else { self.to_str(&args[1]).as_str().to_string() };
+            return self.intl_data_val(n, key.as_str());
         }
         let mut s: Vec<String> = Vec::new();
         let mut i: usize = 0;
@@ -694,3 +721,25 @@ impl Vm {
     }
 }
 
+
+/// a table of gen-intl-js.cjs: "key\u{1}value" entries joined by \u{2};
+/// the value of key, or with key "" every key joined by \u{2}
+pub fn intl_data_pick(text: &str, key: &str) -> String {
+    let mut keys = String::new();
+    for e in text.split('\u{2}') {
+        let c = match e.find('\u{1}') {
+            Some(i) => i,
+            None => e.len(),
+        };
+        let k = &e[0..c];
+        if key.is_empty() {
+            if !keys.is_empty() {
+                keys.push('\u{2}');
+            }
+            keys.push_str(k);
+        } else if k == key {
+            return String::from(&e[(c + 1)..]);
+        }
+    }
+    keys
+}
