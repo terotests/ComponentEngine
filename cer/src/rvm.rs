@@ -3582,6 +3582,26 @@ impl Vm {
     }
 
     #[inline(never)]
+    /// Every function not yet in register code translated now, as its
+    /// first call would (a host that forks each page's realm from one set
+    /// up: the children then skip it). Functions still to be compiled
+    /// lazily stay as they are. The count translated.
+    pub fn translate_all(&mut self) -> int {
+        let mut n: int = 0;
+        let mut pi: usize = 0;
+        while pi < self.protos.len() {
+            if self.protos[pi].rstate == 0 && self.protos[pi].lazy == 0 {
+                if self.renter_translate(pi) {
+                    n += 1;
+                } else {
+                    self.throwing = false;
+                }
+            }
+            pi += 1;
+        }
+        n
+    }
+
     fn renter_translate(&mut self, pi: usize) -> bool {
         unpack_code(&mut self.protos[pi]);
         let e = translate(&mut self.protos[pi], &mut self.rcode, &mut self.kvals, &mut self.rtab);
