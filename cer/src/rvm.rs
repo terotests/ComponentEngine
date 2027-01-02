@@ -4427,7 +4427,7 @@ pub fn bit_fast(code: int, a: double, b: double) -> double {
             OP_BXOR => (p ^ q) as double,
             OP_SHL => wrap32(p << (q & 31)) as double,
             OP_SHR => (p >> (q & 31)) as double,
-            _ => ((p & 4294967295) >> (q & 31)) as double,
+            _ => ushr32(p, q & 31),
         };
     }
     bit_num(code, a, b)
@@ -4447,8 +4447,23 @@ pub fn bit_num(code: int, a: double, b: double) -> double {
         OP_BXOR => (p ^ q) as double,
         OP_SHL => wrap32(p << (q & 31)) as double,
         OP_SHR => (p >> (q & 31)) as double,
-        _ => ((p & 4294967295) >> (q & 31)) as double,
+        _ => ushr32(p, q & 31),
     }
+}
+
+/// `>>>`: an int32's bits as a uint32, shifted right by s (0..31). Where a
+/// target's int is 32 bits (C++, Java, ...), `p & 4294967295` kept the sign
+/// and `>>` shifted it in: 0xF0000000 >>> 0 came out -268435456, which broke
+/// the protobuf decoder of Google Maps (a field number read as a varint).
+/// Shifted once by one with the sign bit dropped, the rest is in int32 range.
+pub fn ushr32(p: int, s: int) -> double {
+    if s == 0 {
+        if p < 0 {
+            return (p as double) + 4294967296.0;
+        }
+        return p as double;
+    }
+    (((p >> 1) & 2147483647) >> (s - 1)) as double
 }
 
 /// An R_CASES cache key of a value (one per object, string handle, whole
