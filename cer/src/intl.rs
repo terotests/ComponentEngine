@@ -727,9 +727,10 @@ impl Vm {
 pub fn intl_data_pick(text: &str, key: &str) -> String {
     let mut keys = String::new();
     for e in text.split('\n') {
+        // every line has its tab (gen-intl-js.cjs checks)
         let c = match e.find('\t') {
             Some(i) => i,
-            None => e.len(),
+            None => continue,
         };
         let k = &e[0..c];
         if key.is_empty() {
