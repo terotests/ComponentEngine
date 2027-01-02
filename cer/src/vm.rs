@@ -8379,6 +8379,31 @@ impl Vm {
             let f = obj_of(&self.stack[fpos as usize]);
             return f >= 0 && self.dvm_fast(id, f, fpos, argc);
         }
+        // String.fromCharCode of one ASCII code unit: the shared text
+        if id == crate::builtins::NF_S_FROMCHARCODE {
+            if argc == 1 {
+                if let Some(x) = (self.stack[bp as usize]).as_num() {
+                    if x >= 0.0 && x < 128.0 {
+                        let v = self.unit_val(x as int);
+                        self.stack[fpos as usize] = v;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        // Array.isArray, but for a Proxy (its target is asked)
+        if id == crate::builtins::NF_A_ISARRAY {
+            if argc >= 1 {
+                let o = obj_of(&self.stack[bp as usize]);
+                let c = if o >= 0 { self.objs[o as usize].class } else { -1 };
+                if c == C_ARRAY || o < 0 {
+                    self.stack[fpos as usize] = Val::Bool(o >= 0);
+                    return true;
+                }
+            }
+            return false;
+        }
         // Math's functions of numbers, straight off the stack
         let which = id - crate::builtins::NF_MATH;
         if which >= 0 && which <= 30 && argc >= 1 {
@@ -12460,6 +12485,8 @@ pub fn native_fast_id(id: int) -> bool {
         || id == crate::builtins::NF_SP_SLICE
         || id == crate::builtins::NF_SP_SUBSTRING
         || id == crate::builtins::NF_SP_CHARCODEAT
+        || id == crate::builtins::NF_S_FROMCHARCODE
+        || id == crate::builtins::NF_A_ISARRAY
         || id == crate::builtins::NF_NP_TOSTRING
         || id == crate::builtins::NF_OP_HASOWN
         || id == crate::builtins::NF_AP_PUSH

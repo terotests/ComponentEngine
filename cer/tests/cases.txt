@@ -1389,3 +1389,18 @@ function f(a,b,c){ var d; return [a,b,c,d].join(); } o.push(f(1),f(1,2,3,4)); fu
 o.join(';')
 ----
 AZ9 É;abc[z;àb;SS;true;x.b.a;é.b.é;ababab;-abc;ää;true;true;false;true;3;0;3;-1;x|;x|;["a\\b","\"","\u0001","ok"];710;2961;1,,,;1,2,3,;object
+==== js a date format's kept texts, Date's toPrimitive, fromCharCode, isArray
+(function(){var o=[];function p(x){o.push(String(x))}
+var f=new Intl.DateTimeFormat("en-US",{timeZone:"Europe/Helsinki",timeZoneName:"longOffset"}).format;
+var t=Date.UTC(2026,2,29,0,30);for(var i=0;i<4;i++)p(f(t+i*3600000));p(f(t));p(f(new Date(t)));
+var g=new Intl.DateTimeFormat("en-GB",{hour:"numeric",minute:"numeric",timeZone:"Europe/Helsinki"});p(g.format(t));p(g.format(t+59999));p(g.format(t+60000));p(g.format(-1));p(g.format(-60001));
+var s=new Intl.DateTimeFormat("fi",{dateStyle:"short",timeStyle:"medium",timeZone:"UTC"});p(s.format(t));p(s.format(t+1000));
+var z=new Intl.DateTimeFormat("en-US",{timeZone:"America/New_York",timeZoneName:"short"});p(z.format(Date.UTC(2026,0,5)));p(z.format(Date.UTC(2026,6,5)));
+var d=new Intl.DateTimeFormat("fi",{weekday:"long",day:"numeric",month:"long",timeZone:"UTC"});for(var i=0;i<130;i++)d.format(i*864e5);p(d.format(0));p(d.format(864e5-1));p(d.format(864e5));
+try{f(NaN)}catch(e){p(e.name)} p(new Date(5)-0);p(`${new Date(0)}`.slice(0,10));p(new Date(7)[Symbol.toPrimitive]("number"));try{new Date()[Symbol.toPrimitive]("x")}catch(e){p(e.name+e.message)}
+p(Date.prototype[Symbol.toPrimitive].call({valueOf(){return {}},toString(){return "q"}},"number"));try{Date.prototype[Symbol.toPrimitive].call({valueOf(){return {}},toString(){return {}}},"default")}catch(e){p(e.name)}
+p(String.fromCharCode(65));p(String.fromCharCode(65.9));p(String.fromCharCode(-1).charCodeAt(0));p(String.fromCharCode("66"));p(String.fromCharCode(228));p(String.fromCharCode().length);p(String.fromCharCode(0).length);p(String.fromCharCode(NaN).charCodeAt(0));
+p(Array.isArray([]));p(Array.isArray({}));p(Array.isArray());p(Array.isArray(new Proxy([],{})));p(Array.isArray("a"));p(Array.isArray(new Uint8Array(1)));p(Array.isArray(Array.prototype));var r=Proxy.revocable([],{});r.revoke();try{p(Array.isArray(r.proxy))}catch(e){p(e.name)}
+return o.join(";")})()
+----
+3/29/2026, GMT+02:00;3/29/2026, GMT+03:00;3/29/2026, GMT+03:00;3/29/2026, GMT+03:00;3/29/2026, GMT+02:00;3/29/2026, GMT+02:00;02:30;02:30;02:31;01:59;01:58;29.3.2026 klo 0.30.00;29.3.2026 klo 0.30.01;1/4/2026, EST;7/4/2026, EDT;torstai 1. tammikuuta;torstai 1. tammikuuta;perjantai 2. tammikuuta;RangeError;5;Thu Jan 01;7;TypeErrorInvalid hint: x;q;TypeError;A;A;65535;B;ä;0;1;0;true;false;false;true;false;false;true;TypeError

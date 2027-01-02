@@ -117,13 +117,16 @@ pub struct Tz {
     pub zone_of_line: Vec<int>,
     /// Date's local zone (an index in zones)
     pub local: int,
+    /// the name find was last asked for, and its answer
+    last_name: String,
+    last_zone: int,
 }
 
 impl Tz {
     pub fn new() -> Tz {
         let mut zs: Vec<TzZone> = Vec::new();
         zs.push(TzZone::utc());
-        Tz { loaded: false, lines: Vec::new(), keys: Vec::new(), zones: zs, zone_of_line: Vec::new(), local: 0 }
+        Tz { loaded: false, lines: Vec::new(), keys: Vec::new(), zones: zs, zone_of_line: Vec::new(), local: 0, last_name: String::new(), last_zone: -1 }
     }
 
     fn load(&mut self) {
@@ -149,6 +152,16 @@ impl Tz {
 
     /// the zone of a name (any case), read on first use; -1 for none
     pub fn find(&mut self, name: &str) -> int {
+        if self.last_zone >= 0 && self.last_name.as_str() == name {
+            return self.last_zone;
+        }
+        let z = self.find_zone(name);
+        self.last_name = String::from(name);
+        self.last_zone = z;
+        z
+    }
+
+    fn find_zone(&mut self, name: &str) -> int {
         let low = name.to_lowercase();
         if low == "utc" || low == "etc/utc" || low == "gmt" || low == "etc/gmt" {
             return 0;
