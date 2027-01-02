@@ -1094,10 +1094,7 @@ impl Vm {
                         let fo = obj_of(val_at(&self.stack, fpos as usize));
                         if fo >= 0 && self.ob(fo).class == C_FUNCTION {
                             let fp = self.ob(fo).func as usize;
-                            let plain = {
-                                let p = proto_at(&self.protos, fp);
-                                !p.class_ctor
-                            };
+                            let plain = !proto_at(&self.protos, fp).class_ctor;
                             // the result goes to the slot of f, or to w3 - 1
                             let dst = if w3 > 0 { bp + (w3 as int) - 1 } else { fpos };
                             if plain {
@@ -1264,7 +1261,9 @@ impl Vm {
                             let to = if fr.ret >= 0 { fr.ret as usize } else { fpos };
                             // the caller's slot of f or a register of its frame
                             val_put(&mut self.stack, to, v);
-                            self.grow_stack(want);
+                            if self.stack.len() < want {
+                                self.grow_stack(want);
+                            }
                             if self.checking && self.frame_brk() {
                                 return;
                             }
@@ -3373,10 +3372,12 @@ impl Vm {
     /// cleared, this, env, the frame pushed.
     #[inline(always)]
     fn renter_plain(&mut self, fo: int, pi: usize, fpos: int, argc: int, ret: int) {
-        let (nparams, nslots, env_size, strict, entry) = {
-            let p = proto_at(&self.protos, pi);
-            (p.nparams, p.nslots, p.env_size, p.strict, p.rentry)
-        };
+        // (field by field: a block's `let p` is a counted pointer in C++)
+        let nparams = proto_at(&self.protos, pi).nparams;
+        let nslots = proto_at(&self.protos, pi).nslots;
+        let env_size = proto_at(&self.protos, pi).env_size;
+        let strict = proto_at(&self.protos, pi).strict;
+        let entry = proto_at(&self.protos, pi).rentry;
         let bp = fpos + 2;
         let mut i = bp + if argc < nparams { argc } else { nparams };
         let upto = bp + nslots;
@@ -3421,10 +3422,14 @@ impl Vm {
         if proto_at(&self.protos, pi).rstate == 0 && !self.renter_translate(pi) {
             return false;
         }
-        let (nparams, nslots, fsize, env_size, arrow, strict, entry, uses_args) = {
-            let p = proto_at(&self.protos, pi);
-            (p.nparams, p.nslots, p.fsize, p.env_size, p.arrow, p.strict, p.rentry, p.uses_args)
-        };
+        let nparams = proto_at(&self.protos, pi).nparams;
+        let nslots = proto_at(&self.protos, pi).nslots;
+        let fsize = proto_at(&self.protos, pi).fsize;
+        let env_size = proto_at(&self.protos, pi).env_size;
+        let arrow = proto_at(&self.protos, pi).arrow;
+        let strict = proto_at(&self.protos, pi).strict;
+        let entry = proto_at(&self.protos, pi).rentry;
+        let uses_args = proto_at(&self.protos, pi).uses_args;
         let bp = fpos + 2;
         // `arguments`: made from the arguments as they came, before the
         // locals past the parameters are cleared
@@ -3585,10 +3590,8 @@ impl Vm {
             if q != 2 {
                 q
             } else {
-                match (a.kind(), b.kind()) {
-                    (VK::Str(x), VK::Str(y)) => if self.hsame(x, y) { 1 } else { 0 },
-                    _ => 0,
-                }
+                // (2: both are strings)
+                if self.hsame(a.strh(), b.strh()) { 1 } else { 0 }
             }
         } else if code == OP_EQ || code == OP_NE {
             if a.is_nullish() || b.is_nullish() {
@@ -3814,6 +3817,7 @@ pub fn slot_at(o: &JsObj, i: usize) -> Val {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn slot_at(o: &JsObj, i: usize) -> Val {
     o.get_slot(i)
 }
@@ -3827,6 +3831,7 @@ pub fn val_at(v: &Vec<Val>, i: usize) -> &Val {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn val_at(v: &Vec<Val>, i: usize) -> &Val {
     &v[i]
 }
@@ -3843,6 +3848,7 @@ pub fn val_put(v: &mut Vec<Val>, i: usize, x: Val) {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn val_put(v: &mut Vec<Val>, i: usize, x: Val) {
     v[i] = x;
 }
@@ -3857,12 +3863,13 @@ pub fn op_at(v: &Vec<Op>, i: usize) -> Op {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn op_at(v: &Vec<Op>, i: usize) -> Op {
     v[i]
 }
 
-/// Where a function's register code starts (rrun's `cp`): Rust keeps the
-/// address, so an op is one indexed load without rcode's pointer or the
+/// Where a function's register code starts (rrun's `cp`): Rust and C++ keep
+/// the address, so an op is one indexed load without rcode's pointer or the
 /// function's base; the other targets keep the base.
 #[ranger::target(rust)]
 #[derive(Clone, Copy)]
@@ -3870,7 +3877,15 @@ pub struct CodeP {
     pub p: *const Op,
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+/// (C++: the address in a double's bits, as Val keeps its; a field of it
+/// that is a number keeps CodeP a plain value)
+#[ranger::target(cpp)]
+#[derive(Clone, Copy)]
+pub struct CodeP {
+    pub p: double,
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 #[derive(Clone, Copy)]
 pub struct CodeP {
     pub p: int,
@@ -3887,7 +3902,22 @@ pub fn code_at(v: &Vec<Op>, rb: int) -> CodeP {
     CodeP { p: unsafe { v.as_ptr().add(rb as usize) } }
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+#[inline(always)]
+pub fn code_at(v: &Vec<Op>, rb: int) -> CodeP {
+    let p: double = ranger::native!(
+        rust: 0.0,
+        cpp: "r_code_at({v}, {rb})",
+        cpp_polyfill: r#"#include <cstdint>
+#include <cstring>
+template <class V> inline double r_code_at(const V& v, int rb) { uint64_t b = (uint64_t)(uintptr_t)(v.data() + rb); double d; std::memcpy(&d, &b, 8); return d; }
+template <class V> inline typename V::value_type r_code_op(const V&, double p, int pc) { uint64_t b; std::memcpy(&b, &p, 8); return ((const typename V::value_type*)(uintptr_t)b)[pc]; }
+"#
+    );
+    CodeP { p: p }
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn code_at(_v: &Vec<Op>, rb: int) -> CodeP {
     CodeP { p: rb }
 }
@@ -3902,7 +3932,15 @@ pub fn code_op(_v: &Vec<Op>, cp: CodeP, pc: int) -> Op {
     unsafe { *cp.p.add(pc as usize) }
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+#[inline(always)]
+pub fn code_op(v: &Vec<Op>, cp: CodeP, pc: int) -> Op {
+    let p = cp.p;
+    let r: Op = ranger::native!(rust: v[pc as usize], cpp: "r_code_op({v}, {p}, {pc})");
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn code_op(v: &Vec<Op>, cp: CodeP, pc: int) -> Op {
     v[(cp.p + pc) as usize]
 }
@@ -3918,6 +3956,7 @@ pub fn frame_at(v: &Vec<Frame>, i: usize) -> &Frame {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn frame_at(v: &Vec<Frame>, i: usize) -> &Frame {
     &v[i]
 }
@@ -3932,6 +3971,7 @@ pub fn frame_mut(v: &mut Vec<Frame>, i: usize) -> &mut Frame {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn frame_mut(v: &mut Vec<Frame>, i: usize) -> &mut Frame {
     &mut v[i]
 }
@@ -3947,6 +3987,7 @@ pub fn proto_at(v: &Vec<Proto>, i: usize) -> &Proto {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn proto_at(v: &Vec<Proto>, i: usize) -> &Proto {
     &v[i]
 }
@@ -3961,6 +4002,7 @@ pub fn shape_at(v: &Vec<Shape>, i: usize) -> &Shape {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn shape_at(v: &Vec<Shape>, i: usize) -> &Shape {
     &v[i]
 }
@@ -3976,6 +4018,7 @@ pub fn int_at(v: &Vec<int>, i: usize) -> &int {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn int_at(v: &Vec<int>, i: usize) -> &int {
     &v[i]
 }
@@ -3992,6 +4035,7 @@ pub fn i32_at(v: &Vec<i32>, i: usize) -> i32 {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn i32_at(v: &Vec<i32>, i: usize) -> i32 {
     v[i]
 }
@@ -4006,6 +4050,7 @@ pub fn obj_at(v: &Vec<JsObj>, i: usize) -> &JsObj {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn obj_at(v: &Vec<JsObj>, i: usize) -> &JsObj {
     &v[i]
 }
@@ -4020,6 +4065,7 @@ pub fn obj_mut(v: &mut Vec<JsObj>, i: usize) -> &mut JsObj {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn obj_mut(v: &mut Vec<JsObj>, i: usize) -> &mut JsObj {
     &mut v[i]
 }
@@ -4034,6 +4080,7 @@ pub fn cold_at(v: &Vec<Cold>, i: usize) -> &Cold {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn cold_at(v: &Vec<Cold>, i: usize) -> &Cold {
     &v[i]
 }
@@ -4048,6 +4095,7 @@ pub fn cold_mut(v: &mut Vec<Cold>, i: usize) -> &mut Cold {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn cold_mut(v: &mut Vec<Cold>, i: usize) -> &mut Cold {
     &mut v[i]
 }
@@ -4062,6 +4110,7 @@ pub fn evec_at(v: &Vec<Elems>, i: usize) -> &Elems {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn evec_at(v: &Vec<Elems>, i: usize) -> &Elems {
     &v[i]
 }
@@ -4076,6 +4125,7 @@ pub fn evec_mut(v: &mut Vec<Elems>, i: usize) -> &mut Elems {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn evec_mut(v: &mut Vec<Elems>, i: usize) -> &mut Elems {
     &mut v[i]
 }
@@ -4088,6 +4138,7 @@ pub fn vals_full(v: &crate::value::Slots) -> bool {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn vals_full(_v: &crate::value::Slots) -> bool {
     false
 }
@@ -4103,6 +4154,7 @@ pub fn unknown_op() {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn unknown_op() {}
 
 /// Runs the function's compiled code from pc (wjit.rs); the pc to go on at,
@@ -4207,6 +4259,7 @@ pub fn trunc_i32(a: double) -> int {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn trunc_i32(a: double) -> int {
     a as int
 }
@@ -4226,6 +4279,7 @@ pub fn index_int(n: double) -> int {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn index_int(n: double) -> int {
     if n >= 0.0 && n < 2147483648.0 {
         let i = n as int;
@@ -4260,6 +4314,7 @@ pub fn bit_fast(code: int, a: double, b: double) -> double {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn bit_fast(code: int, a: double, b: double) -> double {
     if a >= -2147483648.0 && a <= 2147483647.0 && b >= -2147483648.0 && b <= 2147483647.0 {
         let p = a as int;

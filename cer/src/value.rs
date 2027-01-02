@@ -320,6 +320,8 @@ static inline bool nb_is(double d, uint64_t tag) { return (nb_bits(d) - tag) <= 
 static inline bool nb_top(double d, unsigned top) { return (nb_bits(d) >> 48) == top; }
 static inline int nb_low(double d) { return (int)(uint32_t)nb_bits(d); }
 static inline int nb_kind(double d) { uint64_t b = nb_bits(d); return b < 0xFFF9000000000000ull ? 3 : (int)(b >> 48) == 0xFFF9 ? 0 : (int)(b >> 48) == 0xFFFA ? 1 : (int)(b >> 48) == 0xFFFB ? 2 : (int)(b >> 48) == 0xFFFC ? 4 : (int)(b >> 48) == 0xFFFD ? 5 : 6; }
+static inline bool nb_truthy(double d) { uint64_t b = nb_bits(d); if (b < 0xFFF9000000000000ull) { return d != 0.0 && d == d; } uint64_t t = b >> 48; return t == 0xFFFD || (t > 0xFFFA && (b & 0x0000FFFFFFFFFFFFull) != 0); }
+static inline int nb_seq(double x, double y) { uint64_t a = nb_bits(x), b = nb_bits(y); if (a < 0xFFF9000000000000ull || b < 0xFFF9000000000000ull) { return a < 0xFFF9000000000000ull && b < 0xFFF9000000000000ull && x == y ? 1 : 0; } return a == b ? 1 : (a >> 48) == 0xFFFC && (b >> 48) == 0xFFFC ? 2 : 0; }
 static inline double nb_big(double n) { return nb_dbl(0xFFFE000000000000ull | ((uint64_t)(int64_t)n & 0x0000FFFFFFFFFFFFull)); }
 static inline double nb_bigv(double d) { return (double)(((int64_t)(nb_bits(d) << 16)) >> 16); }
 "#
@@ -330,29 +332,37 @@ static inline double nb_bigv(double d) { return (double)(((int64_t)(nb_bits(d) <
 #[ranger::target(cpp)]
 #[allow(non_snake_case)]
 impl Val {
+    #[inline(always)]
     pub fn Undef() -> Val {
         Val { b: ranger::native!(rust: 0.0, cpp: "nb_dbl(0xFFF9000000000000ull)") }
     }
+    #[inline(always)]
     pub fn Null() -> Val {
         Val { b: ranger::native!(rust: 0.0, cpp: "nb_dbl(0xFFFA000000000000ull)") }
     }
+    #[inline(always)]
     pub fn Bool(x: bool) -> Val {
         Val { b: ranger::native!(rust: 0.0, cpp: "nb_dbl(0xFFFB000000000000ull | ({x} ? 1ull : 0ull))") }
     }
+    #[inline(always)]
     pub fn Num(x: double) -> Val {
         Val { b: ranger::native!(rust: 0.0, cpp: "nb_num({x})") }
     }
     /// Val::Num of a number that is no NaN with other bits than the
     /// hardware's (an arithmetic result of numbers, an integer)
+    #[inline(always)]
     pub fn NumC(x: double) -> Val {
         Val { b: x }
     }
+    #[inline(always)]
     pub fn Str(h: int) -> Val {
         Val { b: ranger::native!(rust: 0.0, cpp: "nb_tag(0xFFFC000000000000ull, {h})") }
     }
+    #[inline(always)]
     pub fn Obj(o: int) -> Val {
         Val { b: ranger::native!(rust: 0.0, cpp: "nb_tag(0xFFFD000000000000ull, {o})") }
     }
+    #[inline(always)]
     pub fn Big(n: double) -> Val {
         Val { b: ranger::native!(rust: 0.0, cpp: "nb_big({n})") }
     }
@@ -373,75 +383,92 @@ impl Val {
         }
     }
     /// the low 32 bits (a string's handle, an object's index)
+    #[inline(always)]
     pub fn low(&self) -> int {
         let b = self.b;
         let r: int = ranger::native!(rust: 0, cpp: "nb_low({b})");
         r
     }
+    #[inline(always)]
     pub fn as_num(&self) -> Option<double> {
         if self.is_num() { Some(self.b) } else { None }
     }
+    #[inline(always)]
     pub fn as_obj(&self) -> Option<int> {
         if self.is_obj() { Some(self.low()) } else { None }
     }
+    #[inline(always)]
     pub fn as_str(&self) -> Option<int> {
         if self.is_str() { Some(self.low()) } else { None }
     }
+    #[inline(always)]
     pub fn num(&self) -> double {
         self.b
     }
+    #[inline(always)]
     pub fn obj(&self) -> int {
         self.low()
     }
+    #[inline(always)]
     pub fn strh(&self) -> int {
         self.low()
     }
+    #[inline(always)]
     pub fn boolv(&self) -> bool {
         let b = self.b;
         let r: bool = ranger::native!(rust: false, cpp: "((nb_bits({b}) & 1ull) != 0)");
         r
     }
+    #[inline(always)]
     pub fn is_num(&self) -> bool {
         let b = self.b;
         let r: bool = ranger::native!(rust: false, cpp: "nb_isnum({b})");
         r
     }
+    #[inline(always)]
     pub fn is_obj(&self) -> bool {
         let b = self.b;
         let r: bool = ranger::native!(rust: false, cpp: "nb_is({b}, 0xFFFD000000000000ull)");
         r
     }
+    #[inline(always)]
     pub fn is_str(&self) -> bool {
         let b = self.b;
         let r: bool = ranger::native!(rust: false, cpp: "nb_is({b}, 0xFFFC000000000000ull)");
         r
     }
+    #[inline(always)]
     pub fn is_bool(&self) -> bool {
         let b = self.b;
         let r: bool = ranger::native!(rust: false, cpp: "nb_top({b}, 0xFFFBu)");
         r
     }
+    #[inline(always)]
     pub fn is_big(&self) -> bool {
         let b = self.b;
         let r: bool = ranger::native!(rust: false, cpp: "nb_top({b}, 0xFFFEu)");
         r
     }
     /// an object or a string (what reference counts track)
+    #[inline(always)]
     pub fn is_heap(&self) -> bool {
         let b = self.b;
         let r: bool = ranger::native!(rust: false, cpp: "((nb_bits({b}) >> 49) == 0x7FFEull)");
         r
     }
+    #[inline(always)]
     pub fn is_undef(&self) -> bool {
         let b = self.b;
         let r: bool = ranger::native!(rust: false, cpp: "(nb_bits({b}) == 0xFFF9000000000000ull)");
         r
     }
+    #[inline(always)]
     pub fn is_null(&self) -> bool {
         let b = self.b;
         let r: bool = ranger::native!(rust: false, cpp: "(nb_bits({b}) == 0xFFFA000000000000ull)");
         r
     }
+    #[inline(always)]
     pub fn is_nullish(&self) -> bool {
         let b = self.b;
         let r: bool = ranger::native!(rust: false, cpp: "(nb_bits({b}) == 0xFFF9000000000000ull || nb_bits({b}) == 0xFFFA000000000000ull)");
@@ -472,7 +499,16 @@ pub fn seq_quick(a: &Val, b: &Val) -> int {
     0
 }
 
-#[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[ranger::target(cpp)]
+#[inline(always)]
+pub fn seq_quick(a: &Val, b: &Val) -> int {
+    let x = a.b;
+    let y = b.b;
+    let r: int = ranger::native!(rust: 0, cpp: "nb_seq({x}, {y})");
+    r
+}
+
+#[ranger::target(es6, python, go, java7, kotlin, csharp, dart, scala, php, swift6)]
 pub fn seq_quick(a: &Val, b: &Val) -> int {
     match (a.kind(), b.kind()) {
         (VK::Num(x), VK::Num(y)) => if x == y { 1 } else { 0 },
@@ -673,6 +709,7 @@ pub fn elem_put(e: &mut Elems, i: usize, x: Val) {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn elem_put(e: &mut Elems, i: usize, x: Val) {
     e.v[i] = x;
 }
@@ -685,6 +722,7 @@ pub fn elem_put_in(e: &mut Elems, i: usize, x: Val) {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn elem_put_in(e: &mut Elems, i: usize, x: Val) {
     e.v[i] = x;
 }
@@ -720,6 +758,7 @@ pub fn slots_new() -> Slots {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn slots_new() -> Slots {
     Slots { v: Vec::new() }
 }
@@ -743,6 +782,7 @@ pub fn slots_at(s: &Slots, i: usize) -> Val {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn slots_at(s: &Slots, i: usize) -> Val {
     s.v[i]
 }
@@ -755,6 +795,7 @@ pub fn slots_put(s: &mut Slots, i: usize, x: Val) {
 }
 
 #[ranger::target(es6, python, go, cpp, java7, kotlin, csharp, dart, scala, php, swift6)]
+#[inline(always)]
 pub fn slots_put(s: &mut Slots, i: usize, x: Val) {
     s.v[i] = x;
 }
