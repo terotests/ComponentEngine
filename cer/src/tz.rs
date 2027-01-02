@@ -236,6 +236,133 @@ impl Tz {
         best * 1000.0
     }
 
+    /// a zone name (any case) as the database spells it; "" for none
+    pub fn spelling(&mut self, name: &str) -> String {
+        let low = name.to_lowercase();
+        self.load();
+        let key = format!(",{},", low);
+        for li in 0..self.keys.len() {
+            if self.keys[li].contains(key.as_str()) {
+                let line = self.lines[li].clone();
+                let semi = match line.find(';') {
+                    Some(i) => i,
+                    None => 0,
+                };
+                for n in line[0..semi].split(',') {
+                    if n.to_lowercase() == low {
+                        return String::from(n);
+                    }
+                }
+            }
+        }
+        String::new()
+    }
+
+    /// the primary name of a zone name (any case): the first name of its
+    /// line, "UTC" for UTC's names; "" for no such zone (Temporal's
+    /// time zone equality)
+    pub fn primary(&mut self, name: &str) -> String {
+        let low = name.to_lowercase();
+        if low == "utc" || low == "etc/utc" || low == "gmt" || low == "etc/gmt" {
+            return String::from("UTC");
+        }
+        self.load();
+        let key = format!(",{},", low);
+        for li in 0..self.keys.len() {
+            if self.keys[li].contains(key.as_str()) {
+                let line = self.lines[li].clone();
+                if line.starts_with("Etc/UTC,") {
+                    return String::from("UTC");
+                }
+                let mut n = String::new();
+                for c in line.chars() {
+                    if c == ',' || c == ';' {
+                        break;
+                    }
+                    n.push(c);
+                }
+                return n;
+            }
+        }
+        String::new()
+    }
+
+    /// the first change of zone z's offset after s (seconds since 1970, UTC),
+    /// NaN when none (Temporal's getTimeZoneTransition "next")
+    pub fn next_change(&self, z: int, s: double) -> double {
+        let zone = &self.zones[z as usize];
+        let n = zone.at.len();
+        let mut i: usize = 0;
+        while i < n {
+            if zone.at[i] > s {
+                let before = if i == 0 { zone.first } else { zone.off[i - 1] };
+                if before != zone.off[i] {
+                    return zone.at[i];
+                }
+            }
+            i += 1;
+        }
+        if !zone.has_rule || !zone.has_dst {
+            return f64::NAN;
+        }
+        let from = if n > 0 && zone.at[n - 1] > s { zone.at[n - 1] } else { s };
+        let y0 = year_of_days((from / 86400.0).floor() as int);
+        let mut best = f64::NAN;
+        let mut y = y0 - 1;
+        while y <= y0 + 2 {
+            let start = when_in(&zone.start, y) - (zone.std_off as double);
+            let end = when_in(&zone.end, y) - (zone.dst_off as double);
+            for c in vec![start, end].iter() {
+                let t = *c;
+                if t > from && (n == 0 || t > zone.at[n - 1]) && (best != best || t < best) {
+                    if zone_offset(zone, t - 1.0) != zone_offset(zone, t) {
+                        best = t;
+                    }
+                }
+            }
+            y += 1;
+        }
+        best
+    }
+
+    /// the last change of zone z's offset before s, NaN when none
+    pub fn prev_change(&self, z: int, s: double) -> double {
+        let zone = &self.zones[z as usize];
+        let n = zone.at.len();
+        if zone.has_rule && zone.has_dst && (n == 0 || s > zone.at[n - 1]) {
+            let y0 = year_of_days((s / 86400.0).floor() as int);
+            let mut best = f64::NAN;
+            let mut y = y0 - 2;
+            while y <= y0 + 1 {
+                let start = when_in(&zone.start, y) - (zone.std_off as double);
+                let end = when_in(&zone.end, y) - (zone.dst_off as double);
+                for c in vec![start, end].iter() {
+                    let t = *c;
+                    if t < s && (n == 0 || t > zone.at[n - 1]) && (best != best || t > best) {
+                        if zone_offset(zone, t - 1.0) != zone_offset(zone, t) {
+                            best = t;
+                        }
+                    }
+                }
+                y += 1;
+            }
+            if best == best {
+                return best;
+            }
+        }
+        let mut i: usize = n;
+        while i > 0 {
+            i -= 1;
+            if zone.at[i] < s {
+                let before = if i == 0 { zone.first } else { zone.off[i - 1] };
+                if before != zone.off[i] {
+                    return zone.at[i];
+                }
+            }
+        }
+        f64::NAN
+    }
+
     /// the en-US long name of zone z's offset at t (Date.prototype.toString)
     /// and its short name ("" when it is GMT+h)
     pub fn names_at(&self, z: int, t: double) -> (String, String) {

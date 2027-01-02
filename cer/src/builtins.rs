@@ -2535,6 +2535,13 @@ impl Vm {
             // made now, so that a descriptor without a value keeps it
             self.function_prototype(o);
         }
+        let fclass = self.objs[o as usize].class;
+        if (atom == A_NAME || atom == A_LENGTH) && (fclass == C_FUNCTION || fclass == C_BOUND) && self.find(o, atom) < 0 && !self.vgone(o, atom) {
+            // a function's built-in length / name (not stored): stored now
+            // with its attributes, so that a descriptor keeps what it leaves out
+            let v = self.function_own(o, atom);
+            self.add_prop(o, atom, v, P_HIDDEN | P_READONLY);
+        }
         let has_get = self.has_atom(d, A_GET);
         let has_set = self.has_atom(d, A_SET);
         let get_v = self.get_obj(d, A_GET, desc);

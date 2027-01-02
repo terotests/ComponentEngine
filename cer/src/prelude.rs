@@ -2789,6 +2789,28 @@ hide(DP, 'toLocaleString', function toLocaleString(locales, options) { return in
 hide(DP, 'toLocaleDateString', function toLocaleDateString(locales, options) { return intl().dateLocale(this, locales, options, 'date'); });
 hide(DP, 'toLocaleTimeString', function toLocaleTimeString(locales, options) { return intl().dateLocale(this, locales, options, 'time'); });
 
+// ---- Temporal: temporal.rs's TEMPORAL, compiled the first time a script
+// reaches for Temporal or Date.prototype.toTemporalInstant
+var temporalSource = globalThis.__cerTemporalSource;
+delete globalThis.__cerTemporalSource;
+var TEMPORAL = null;
+function temporal() {
+  if (!TEMPORAL) TEMPORAL = temporalSource()(hide, tag, isObject, create, defineProperty, intlTz, null);
+  return TEMPORAL;
+}
+defineProperty(globalThis, 'Temporal', { enumerable: false, configurable: true,
+  get: function () {
+    var T = temporal().Temporal;
+    defineProperty(globalThis, 'Temporal', { value: T, writable: true, enumerable: false, configurable: true });
+    return T;
+  },
+  set: function (v) { defineProperty(globalThis, 'Temporal', { value: v, writable: true, enumerable: false, configurable: true }); } });
+hide(DP, 'toTemporalInstant', function toTemporalInstant() {
+  var t = DP.getTime.call(this);
+  if (t !== t) throw new RangeError('Invalid Date');
+  return temporal().toInstant(t);
+});
+
 // ---- WeakRef / FinalizationRegistry (ES2021): the collector never runs
 // a callback, so a held object simply stays
 (function () {

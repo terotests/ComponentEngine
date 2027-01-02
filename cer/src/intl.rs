@@ -27,6 +27,7 @@ use crate::vm::*;
 pub const NF_INTL_TABLE: int = 960;
 pub const NF_INTL_COLLATE: int = 961;
 pub const NF_INTL_SOURCE: int = 962;
+pub const NF_TEMPORAL_SOURCE: int = 963;
 
 /// flags of __cerIntlCollate
 pub const CO_ACCENT: int = 1;
@@ -564,18 +565,32 @@ impl Vm {
         self.method(g, "__cerIntlTable", NF_INTL_TABLE, 1);
         self.method(g, "__cerIntlCollate", NF_INTL_COLLATE, 4);
         self.method(g, "__cerIntlSource", NF_INTL_SOURCE, 0);
+        self.method(g, "__cerTemporalSource", NF_TEMPORAL_SOURCE, 0);
         self.method(g, "__cerTz", crate::builtins::NF_TZ, 3);
     }
 
     /// __cerTz(op, name, t): 0 the database's spelling of a zone name
     /// (undefined: no such zone), 1 a zone's offset at t in ms ("" the local
     /// zone), 2 the local zone's name, 3 every zone name, 4 the en-US
-    /// [long, short] names of a zone's offset at t
+    /// [long, short] names of a zone's offset at t, 5 a zone name's primary
+    /// name ("" none), 6 / 7 the next / previous change of a zone's offset
+    /// after / before t seconds (NaN none), 8 a zone name as the database
+    /// spells it ("" none)
     pub fn call_native_tz(&mut self, args: &Vec<Val>) -> Val {
         let op = if args.is_empty() { 0 } else { self.to_number(&args[0]) as int };
         if op == 2 {
             let n = self.time_zone();
             return self.string_val(n);
+        }
+        if op == 8 {
+            let name = if args.len() > 1 { self.to_string(&args[1]) } else { String::new() };
+            let p = self.tz.spelling(name.as_str());
+            return self.string_val(p);
+        }
+        if op == 5 {
+            let name = if args.len() > 1 { self.to_string(&args[1]) } else { String::new() };
+            let p = self.tz.primary(name.as_str());
+            return self.string_val(p);
         }
         if op == 3 {
             let names = self.tz.names();
@@ -602,6 +617,12 @@ impl Vm {
         if op == 1 {
             return Val::Num(self.tz.offset(z, t));
         }
+        if op == 6 {
+            return Val::Num(self.tz.next_change(z, t));
+        }
+        if op == 7 {
+            return Val::Num(self.tz.prev_change(z, t));
+        }
         let (long, short) = self.tz.names_at(z, t);
         let lv = self.string_val(long);
         let sv = self.string_val(short);
@@ -612,6 +633,9 @@ impl Vm {
     pub fn call_native_intl(&mut self, id: int, args: &Vec<Val>) -> Val {
         if id == NF_INTL_SOURCE {
             return self.eval_source(INTL, false, false);
+        }
+        if id == NF_TEMPORAL_SOURCE {
+            return self.eval_source(crate::temporal::TEMPORAL, false, false);
         }
         let mut s: Vec<String> = Vec::new();
         let mut i: usize = 0;

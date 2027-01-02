@@ -55,6 +55,7 @@ pub mod njit;
 pub mod snapshot;
 pub mod ts;
 pub mod typed;
+pub mod temporal;
 pub mod tz;
 #[cfg_attr(not(feature = "tzdata"), path = "tzdata_none.rs")]
 pub mod tzdata;
